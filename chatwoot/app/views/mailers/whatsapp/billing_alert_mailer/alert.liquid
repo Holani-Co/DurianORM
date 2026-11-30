@@ -1,0 +1,68 @@
+<tr>
+  <td>
+    {% if kind == 'resolved' %}
+    <h1 style="color: #15803D; font-size: 22px; line-height: 30px; margin: 0 0 6px;">WhatsApp is sending again</h1>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 12px 0;">Hello,</p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 12px;">
+      Messages from <b>{{ number }}</b> ({{ inbox }}) are being delivered to customers again (checked {{ now }}).
+      It was not sending from <b>{{ since }}</b>.
+    </p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 12px;">
+      Messages that failed during that time were <b>not</b> re-sent automatically. The failed list is in
+      <a href="{{ settings_link }}" style="color: #2563EB;">ORM → Settings → WhatsApp Billing</a> and in the earlier alert emails,
+      so the team can follow up with those customers (campaigns can use "Retry failed").
+    </p>
+    {% else %}
+    <h1 style="color: #B91C1C; font-size: 22px; line-height: 30px; margin: 0 0 6px;">
+      {% if kind == 'started' %}WhatsApp messages are NOT going{% else %}WhatsApp messages are STILL NOT going{% endif %}
+    </h1>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 12px 0;">Hello,</p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 12px;">
+      Messages from <b>{{ number }}</b> ({{ inbox }}) are <b>not reaching customers</b>.
+      Replies, AI answers, CRM follow-ups and campaign messages are all failing. Incoming messages still arrive,
+      so the inbox looks normal.
+    </p>
+    <table cellpadding="6" cellspacing="0" style="border-collapse: collapse; font-size: 14px; color: #334155; margin: 0 0 12px;">
+      <tr><td style="color: #64748B;">Reason</td><td><b>{{ reason }}</b> (Meta error {{ code }})</td></tr>
+      <tr><td style="color: #64748B;">What it means</td><td>{{ meaning }}</td></tr>
+      <tr><td style="color: #64748B;">Not sending since</td><td><b>{{ since }}</b></td></tr>
+      <tr><td style="color: #64748B;">{% if kind == 'started' %}Failed so far{% else %}Failed since the last email{% endif %}</td><td><b>{{ count }}</b> message(s)</td></tr>
+      <tr><td style="color: #64748B;">How to fix</td><td>{{ fix }}</td></tr>
+    </table>
+    {% if payment %}
+    <p style="margin: 16px 0;">
+      <a href="{{ pay_link }}" style="background: #B91C1C; color: #FFFFFF; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-weight: bold;">Pay now in Meta Billing Hub</a>
+    </p>
+    <p style="color: #334155; font-size: 14px; line-height: 22px; margin: 0 0 12px;">
+      Please pay the outstanding amount through this link (it needs a Meta Business admin of the account). Messages start
+      going again within a few minutes of payment, and you will get a "sending again" email.
+    </p>
+    {% endif %}
+    <p style="color: #334155; font-size: 14px; line-height: 22px; margin: 0 0 12px;">
+      Messages that already failed are <b>not</b> re-sent automatically. Every failed message, with its reason, is in the
+      attached Excel file so the team can follow up.
+    </p>
+    {% if groups.size > 0 %}
+    <p style="color: #0F172A; font-size: 14px; font-weight: bold; margin: 16px 0 6px;">What failed</p>
+    <table cellpadding="5" cellspacing="0" style="border-collapse: collapse; font-size: 13px; color: #334155;">
+      {% for g in groups %}<tr style="border-top: 1px solid #E2E8F0;"><td>{{ g.what }}</td><td style="text-align: right;"><b>{{ g.count }}</b></td></tr>{% endfor %}
+    </table>
+    <p style="color: #0F172A; font-size: 14px; font-weight: bold; margin: 16px 0 6px;">Latest failed messages</p>
+    <table cellpadding="5" cellspacing="0" style="border-collapse: collapse; font-size: 12px; color: #334155; width: 100%;">
+      <tr style="background: #F1F5F9; text-align: left;"><th>Time</th><th>Customer</th><th>Phone</th><th>What</th><th>Chat</th></tr>
+      {% for r in rows %}
+      <tr style="border-top: 1px solid #E2E8F0;">
+        <td>{{ r.time }}</td><td>{{ r.customer }}</td><td>{{ r.phone }}</td><td>{{ r.what }}</td>
+        <td>{% if r.link %}<a href="{{ r.link }}" style="color: #2563EB;">#{{ r.conversation }}</a>{% else %}-{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% if more > 0 %}<p style="color: #64748B; font-size: 12px; margin: 6px 0 0;">… and {{ more }} more in the attached file.</p>{% endif %}
+    {% endif %}
+    {% endif %}
+    <p style="color: #64748B; font-size: 12px; line-height: 18px; margin: 16px 0 0;">
+      Live status and spend: <a href="{{ settings_link }}" style="color: #2563EB;">ORM → Settings → WhatsApp Billing</a>.
+      This alert is sent automatically by Durian ORM.
+    </p>
+  </td>
+</tr>

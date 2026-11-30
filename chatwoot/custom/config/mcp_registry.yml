@@ -2258,6 +2258,7 @@ web_only:
     - "enterprise/api/v1/accounts#limits"
     - "enterprise/api/v1/accounts#toggle_deletion"
     - "enterprise/api/v1/accounts#topup_checkout"
+    - "api/v1/accounts/whatsapp_billing#show"
   pages:
     - "dashboard#index"
     - "health#show"

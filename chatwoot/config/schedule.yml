@@ -26,6 +26,12 @@ sync_whatsapp_templates_job:
   class: 'Whatsapp::TemplatesSyncJob'
   queue: scheduled_jobs
 
+# emails the team when a WhatsApp number stops sending (payment issue, account locked …) — start, hourly, resolved
+whatsapp_billing_alert_job:
+  cron: '*/5 * * * *'
+  class: 'Whatsapp::BillingAlertJob'
+  queue: scheduled_jobs
+
 # sends the previous calendar month's Google Reviews CSV on the 5th at 10:30 AM IST
 send_monthly_google_reviews_report_job:
   cron: '30 10 5 * * Asia/Kolkata'

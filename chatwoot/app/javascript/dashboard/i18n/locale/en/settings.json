@@ -131,6 +131,38 @@
       "AUDIT_ROLLBACK": "restored"
     }
   },
+  "WHATSAPP_BILLING": {
+    "HEADER": "WhatsApp Billing",
+    "DESCRIPTION": "Whether each WhatsApp number can send right now, what Meta has charged, and every failed message by reason. If Meta blocks a number (for example an unpaid bill), the team gets an alert email and the Pay Now link appears here.",
+    "REFRESH": "Refresh",
+    "LOADING": "Checking the WhatsApp numbers…",
+    "ERROR": "Could not load the WhatsApp billing status. Please try again.",
+    "SENDING": "Sending",
+    "BLOCKED": "NOT sending",
+    "META_ERROR": "Meta error",
+    "SINCE": "Not sending since",
+    "PAY_NOW": "Pay now in Meta Billing Hub",
+    "LAST_DELIVERED": "Last message delivered:",
+    "SPEND": "Spend (from Meta)",
+    "PERIOD": {
+      "TODAY": "Today",
+      "LAST_7_DAYS": "Last 7 days",
+      "THIS_MONTH": "This month"
+    },
+    "PAID_MESSAGES": "paid messages",
+    "NO_BALANCE": "Meta does not share the remaining balance with ORM. Check it in Meta Business → Billing Hub.",
+    "SPEND_UNAVAILABLE": "Meta's spend figures are not available right now.",
+    "FAILURES": "Failed messages, last 14 days",
+    "NO_FAILURES": "No failed messages in the last 14 days.",
+    "DAY": "Day",
+    "REASON": "Reason",
+    "COUNT": "Messages",
+    "ALERTS": "Alert emails",
+    "ALERTS_HINT": "When a number stops sending (payment issue, account locked or a similar number-wide error), an email goes out at once, then hourly while new messages fail, and again when it is sending.",
+    "ALERT_TO": "To:",
+    "ALERT_CC": "Cc:",
+    "NOBODY": "nobody set"
+  },
   "REVIEW_CATEGORIES_CONFIG": {
     "HEADER": "Review Categories",
     "DESCRIPTION": "Before replying to a Google review, the AI sorts it into one of these categories and sends one of that category's approved replies. Add your own categories, tell the AI when to use each one, or switch one off.",
@@ -1055,6 +1087,7 @@
     "REVIEW_CATEGORIES_CONFIG": "Review Categories",
     "PRODUCT_CATALOG_CONFIG": "Product Catalog",
     "CRM_AUTOMATION_CONFIG": "CRM WhatsApp Automation",
+    "WHATSAPP_BILLING": "WhatsApp Billing",
     "OFFERS": "Offers",
     "PROFILE_SETTINGS": "Profile Settings",
     "ACCOUNT_SETTINGS": "Account Settings",

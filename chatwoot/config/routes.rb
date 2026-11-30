@@ -117,6 +117,8 @@ Rails.application.routes.draw do
             get :monthly
             get :conversations
           end
+          # Durian — Settings → WhatsApp Billing: sending status, Pay Now link, Meta spend, failures by reason.
+          resource :whatsapp_billing, controller: 'whatsapp_billing', only: [:show]
           # Durian — weekly Forwarded Emails report per email category (preview + send).
           resource :forwarded_email_report, controller: 'forwarded_email_reports', only: [:show] do
             get :categories

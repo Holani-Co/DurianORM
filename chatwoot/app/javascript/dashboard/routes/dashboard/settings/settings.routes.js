@@ -23,6 +23,7 @@ import agentPromptsConfig from './agentPromptsConfig/agentPromptsConfig.routes';
 import reviewCategoriesConfig from './reviewCategoriesConfig/reviewCategoriesConfig.routes';
 import productCatalogConfig from './productCatalogConfig/productCatalogConfig.routes';
 import crmAutomation from './crmAutomation/crmAutomation.routes';
+import whatsappBilling from './whatsappBilling/whatsappBilling.routes';
 import offers from './offers/offers.routes';
 import reports from './reports/reports.routes';
 import store from '../../../store';
@@ -72,6 +73,7 @@ export default {
     ...reviewCategoriesConfig.routes,
     ...productCatalogConfig.routes,
     ...crmAutomation.routes,
+    ...whatsappBilling.routes,
     ...offers.routes,
     ...reports.routes,
     ...sla.routes,
