@@ -5955,3 +5955,44 @@ def test_code_written_lines_follow_the_customer_language(monkeypatch):
     assert "1800 209 3242" in hl and "sampark kar sakte hain" in hl and not sa.with_care_hours(hl) != hl
     monkeypatch.setattr(sa.config, "REPLY_IN_CUSTOMER_LANGUAGE", False)
     assert sa.reply_language({"language": "hinglish"}) == "english"
+
+
+# --- ISS-688 (conv 16022): a door dealership asked for the profile name three
+# times while the customer sent city, pincode, phone and line — no deal. -------
+
+_C16022 = [
+    {"message_type": 0, "content": "Hi"},
+    {"message_type": 0, "content": "I need dealer ship"},
+    {"message_type": 1, "content": "Hello! ... Full name: Shall we register this under the name "
+                                   "Er Narendra Singh Rajput? Contact number: City or pincode:"},
+    {"message_type": 0, "content": "Indore"},
+    {"message_type": 0, "content": "452010"},
+]
+
+
+def test_name_asked_once_and_passed_is_a_yes():
+    import asyncio
+    assert sa._name_proposed_and_passed(_C16022, "Er Narendra Singh Rajput")
+    # not yet answered anything since the question → still waiting
+    assert not sa._name_proposed_and_passed(_C16022[:3], "Er Narendra Singh Rajput")
+    # a different name was proposed → no
+    assert not sa._name_proposed_and_passed(_C16022, "Rahul Verma")
+    # a private note mentioning it is not a question to the customer
+    note = [{"message_type": 1, "private": True, "content": "under the name Er Narendra Singh Rajput"},
+            {"message_type": 0, "content": "ok"}]
+    assert not sa._name_proposed_and_passed(note, "Er Narendra Singh Rajput")
+    conv = {"custom_attributes": {}, "meta": {"sender": {"name": "Er Narendra Singh Rajput"}}}
+    ctx = {"conv": conv, "conv_id": 1, "profile": {}, "all_messages": _C16022, "incoming_all": [],
+           "latest_msg_id": 5}
+    assert asyncio.run(sa._enquiry_name(ctx, "", False)) == ("ok", "Er Narendra Singh Rajput")
+    block = sa._enquiry_checklist({"identity": {}, "location": {}}, conv, name_passed=True)
+    assert "never ask about the name again" in block and "Shall we register" not in block
+    # a decline still wins over silence
+    declined = _C16022 + [{"message_type": 0, "content": "No not on this name"}]
+    ctx["all_messages"] = declined
+    assert asyncio.run(sa._enquiry_name(ctx, "", False)) == ("ask", "")
+
+
+def test_door_dealership_goes_to_the_door_team():
+    assert sa._handoff_team_name("dealer", "doors") == "doors / veneer / plywood (enquiry & complaints)"
+    assert sa._handoff_team_name("dealer", "furniture") == "franchise/dealership"
