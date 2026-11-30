@@ -1300,6 +1300,11 @@ async def _enquiry_name(ctx, name: str, name_confirmed: bool) -> tuple[str, str]
     same = _name_key(pending.get("name")) == _name_key(candidate)
     if name_confirmed and same and pending.get("msg") != latest:
         return "ok", candidate
+    # Asked once already and they carried on without objecting (ISS-688, conv
+    # 16022: asked three times while they sent city, pincode, phone and line):
+    # their silence on it is a yes — never ask the same name question twice.
+    if _name_proposed_and_passed(ctx.get("all_messages"), candidate):
+        return "ok", candidate
     if not same:
         ca["pending_enquiry_name"] = {"name": candidate, "msg": latest}
         try:
@@ -1319,12 +1324,32 @@ _NAME_DECLINED_RE = re.compile(
     r"relative|uncle|aunt|bhai|behen|didi|papa|mummy)\b", re.I)
 
 
+def _name_proposed_and_passed(all_messages, candidate) -> bool:
+    """True when one of our replies already asked "Shall we register this under
+    the name <candidate>?" and the customer has written since without declining
+    it (a decline is caught by _declined_profile_name before this is asked)."""
+    key = _name_key(candidate)
+    if not key:
+        return False
+    asked = False
+    for m in all_messages or []:
+        kind = m.get("message_type")
+        text = m.get("content") or ""
+        if kind in (1, "outgoing") and not m.get("private") \
+                and "under the name" in text.lower() and key in _name_key(text):
+            asked = True
+        elif asked and kind in (0, "incoming"):
+            return True
+    return False
+
+
 def _declined_profile_name(all_messages) -> bool:
     return any(_NAME_DECLINED_RE.search(m.get("content") or "")
                for m in _engagement_incoming(all_messages or []))
 
 
-def _enquiry_checklist(prof: dict, conv: dict, name_declined: bool = False) -> str:
+def _enquiry_checklist(prof: dict, conv: dict, name_declined: bool = False,
+                       name_passed: bool = False) -> str:
     """The state block the agent reads every turn: which of an enquiry's details
     we already hold and which are still missing. Worked out by code, so "ask for
     everything missing at once" no longer depends on the agent having called
@@ -1345,6 +1370,9 @@ def _enquiry_checklist(prof: dict, conv: dict, name_declined: bool = False) -> s
     contact = str(((conv.get("meta") or {}).get("sender") or {}).get("name") or "").strip()
     if held:
         have.append(f"their name ({held})")
+    elif name_passed and not name_declined:
+        have.append(f'their name ({contact} — already asked once and they did not object; '
+                    f'never ask about the name again)')
     elif name_declined:
         need.append(f"the full name of the person the enquiry is for (they said it is not "
                     f'"{contact}" — never propose that name again)')
@@ -4902,8 +4930,10 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "decline is a decline. A value given for someone else "
                           "or in an unrelated context is not theirs:\n" + prior_block)
     if surface != "comment":
+        contact_name = str(((conv.get("meta") or {}).get("sender") or {}).get("name") or "")
         profile_block += "\n\n" + _enquiry_checklist(
-            prof, conv, _declined_profile_name(all_messages))
+            prof, conv, _declined_profile_name(all_messages),
+            _name_proposed_and_passed(all_messages, contact_name))
     templates = await _templates_block(channel, surface)
     # On a comment, the post's caption is the product context (Chatwoot stores
     # it on the conversation) — feed it so the agent can name the product.
@@ -5157,8 +5187,14 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                          + (" (already raised in this chat)" if tk.get("reused")
                                             else " created") if tk.get("number")
                                          else "possible duplicate — paused for an agent decision")})
+        # A dealership goes to the team of the line it was registered for (a door
+        # dealership → door team, ISS-688), else the account's line.
+        route_vertical = vertical
+        if category == "dealer":
+            route_vertical = ((conv.get("custom_attributes") or {}).get("enquiry_line")
+                              or vertical)
         team = "" if ctx.get("keep_team") else \
-            await _route_handoff(conv_id, category, vertical)
+            await _route_handoff(conv_id, category, route_vertical)
         if team:
             trace.append({"type": "decision", "source": "rule", "visibility": "internal",
                           "label": "Routed", "detail": f"{category} → team '{team}'"})
@@ -5506,6 +5542,8 @@ _HANDOFF_TEAMS = {
     "complaint": "complaint",
     "complaint@fhc": "full home customization  (enquiry & complaints)",
     "complaint@doors": "doors / veneer / plywood (enquiry & complaints)",
+    # A door dealership asked on the doors account goes to the door team (ISS-688).
+    "dealer@doors": "doors / veneer / plywood (enquiry & complaints)",
     "order_status": "existing order enquiry",
     "legal": "legal complaint",
     "job": "career/job enquiry",
