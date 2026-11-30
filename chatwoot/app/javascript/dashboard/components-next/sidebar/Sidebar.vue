@@ -896,6 +896,12 @@ const menuItems = computed(() => {
           to: accountScopedRoute('crm_automation_index'),
         },
         {
+          name: 'Settings WhatsApp Billing',
+          label: t('SIDEBAR.WHATSAPP_BILLING'),
+          icon: 'i-lucide-wallet',
+          to: accountScopedRoute('whatsapp_billing_index'),
+        },
+        {
           name: 'Settings Offers',
           label: t('SIDEBAR.OFFERS'),
           icon: 'i-lucide-badge-percent',
