@@ -4,20 +4,33 @@ class Account::ContactsExportJob < ApplicationJob
   LABELS_COLUMN = 'labels'.freeze
   LABELS_DELIMITER = ','.freeze
 
-  def perform(account_id, user_id, column_names, params)
+  def perform(account_id, user_id, column_names, params, durian_os_actor = nil)
     @account = Account.find(account_id)
     @params = params
     @account_user = @account.users.find(user_id)
 
     headers = valid_headers(column_names)
     generate_csv(headers)
+    log_durian_os_export(headers, durian_os_actor)
     send_mail
   end
 
   private
 
+  # Durian OS's data export log (ISS-601): who took the file (asked for in the request), never its rows.
+  def log_durian_os_export(headers, actor)
+    return if @exported_count.nil?
+
+    DurianOs::DataExports.log do
+      { user: @account_user, actor: actor, what: 'Contacts', data_class: 'customers_money',
+        file_name: "#{@account.name}_#{@account.id}_contacts.csv", rows: @exported_count,
+        filters: { columns: headers, label: @params&.dig(:label), filtered: @params&.dig(:payload).present? ? 'yes' : nil } }
+    end
+  end
+
   def generate_csv(headers)
     contacts_to_export = contacts.to_a
+    @exported_count = contacts_to_export.size
     preload_contact_labels(contacts_to_export) if headers.include?(LABELS_COLUMN)
 
     csv_data = CSV.generate do |csv|

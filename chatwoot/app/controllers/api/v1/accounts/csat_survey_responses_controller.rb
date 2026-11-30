@@ -23,6 +23,12 @@ class Api::V1::Accounts::CsatSurveyResponsesController < Api::V1::Accounts::Base
     response.headers['Content-Type'] = 'text/csv'
     response.headers['Content-Disposition'] = 'attachment; filename=csat_report.csv'
     render layout: false, template: 'api/v1/accounts/csat_survey_responses/download', formats: [:csv]
+    # Durian OS's data export log (ISS-601): who took the file, never its rows.
+    DurianOs::DataExports.log do
+      { user: Current.user, what: 'CSAT responses', data_class: 'customers_money', file_name: 'csat_report.csv',
+        rows: @csat_survey_responses.size,
+        filters: %i[since until user_ids inbox_id team_id rating].index_with { |key| params[key] } }
+    end
   end
 
   private

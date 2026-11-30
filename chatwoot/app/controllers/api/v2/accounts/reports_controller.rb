@@ -93,6 +93,24 @@ class Api::V2::Accounts::ReportsController < Api::V1::Accounts::BaseController
     response.headers['Content-Type'] = 'text/csv'
     response.headers['Content-Disposition'] = "attachment; filename=#{filename}.csv"
     render layout: false, template: template, formats: [:csv]
+    log_durian_os_export(filename)
+  end
+
+  # Durian OS's data export log (ISS-601): who took which report, never its rows.
+  DURIAN_OS_EXPORTS = {
+    'agents_report' => ['Agents report', 'people'], 'teams_report' => ['Teams report', 'people'],
+    'inboxes_report' => ['Inboxes report', 'customers_money'], 'labels_report' => ['Labels report', 'customers_money'],
+    'conversations_summary_report' => ['Conversations summary report', 'customers_money'],
+    'conversation_traffic_reports' => ['Conversation traffic report', 'customers_money']
+  }.freeze
+
+  def log_durian_os_export(filename)
+    what, data_class = DURIAN_OS_EXPORTS.fetch(filename, [filename.humanize, 'customers_money'])
+    DurianOs::DataExports.log do
+      { user: Current.user, what: what, data_class: data_class, file_name: "#{filename}.csv",
+        rows: @report_data.is_a?(Array) ? @report_data.size : nil,
+        filters: %i[since until type id business_hours timezone_offset].index_with { |key| params[key] } }
+    end
   end
 
   def check_authorization

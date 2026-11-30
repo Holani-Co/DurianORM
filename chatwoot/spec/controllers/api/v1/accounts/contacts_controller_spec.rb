@@ -239,9 +239,11 @@ RSpec.describe 'Contacts API', type: :request do
 
     context 'when it is an authenticated user' do
       let(:admin) { create(:user, account: account, role: :administrator) }
+      # Durian OS's data export log (ISS-601): who asked, read in the request.
+      let(:durian_os_actor) { a_hash_including('email' => admin.email.downcase, 'viewing_as' => nil) }
 
       it 'enqueues a contact export job' do
-        expect(Account::ContactsExportJob).to receive(:perform_later).with(account.id, admin.id, nil, { :payload => nil, :label => nil }).once
+        expect(Account::ContactsExportJob).to receive(:perform_later).with(account.id, admin.id, nil, { :payload => nil, :label => nil }, durian_os_actor).once
 
         post "/api/v1/accounts/#{account.id}/contacts/export",
              headers: admin.create_new_auth_token
@@ -251,7 +253,7 @@ RSpec.describe 'Contacts API', type: :request do
 
       it 'enqueues a contact export job with sent_columns' do
         expect(Account::ContactsExportJob).to receive(:perform_later).with(account.id, admin.id, %w[phone_number email],
-                                                                           { :payload => nil, :label => nil }).once
+                                                                           { :payload => nil, :label => nil }, durian_os_actor).once
 
         post "/api/v1/accounts/#{account.id}/contacts/export",
              headers: admin.create_new_auth_token,
@@ -265,7 +267,7 @@ RSpec.describe 'Contacts API', type: :request do
                                                                            {
                                                                              :payload => [ActionController::Parameters.new(email_filter).permit!],
                                                                              :label => nil
-                                                                           }).once
+                                                                           }, durian_os_actor).once
 
         post "/api/v1/accounts/#{account.id}/contacts/export",
              headers: admin.create_new_auth_token,

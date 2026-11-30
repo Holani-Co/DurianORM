@@ -129,3 +129,10 @@ durian_os_ping_job:
   cron: '15 3 * * *'
   class: 'DurianOs::PingJob'
   queue: scheduled_jobs
+
+# Durian OS data export log (ISS-601): posts the export entries still waiting (DurianOs::DataExports).
+# Sends nothing unless OS_REPORT_KEY and OS_REPORT_KEY_ID are set; entries are kept either way.
+durian_os_data_exports_job:
+  cron: '*/5 * * * *'
+  class: 'DurianOs::DataExportsJob'
+  queue: scheduled_jobs

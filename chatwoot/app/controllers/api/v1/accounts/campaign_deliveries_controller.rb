@@ -16,6 +16,12 @@ class Api::V1::Accounts::CampaignDeliveriesController < Api::V1::Accounts::BaseC
     send_data delivery_csv,
               filename: "whatsapp-campaign-#{@campaign.display_id}-deliveries-#{Date.current}.csv",
               type: 'text/csv'
+    # Durian OS's data export log (ISS-601): who took the file, never its rows.
+    DurianOs::DataExports.log do
+      { user: Current.user, what: 'WhatsApp campaign deliveries', data_class: 'customers_money',
+        file_name: "whatsapp-campaign-#{@campaign.display_id}-deliveries-#{Date.current}.csv",
+        rows: @campaign.campaign_deliveries.count, filters: { campaign: "##{@campaign.display_id} #{@campaign.title}" } }
+    end
   end
 
   private

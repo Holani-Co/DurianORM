@@ -1876,6 +1876,7 @@ web_only:
     - "api/v1/profiles#set_active_account"
     - "api/v1/notification_subscriptions#create"
     - "api/v1/notification_subscriptions#destroy"
+    - "api/v1/accounts/durian_os_exports#create"
   files:
     - "api/v1/accounts/conversations/direct_uploads#create"
     - "api/v1/accounts/contacts#import"

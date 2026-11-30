@@ -17,6 +17,7 @@ import DropdownMenu from 'dashboard/components-next/dropdown-menu/DropdownMenu.v
 import Button from 'dashboard/components-next/button/Button.vue';
 import { useI18n } from 'vue-i18n';
 import { downloadCsvFile } from 'dashboard/helper/downloadHelper';
+import DurianOsExportsAPI from 'dashboard/api/durianOsExports';
 
 const props = defineProps({
   metric: {
@@ -186,6 +187,20 @@ const downloadHeatmapData = () => {
 
   // Download the file
   downloadCsvFile(fileName, csvContent);
+
+  // Durian OS data export log (ISS-601): who took the file, never its rows.
+  // Sent after the download; a failure here never touches it.
+  try {
+    DurianOsExportsAPI.report({
+      kind: props.downloadTitle,
+      file_name: fileName,
+      rows: rows.length - 1,
+      inbox: selectedInbox.value ? selectedInbox.value.name : '',
+      period: `${format(range.from, 'yyyy-MM-dd')} to ${format(to, 'yyyy-MM-dd')}`,
+    }).catch(() => {});
+  } catch {
+    // the log is never allowed to break the download
+  }
 };
 
 const [showInboxDropdown, toggleInboxDropdown] = useToggle();

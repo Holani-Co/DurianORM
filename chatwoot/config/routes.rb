@@ -117,6 +117,8 @@ Rails.application.routes.draw do
             get :monthly
             get :conversations
           end
+          # Durian OS data export log (ISS-601): a file the dashboard built in the browser, reported by ORM's server.
+          resources :durian_os_exports, only: [:create]
           # Durian — Settings → WhatsApp Billing: sending status, Pay Now link, Meta spend, failures by reason.
           resource :whatsapp_billing, controller: 'whatsapp_billing', only: [:show]
           # Durian — weekly Forwarded Emails report per email category (preview + send).

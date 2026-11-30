@@ -32,6 +32,7 @@ class Api::V1::Accounts::Integrations::ProductCatalogConfigController < Api::V1:
   # GET .../product_catalog_config/export — the live list as template CSV
   def export
     proxy_get('/admin/catalog-config/export')
+    log_durian_os_export if response.status == 200
   end
 
   # POST .../product_catalog_config/preview  body: { file_b64, filename } | { sheet_url }
@@ -63,6 +64,17 @@ class Api::V1::Accounts::Integrations::ProductCatalogConfigController < Api::V1:
 
   def check_admin_authorization
     raise Pundit::NotAuthorizedError unless Current.account_user&.administrator?
+  end
+
+  # Durian OS's data export log (ISS-601): the price list left as a CSV the browser saves. Who and how many rows,
+  # never the rows.
+  def log_durian_os_export
+    DurianOs::DataExports.log do
+      answer = JSON.parse(response.body.to_s)
+      csv = answer['csv'].to_s
+      { user: Current.user, what: 'Price list (product catalog)', data_class: 'stock',
+        file_name: answer['filename'].to_s.presence || 'price-list.csv', rows: [csv.lines.size - 1, 0].max }
+    end
   end
 
   # Stamp the acting admin's email so the bridge audit records who published.

@@ -21,6 +21,11 @@ class Api::V1::Accounts::ReviewsReportsController < Api::V1::Accounts::BaseContr
     send_data csv,
               filename: "google-reviews-report-#{since}_to_#{till}.csv",
               type: 'text/csv'
+    # Durian OS's data export log (ISS-601): who took the file, never its rows.
+    DurianOs::DataExports.log do
+      { user: Current.user, what: 'Google reviews report', data_class: 'customers_money',
+        file_name: "google-reviews-report-#{since}_to_#{till}.csv", filters: { from: since, to: till, inbox: inbox&.name } }
+    end
   end
 
   private

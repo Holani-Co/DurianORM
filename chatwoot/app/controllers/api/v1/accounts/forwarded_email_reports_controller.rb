@@ -33,6 +33,11 @@ class Api::V1::Accounts::ForwardedEmailReportsController < Api::V1::Accounts::Ba
                                               category: params[:category], category_name: category_name, week: week)
                                .deliver_later
     render json: { recipients: recipients }
+    # Durian OS's data export log (ISS-601): the Excel file left ORM by email. Who sent it and to whom, never its rows.
+    DurianOs::DataExports.log do
+      { user: Current.user, what: 'Forwarded emails report (emailed)', data_class: 'customers_money', format: 'xlsx',
+        filters: { category: category_name, week: week || 'last week', emailed_to: recipients } }
+    end
   end
 
   private

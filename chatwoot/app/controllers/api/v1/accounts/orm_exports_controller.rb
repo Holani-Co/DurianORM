@@ -23,20 +23,20 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
 
   def deals
     rows = tagged_conversations('deal-created').map { |c| deal_row(c) }
-    send_csv('orm-deals', DEAL_HEADERS, rows)
+    send_csv('orm-deals', DEAL_HEADERS, rows, what: 'Deals (Zoho import)')
   end
 
   def tickets
     headers = ['Created Time', 'Ticket No', 'Subject', 'Status', 'Source',
                'Contact Name', 'Email', 'Mobile', 'Channel']
     rows = tagged_conversations('zoho-ticket').flat_map { |c| ticket_rows(c) }
-    send_csv('orm-tickets', headers, rows)
+    send_csv('orm-tickets', headers, rows, what: 'Tickets')
   end
 
   def emi
     headers = ['Created Time', 'Contact Name', 'Email', 'Mobile', 'City', 'Channel']
     rows = tagged_conversations('emi-enquiry').map { |c| emi_row(c) }
-    send_csv('orm-emi-enquiries', headers, rows)
+    send_csv('orm-emi-enquiries', headers, rows, what: 'EMI enquiries')
   end
 
   def overview
@@ -55,7 +55,7 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
     ]
     data[:conversations][:by_channel].each { |ch, n| rows << ["Conversations · #{ch}", n] }
     data[:categories].each { |cat, n| rows << ["Enquiry · #{cat}", n] }
-    send_csv('orm-overview', %w[Metric Value], rows)
+    send_csv('orm-overview', %w[Metric Value], rows, what: 'ORM overview')
   end
 
   # Monthly management report for one calendar month (India time), as a PDF
@@ -68,9 +68,11 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
     if params[:file_format] == 'xlsx'
       send_data Reports::OrmMonthlyXlsx.new(data).render, filename: "durian-orm-report-#{month}.xlsx",
                                                           type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      log_export('Monthly management report', "durian-orm-report-#{month}.xlsx") { [nil, { month: month }] }
     else
       send_data Reports::OrmMonthlyPdf.new(data).render, filename: "durian-orm-report-#{month}.pdf",
                                                          type: 'application/pdf'
+      log_export('Monthly management report', "durian-orm-report-#{month}.pdf") { [nil, { month: month }] }
     end
   end
 
@@ -93,9 +95,26 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
     ).render
     send_data file, filename: "durian-conversations-#{Date.current}.xlsx",
                     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    log_export('Conversation export', "durian-conversations-#{Date.current}.xlsx") do
+      [scope.count, period_filters.merge(inboxes: inbox_ids, messages: params[:messages] == 'false' ? 'no' : 'yes')]
+    end
   end
 
   private
+
+  # Durian OS's data export log (ISS-601): who took which file, never its rows. The block gives [rows, filters];
+  # nothing in it can break the download already sent.
+  def log_export(what, file_name)
+    DurianOs::DataExports.log do
+      rows, filters = yield
+      { user: Current.user, what: what, data_class: 'customers_money', file_name: file_name, rows: rows, filters: filters }
+    end
+  end
+
+  def period_filters
+    ist = ->(time) { time.in_time_zone('Asia/Kolkata').strftime('%Y-%m-%d %H:%M') }
+    { from: ist.call(range.begin), to: ist.call(range.end) }
+  end
 
   def range
     since = Time.zone.at((params[:since].presence || 30.days.ago.to_i).to_i)
@@ -160,12 +179,13 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
     custom_attributes['retail_customer_phone'].presence || conv.contact&.phone_number
   end
 
-  def send_csv(name, headers, rows)
+  def send_csv(name, headers, rows, what:)
     csv = CSV.generate do |c|
       c << headers
       rows.each { |row| c << row }
     end
     send_data csv, filename: "#{name}-#{Date.current}.csv", type: 'text/csv'
+    log_export(what, "#{name}-#{Date.current}.csv") { [rows.size, period_filters] }
   end
 
   def check_authorization

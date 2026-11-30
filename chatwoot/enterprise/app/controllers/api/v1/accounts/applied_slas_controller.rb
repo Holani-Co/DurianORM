@@ -26,6 +26,12 @@ class Api::V1::Accounts::AppliedSlasController < Api::V1::Accounts::EnterpriseAc
     response.headers['Content-Type'] = 'text/csv'
     response.headers['Content-Disposition'] = 'attachment; filename=breached_conversation.csv'
     render layout: false, formats: [:csv]
+    # Durian OS's data export log (ISS-601): who took the file, never its rows.
+    DurianOs::DataExports.log do
+      { user: Current.user, what: 'SLA breaches', data_class: 'customers_money', file_name: 'breached_conversation.csv',
+        rows: @missed_applied_slas.size,
+        filters: %i[since until inbox_id team_id sla_policy_id label_list assigned_agent_id].index_with { |key| params[key] } }
+    end
   end
 
   private
