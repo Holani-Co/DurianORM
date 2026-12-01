@@ -446,6 +446,10 @@ CATALOG_QUOTE_MAX_AGE_DAYS = int(os.environ.get("CATALOG_QUOTE_MAX_AGE_DAYS", "4
 # webhook is refused. Rules themselves live in Settings → CRM WhatsApp Automation.
 CRM_AUTOMATION_WEBHOOK_SECRET = os.environ.get("CRM_AUTOMATION_WEBHOOK_SECRET", "")
 CRM_AUTOMATION_POLL_SECONDS = int(os.environ.get("CRM_AUTOMATION_POLL_SECONDS", "60"))
+# How often ORM looks in Zoho for newly created Deals / Leads (the "a new deal /
+# lead is created" rules, e.g. "your enquiry is registered"). Only while such a
+# rule is switched on.
+CRM_NEW_RECORD_POLL_SECONDS = int(os.environ.get("CRM_NEW_RECORD_POLL_SECONDS", "120"))
 
 # ── Deal stage sync ─────────────────────────────────────────────────────────
 # Once-a-day sweep that reads each open ORM deal's CURRENT Zoho Stage and writes

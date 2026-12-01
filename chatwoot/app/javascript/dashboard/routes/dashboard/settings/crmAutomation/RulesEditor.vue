@@ -109,7 +109,9 @@ function addRule() {
   });
 }
 const removeRule = rule => rules.value.splice(rules.value.indexOf(rule), 1);
-const isLeadRule = rule => rule.trigger === 'lead_created';
+// New-deal and new-lead rules have no stage: they run once, when ORM finds the record.
+const isLeadRule = rule =>
+  ['lead_created', 'deal_created'].includes(rule.trigger);
 
 const input =
   'px-2 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black-2 text-n-slate-12';
@@ -176,6 +178,9 @@ const input =
             <option value="deal_stage">
               {{ t('CRM_AUTOMATION_CONFIG.RULES.TRIGGER_DEAL') }}
             </option>
+            <option value="deal_created">
+              {{ t('CRM_AUTOMATION_CONFIG.RULES.TRIGGER_NEW_DEAL') }}
+            </option>
             <option value="lead_created">
               {{ t('CRM_AUTOMATION_CONFIG.RULES.TRIGGER_LEAD') }}
             </option>
@@ -191,7 +196,13 @@ const input =
           />
         </label>
         <p v-else class="self-end text-xs text-n-slate-10">
-          {{ t('CRM_AUTOMATION_CONFIG.RULES.LEAD_HINT') }}
+          {{
+            t(
+              rule.trigger === 'deal_created'
+                ? 'CRM_AUTOMATION_CONFIG.RULES.NEW_DEAL_HINT'
+                : 'CRM_AUTOMATION_CONFIG.RULES.LEAD_HINT'
+            )
+          }}
         </p>
         <label class="text-xs text-n-slate-11">
           {{ t('CRM_AUTOMATION_CONFIG.RULES.DELAY') }}

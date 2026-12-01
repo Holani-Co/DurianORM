@@ -4134,7 +4134,7 @@ def test_auto_refuses_mismatched_or_unready_templates(monkeypatch):
 def test_auto_validate_and_defaults():
     import crm_automation as ca
     v = ca.validate(ca.DEFAULT_DOC)
-    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 16
+    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 20
     assert not any(r["enabled"] for r in ca.DEFAULT_DOC["rules"])   # off until filters are set
     bad = {"inbox_id": 25, "rules": [_rule(stage=""), _rule(delay=9999)],
            "team": [{"owner": "X", "phone": "12"}]}
@@ -5298,7 +5298,8 @@ def test_live_doc_gains_nurture_and_drops_unused_fur_rules():
     ids = [r["id"] for r in out["rules"]]
     assert "fur_qualified" not in ids and "fur_followup_1" in ids     # a used rule is kept
     assert "furniture_msg1" in ids and "franchise_msg1" in ids
-    assert {ln["id"] for ln in out["lines"]} == {"fhc", "furniture", "doors", "franchise"}
+    assert {ln["id"] for ln in out["lines"]} == {"fhc", "furniture", "doors", "franchise",
+                                                 "new_enquiry_furniture", "new_enquiry_fhc"}
     assert ca.with_lines(out) == out                                    # idempotent
 
 
@@ -6046,3 +6047,197 @@ def test_doors_account_never_asks_which_line():
     block = sa._enquiry_checklist({"identity": {}, "location": {}}, conv, vertical="doors")
     assert "Product line: doors — this account's line" in block and "never ask which" in block
     assert "Unknown until they say" not in block
+
+
+# --- "Your enquiry is registered" for every new CRM enquiry: ORM finds new deals
+# and leads in Zoho itself; FHC / modular go from the FHC number, the rest from
+# the furniture number.
+
+_REGISTERED = {"name": "durian_enquiry_registered", "language": "en", "status": "APPROVED",
+               "category": "UTILITY", "components": [{"type": "BODY", "text":
+               "Hi {{1}},\n\nYour {{2}} enquiry with Durian has been registered. "
+               "Your reference number is {{3}}."}]}
+
+
+def _registered_setup(monkeypatch, deal=None, lead=None, rule_ids=None):
+    import crm_automation as ca
+    import config_store
+    _, cw, state = _auto_setup(monkeypatch, [], deal=deal, cw=_AutoCW(templates=[_REGISTERED]))
+    doc = ca.get_doc()
+    ids = rule_ids or {r["id"] for r in ca.ENQUIRY_RULES}
+    for r in doc["rules"]:
+        r["enabled"] = r["id"] in ids
+    doc["enabled"] = True
+    config_store.publish(doc, domain=config_store.CRM_AUTOMATION)
+    state["lead"] = lead or _lead()
+
+    async def fetch_lead(lead_id):
+        return state["lead"]
+    monkeypatch.setattr(ca, "_fetch_lead", fetch_lead)
+    inboxes = []
+
+    async def ensure(inbox_id, phone, name=""):
+        inboxes.append(inbox_id)
+        return 70, 700
+    monkeypatch.setattr(cw, "ensure_whatsapp_conversation", ensure)
+    return ca, cw, state, inboxes
+
+
+def _fb_deal(**extra):
+    from datetime import datetime, timezone
+    fields = dict(Layout={"name": "Standard"}, Business_Verticals=["Doors"],
+                  Lead_Source="FB Campaign Form", Deal_No="D-540071",
+                  Created_Time=datetime.now(timezone.utc).isoformat())
+    fields.update(extra)
+    stage = fields.pop("Stage", "Qualified Deal (Please Select This )")
+    return _ws_deal(stage=stage, **fields)
+
+
+def test_enquiry_registered_defaults():
+    import crm_automation as ca
+    rules = {r["id"]: r for r in ca.DEFAULT_DOC["rules"]}
+    lines = {ln["id"]: ln for ln in ca.DEFAULT_DOC["lines"]}
+    assert lines["new_enquiry_furniture"]["inbox_id"] == 29
+    assert lines["new_enquiry_fhc"]["inbox_id"] == 25
+    reg = [r for r in ca.DEFAULT_DOC["rules"] if r["id"].startswith("registered_")]
+    assert {(r["line"], r["trigger"]) for r in reg} == {
+        ("new_enquiry_furniture", "deal_created"), ("new_enquiry_furniture", "lead_created"),
+        ("new_enquiry_fhc", "deal_created"), ("new_enquiry_fhc", "lead_created")}
+    assert all(r["template"] == "durian_enquiry_registered" and not r["enabled"]
+               and r["phone_group"] == "enquiry_registered" for r in reg)
+    assert rules["registered_fhc_deal"]["variables"][1] == {"source": "product_or_line",
+                                                            "fallback": "home interiors"}
+    assert ca.validate(ca.DEFAULT_DOC)["ok"]
+
+
+def test_enquiry_number_and_product_line():
+    import crm_automation as ca
+    std = {"Layout": {"name": "Standard"}}
+    assert ca.whatsapp_number_of({"Layout": {"name": "Home Studio"}}) == "fhc"
+    assert ca.whatsapp_number_of(dict(std, Business_Verticals=["Wardrobe"])) == "fhc"
+    for v in (["Doors"], ["Furniture"], [], ["Veneer"], ["Dealership / Franchise"]):
+        assert ca.whatsapp_number_of(dict(std, Business_Verticals=v)) == "furniture"
+    assert ca.product_line(dict(std, Business_Verticals=["Door"])) == "doors"
+    assert ca.product_line(dict(std, Business_Verticals=["Dealership / Franchise"])) == "franchise"
+    assert ca.product_line({"Layout": {"name": "Home Studio"}}) == "home interiors"
+    assert ca.product_line(dict(std, Business_Verticals=["Other Verticals"])) == ""
+    assert ca.filters_match({"match": [{"field": "Lead_Source", "op": "not_one_of",
+                                        "value": "Showroom, Old Client"}]},
+                            {"Lead_Source": "old client"})[0] is False
+
+
+def test_new_furniture_number_deal_is_told_its_enquiry_is_registered(monkeypatch):
+    import asyncio
+    ca, cw, state, inboxes = _registered_setup(monkeypatch, deal=_fb_deal())
+    out = asyncio.run(ca.handle_new_deal("555"))
+    assert [(o["rule"], o["status"]) for o in out] == [("registered_furniture_deal", "sent")]
+    assert inboxes == [29]
+    _, _, params = cw.sent[0]
+    assert params["name"] == "durian_enquiry_registered" and params["category"] == "UTILITY"
+    assert params["processed_params"]["body"] == {"1": "Ravi Kumar", "2": "doors", "3": "D-540071"}
+    assert "new deal D-540071 (FB Campaign Form)" in cw.notes[0]
+    assert asyncio.run(ca.handle_new_deal("555"))[0]["status"] == "already handled"
+
+
+def test_fhc_deal_goes_from_the_fhc_number(monkeypatch):
+    import asyncio
+    deal = _fb_deal(Layout={"name": "Home Studio"}, Business_Verticals=[], Lead_Source="Website")
+    ca, cw, _, inboxes = _registered_setup(monkeypatch, deal=deal)
+    out = asyncio.run(ca.handle_new_deal("555"))
+    assert [o["rule"] for o in out] == ["registered_fhc_deal"] and inboxes == [25]
+    assert cw.sent[0][2]["processed_params"]["body"]["2"] == "home interiors"
+
+
+def test_showroom_closed_and_orm_deals_get_nothing(monkeypatch):
+    import asyncio
+    for extra in ({"Lead_Source": "Showroom"}, {"Lead_Source": "Old Client"},
+                  {"Stage": "Closed Won"},
+                  {"Description": "Category:  enquiry\nChatwoot:  https://orm/app/accounts/1/conversations/5"}):
+        ca, cw, _, _ = _registered_setup(monkeypatch, deal=_fb_deal(**extra))
+        assert asyncio.run(ca.handle_new_deal("555")) == [] and not cw.sent, extra
+
+
+def test_lead_then_its_deal_hear_it_once(monkeypatch):
+    import asyncio
+    lead = _lead(Mobile="9876543210")
+    ca, cw, state, _ = _registered_setup(monkeypatch, deal=_fb_deal(Mobile="98765 43210",
+                                                                    Business_Verticals=["Furniture"]),
+                                         lead=lead)
+    out = asyncio.run(ca.handle_lead("77"))
+    assert out[0]["rule"] == "registered_furniture_lead" and out[0]["status"] == "sent"
+    assert cw.sent[0][2]["processed_params"]["body"] == {"1": "Asha Rao", "2": "furniture",
+                                                         "3": "9876543210"}
+    out = asyncio.run(ca.handle_new_deal("555"))      # the lead converted to a deal
+    assert out[0]["status"] == "skipped" and "already got this message" in out[0]["detail"]
+    assert len(cw.sent) == 1
+
+
+def test_poll_starts_from_now_then_runs_new_records(monkeypatch):
+    import asyncio
+    from datetime import timedelta
+    ca, cw, state, _ = _registered_setup(monkeypatch, deal=_fb_deal())
+    now = ca._now()
+    listed, handled = {"Deals": [], "Leads": []}, []
+
+    async def req(method, path, params=None, json_body=None):
+        return {"data": sorted(listed[path.strip("/")], key=lambda r: r["Created_Time"],
+                               reverse=True), "info": {"more_records": False}}
+    monkeypatch.setattr(ca.zoho_crm, "_crm_request", req)
+
+    async def new_deal(i):
+        handled.append(("deal", i))
+        return []
+
+    async def new_lead(i):
+        handled.append(("lead", i))
+        return []
+    monkeypatch.setattr(ca, "handle_new_deal", new_deal)
+    monkeypatch.setattr(ca, "handle_lead", new_lead)
+    listed["Deals"] = [{"id": "old", "Created_Time": (now - timedelta(minutes=10)).isoformat()}]
+    assert asyncio.run(ca.poll_new_records()) == 0 and handled == []     # first look: start point only
+    ts = lambda s: (ca._now() - timedelta(seconds=s)).isoformat()
+    listed["Deals"] += [{"id": "d1", "Created_Time": ts(100)}, {"id": "fresh", "Created_Time": ts(5)}]
+    listed["Leads"] = [{"id": "l1", "Created_Time": ts(95)}]
+    # make the stored start point a little older so d1 / l1 fall after it
+    for m in ("Deals", "Leads"):
+        ca._set_cursor(m, ca._now() - timedelta(seconds=120))
+    assert asyncio.run(ca.poll_new_records()) == 2
+    assert handled == [("deal", "d1"), ("lead", "l1")]                    # "fresh" waits to settle
+    handled.clear()
+    assert asyncio.run(ca.poll_new_records()) == 0                        # nothing twice
+
+
+def test_poll_does_nothing_while_the_rules_are_off(monkeypatch):
+    import asyncio
+    ca, cw, _, _ = _registered_setup(monkeypatch, rule_ids={"furniture_msg1"})
+    calls = []
+
+    async def req(*a, **k):
+        calls.append(a)
+        return {"data": []}
+    monkeypatch.setattr(ca.zoho_crm, "_crm_request", req)
+    asyncio.run(ca.poll_new_records())
+    asyncio.run(ca.poll_new_records())
+    assert calls == [] and ca._cursor("Deals") is not None
+
+
+def test_enquiry_names_the_product_when_the_form_has_one(monkeypatch):
+    import asyncio
+    import crm_automation as ca
+    cat = {"JACKLIN/A/KB": {"family": "JACKLIN", "name": "KING BED", "category": "BEDS"},
+           "VIVIAN/3": {"family": "VIVIAN", "name": "3 SEATER", "category": "RECLINING SOFAS"}}
+    monkeypatch.setattr(ca.product_catalog, "get",
+                        lambda sku: dict(cat[sku], sku=sku) if sku in cat else None)
+    assert ca.enquired_product({"SKU_Name": ["JACKLIN/A/KB"]}) == "Jacklin King Bed"
+    assert ca.enquired_product({"SKU_Name": ["VIVIAN/3"]}) == "Vivian 3 Seater Recliner"
+    assert ca.enquired_product({"SKU_Name": ["MALIBU/CT"]}) == "Malibu"       # not in the catalog
+    assert ca.enquired_product({"SKU_Name": ["DWS/34723/A"]}) == ""
+    assert ca.enquired_product({"Requirements": ["Kitchen", "Wardrobe"]}) == "kitchen and wardrobe"
+    assert ca.enquired_product({"what_are_you_looking_for": "sliding_wardrobe"}) == "sliding wardrobe"
+    assert ca.enquired_product({"what_are_you_looking_for": "need_expert_recommendation"}) == ""
+    assert ca.enquired_product({"Product_Category": ["Living"]}) == ""
+    deal = _fb_deal(Lead_Source="Website", Integration_Source="Website - Sold Out",
+                    SKU_Name=["JACKLIN/A/KB"], Business_Verticals=["Furniture"])
+    ca_, cw, _, _ = _registered_setup(monkeypatch, deal=deal)
+    asyncio.run(ca_.handle_new_deal("555"))
+    assert cw.sent[0][2]["processed_params"]["body"]["2"] == "Jacklin King Bed"

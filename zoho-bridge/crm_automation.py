@@ -41,6 +41,7 @@ import chatwoot
 import config
 import config_store
 import owner_sync
+import product_catalog
 import store_locator
 import zoho_crm
 
@@ -48,9 +49,12 @@ _DB_PATH = os.environ.get(
     "CRM_AUTOMATION_DB", os.path.join(os.path.dirname(__file__), "crm_automation.db"))
 _lock = threading.Lock()
 
-OPS = ("equals", "contains", "blank_or_contains", "not_empty", "not_contains")
-# What starts a rule: a Deal reaching a stage, or a new Lead.
-TRIGGERS = ("deal_stage", "lead_created")
+OPS = ("equals", "contains", "blank_or_contains", "not_empty", "not_contains",
+       "one_of", "not_one_of")
+# What starts a rule: a Deal reaching a stage, a new Lead, or a new Deal. New
+# deals and leads are found by ORM itself (poll_new_records) — no Zoho workflow.
+TRIGGERS = ("deal_stage", "lead_created", "deal_created")
+NO_STAGE_TRIGGERS = ("lead_created", "deal_created")
 # Where a template variable's value comes from. "field:<API_Name>" reads any
 # Deal field; "text:<words>" is a fixed value.
 SOURCES = {
@@ -61,6 +65,9 @@ SOURCES = {
     "deal_number": "Deal number",
     "deal_name": "Deal name",
     "stage": "Deal stage",
+    "product_line": "Product line in words (furniture, doors, home interiors …)",
+    "product_or_line": "The product they enquired about (e.g. Jacklin King Bed), else the product line",
+    "reference": "Reference number (the deal number; a lead's mobile number)",
 }
 
 _WS_STAGE_QUALIFIED = "Qualified Deal (Please Select This )"
@@ -71,6 +78,16 @@ _WS_VARS_EXEC_PHONE = _WS_VARS_EXEC + [{"source": "owner_phone", "fallback": "th
 # store manager, {{3}} their phone. Used to fill in variables a rule is missing.
 STANDARD_VARIABLES = _WS_VARS_EXEC_PHONE
 _NO_FILTER = [{"field": "", "op": "contains", "value": ""}]
+
+# Which WhatsApp number speaks for an enquiry: the FHC number for Home Studio /
+# modular interiors, the furniture number for everything else (furniture, doors,
+# franchise, plywood, veneer …). Not a Zoho field — worked out from the record,
+# so a product line can filter on it like one.
+NUMBER_FIELD = "ORM_WhatsApp_Number"
+_FHC_WORDS = ("home studio", "wardrobe", "modular", "full home", "interior", "kitchen")
+_LINE_WORDS = {"door": "doors", "doors": "doors", "door / plywood / veneer": "doors",
+               "dealership / franchise": "franchise", "franchise": "franchise",
+               "other verticals": "", "other internal business enquiry": ""}
 
 
 def _rule(rid, line, name, stage, template, variables, delay_hours=0, *,
@@ -147,6 +164,53 @@ FURNITURE_RULES = (_nurture("furniture", "Furniture", "Furniture", "furniture", 
                    + _nurture("doors", "Doors", "Doors", "doors", "Door")
                    + _nurture("franchise", "Franchise", "the Durian franchise",
                               "furniture", "Furniture")[:1])
+# "Your enquiry is registered" (UTILITY template durian_enquiry_registered:
+# {{1}} name, {{2}} the product they asked about — "Jacklin King Bed" from a
+# website "Notify me" — else the product line, {{3}} reference). Meta rejects
+# "thank you for your enquiry" wording as Utility (INCORRECT_CATEGORY, 1 Dec),
+# so this confirmation wording stays. for every new enquiry in
+# Zoho — Facebook / website forms, GMB, toll free, newspaper … — found by ORM
+# itself, whatever stage it was created at. FHC / modular interiors enquiries
+# go from the FHC number, everything else from the furniture number. Left out:
+# closed deals, deals ORM created itself (the chat already confirmed them; their
+# Description carries the "Chatwoot:" link) and the sources below (showroom
+# walk-ins, the sales team's own leads, warranty / service). One number hears
+# it at most once a week, whether from a lead or a deal.
+ENQUIRY_LINES = [
+    {"id": "new_enquiry_furniture", "name": "New enquiry · Furniture number", "enabled": True,
+     "inbox_id": 29, "match": [{"field": NUMBER_FIELD, "op": "equals", "value": "furniture"}]},
+    {"id": "new_enquiry_fhc", "name": "New enquiry · FHC number", "enabled": True,
+     "inbox_id": 25, "match": [{"field": NUMBER_FIELD, "op": "equals", "value": "fhc"}]},
+]
+NOT_ONLINE_SOURCES = ("Showroom, Walk-In, Old Client, Old Contact, Cold Calling, Cold Call, GEM, "
+                      "Tender Demand, KAM, Architect/Designer, Via Architect, Via Contractor, "
+                      "PA - Self Source, Partner Onboarding, Referred By Door Team, "
+                      "Referred by Project team, Employee Referral, Warranty Page, "
+                      "Not Fit In Durian, Chatwoot, DurianORM, Durian0RM")
+_ENQUIRY_MATCH = [{"field": "Stage", "op": "not_contains", "value": "Closed"},
+                  {"field": "Lead_Source", "op": "not_one_of", "value": NOT_ONLINE_SOURCES},
+                  {"field": "Description", "op": "not_contains", "value": "Chatwoot:"}]
+
+
+def _enquiry_rules():
+    out = []
+    for line, label, word in (("new_enquiry_furniture", "Furniture number", "furniture"),
+                              ("new_enquiry_fhc", "FHC number", "home interiors")):
+        for trigger, what in (("deal_created", "new deal"), ("lead_created", "new lead")):
+            rid = f"{line.replace('new_enquiry_', 'registered_')}_{trigger.split('_')[0]}"
+            rule = _rule(rid, line, f"{label} · Enquiry registered ({what})", "",
+                         "durian_enquiry_registered",
+                         [{"source": "contact_name", "fallback": "there"},
+                          {"source": "product_or_line", "fallback": word},
+                          {"source": "reference", "fallback": ""}],
+                         trigger=trigger, language="en", match=_ENQUIRY_MATCH,
+                         still_in_stage=False, max_age_days=3, once_per_phone_days=7)
+            rule["phone_group"] = "enquiry_registered"
+            out.append(rule)
+    return out
+
+
+ENQUIRY_RULES = _enquiry_rules()
 # Furniture rules of the first draft (fur_crm_* templates that were never
 # created): replaced by the nurture rules while still switched off.
 _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
@@ -155,7 +219,7 @@ _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
 DEFAULT_DOC = {
     "enabled": False,
     "team": [],
-    "lines": DEFAULT_LINES,
+    "lines": DEFAULT_LINES + ENQUIRY_LINES,
     "rules": [
         _rule("ws_qualified", "fhc", "Workspaces · Qualified", _WS_STAGE_QUALIFIED,
               "durian_ws_qualified", _WS_VARS_EXEC_PHONE),
@@ -171,7 +235,7 @@ DEFAULT_DOC = {
               "durian_ws_closed_lost", _WS_VARS_NAME),
         _rule("ws_closed_won", "fhc", "Workspaces · Closed Won", "Closed Won",
               "durian_ws_closed_won", _WS_VARS_NAME),
-    ] + FURNITURE_RULES,
+    ] + FURNITURE_RULES + ENQUIRY_RULES,
 }
 
 
@@ -182,7 +246,7 @@ def with_lines(doc: dict) -> dict:
     from before the lead nurture gains the Doors / Franchise lines and the
     nurture rules (switched off), replacing the never-used fur_* rules."""
     if doc.get("lines"):
-        return _with_nurture(doc)
+        return _with_enquiry(_with_nurture(doc))
     out = json.loads(json.dumps(doc))
     out["lines"] = json.loads(json.dumps(DEFAULT_LINES))
     out["lines"][0]["inbox_id"] = int(doc.get("inbox_id") or 25)
@@ -190,7 +254,7 @@ def with_lines(doc: dict) -> dict:
     for rule in out.get("rules") or []:
         rule.setdefault("line", "fhc")
     out["rules"] = (out.get("rules") or []) + json.loads(json.dumps(FURNITURE_RULES))
-    return out
+    return _with_enquiry(out)
 
 
 def _with_nurture(doc: dict) -> dict:
@@ -205,6 +269,19 @@ def _with_nurture(doc: dict) -> dict:
         out["rules"] = [r for r in out["rules"]
                         if not (r.get("id") in _LEGACY_FURNITURE_IDS and not r.get("enabled"))]
         out["rules"] += json.loads(json.dumps(FURNITURE_RULES))
+    return out
+
+
+def _with_enquiry(doc: dict) -> dict:
+    """A document from before the "enquiry registered" rules gains their two
+    number lines and the four rules, switched off."""
+    ids = {r.get("id") for r in doc.get("rules") or []}
+    have_lines = {ln.get("id") for ln in doc.get("lines") or []}
+    if ENQUIRY_RULES[0]["id"] in ids and {ln["id"] for ln in ENQUIRY_LINES} <= have_lines:
+        return doc
+    out = json.loads(json.dumps(doc))
+    out["lines"] += [json.loads(json.dumps(ln)) for ln in ENQUIRY_LINES if ln["id"] not in have_lines]
+    out["rules"] += [json.loads(json.dumps(r)) for r in ENQUIRY_RULES if r["id"] not in ids]
     return out
 
 
@@ -287,6 +364,8 @@ def _norm(s) -> str:
 
 
 def _value(deal: dict, field: str) -> str:
+    if field == NUMBER_FIELD:
+        return whatsapp_number_of(deal)
     v = deal.get(field)
     if isinstance(v, dict):
         v = v.get("name") or v.get("display_value") or v.get("id")
@@ -295,13 +374,75 @@ def _value(deal: dict, field: str) -> str:
     return "" if v is None else str(v)
 
 
+def whatsapp_number_of(record: dict) -> str:
+    """"fhc" for a Home Studio layout or a modular / interiors vertical, else "furniture"."""
+    if _norm(_value(record, "Layout")) == "home studio":
+        return "fhc"
+    verticals = _norm(_value(record, "Business_Verticals"))
+    return "fhc" if any(w in verticals for w in _FHC_WORDS) else "furniture"
+
+
+def product_line(record: dict) -> str:
+    """The enquiry's product line in plain words for a message ("doors")."""
+    if whatsapp_number_of(record) == "fhc":
+        return "home interiors"
+    raw = record.get("Business_Verticals")
+    first = (raw[0] if isinstance(raw, list) and raw else str(raw or "").split(",")[0])
+    word = _norm(first)
+    return _LINE_WORDS.get(word, word)
+
+
+# What a seater is, by catalog category ("Vivian 3 Seater Recliner").
+_SEATER_NOUN = {"sofas": "Sofa", "reclining sofas": "Recliner", "dining sets": "Dining Set",
+                "sofa cum beds": "Sofa Cum Bed"}
+_PRODUCT_MAX = 60
+
+
+def _as_list(v) -> list[str]:
+    if isinstance(v, list):
+        return [str((x or {}).get("name") if isinstance(x, dict) else x or "").strip() for x in v]
+    return [x.strip() for x in str(v or "").split(",")]
+
+
+def _sku_name(sku: str) -> str:
+    """A website SKU as words: "JACKLIN/A/KB" → "Jacklin King Bed" from the
+    product catalog, else the collection name ("MALIBU/CT" → "Malibu")."""
+    p = product_catalog.get(sku)
+    if p and p.get("family"):
+        name = f"{p['family']} {p.get('name') or ''}".strip()
+        noun = _SEATER_NOUN.get(_norm(p.get("category")))
+        if noun and "seater" in _norm(p.get("name")):
+            name += f" {noun}"
+        return name.title()
+    family = str(sku or "").split("/")[0].strip()
+    return family.title() if len(family) >= 4 and family.isalpha() else ""
+
+
+def enquired_product(record: dict) -> str:
+    """The product the customer enquired about, when the form recorded one: the
+    website's "Notify me" / office-furniture SKU, an FHC form's requirements, a
+    Facebook form's sub-category or "what are you looking for". "" if none."""
+    for sku in _as_list(record.get("SKU_Name")) + _as_list(record.get("Product_SKU_Name")):
+        if sku and (name := _sku_name(sku)):
+            return name[:_PRODUCT_MAX]
+    for field in ("Requirements", "Sub_Products_Category", "what_are_you_looking_for"):
+        items = [x.replace("_", " ").strip().lower() for x in _as_list(record.get(field))]
+        items = [x for x in items if x and x != "-none-" and not any(
+            w in x for w in ("recommend", "expert", "other", "not sure"))][:3]
+        if items:
+            text = items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+            if len(text) <= _PRODUCT_MAX:
+                return text
+    return ""
+
+
 def trigger_of(rule: dict) -> str:
     return rule.get("trigger") if rule.get("trigger") in TRIGGERS else "deal_stage"
 
 
 def stage_matches(rule: dict, deal: dict) -> bool:
-    """A deal rule: the deal is at the rule's stage. A lead rule has no stage."""
-    if trigger_of(rule) == "lead_created":
+    """A stage rule: the deal is at the rule's stage. New-deal / new-lead rules have none."""
+    if trigger_of(rule) in NO_STAGE_TRIGGERS:
         return True
     return bool(rule.get("stage")) and _norm(rule["stage"]) == _norm(deal.get("Stage"))
 
@@ -318,7 +459,10 @@ def filters_match(rule: dict, deal: dict) -> tuple[bool, str]:
         if not field:
             continue
         have = _value(deal, field)
+        options = [_norm(x) for x in str(want).split(",") if x.strip()]
         ok = (bool(have.strip()) if op == "not_empty"
+              else _norm(have) in options if op == "one_of"
+              else _norm(have) not in options if op == "not_one_of"
               else _norm(want) in _norm(have) if op == "contains"
               else _norm(want) not in _norm(have) if op == "not_contains"
               else not have.strip() or _norm(want) in _norm(have) if op == "blank_or_contains"
@@ -415,12 +559,24 @@ def resolve_variable(var: dict, deal: dict, team: list) -> str:
         "deal_number": _value(deal, config.ZOHO_CRM_DEAL_NUMBER_FIELD or "Deal_No"),
         "deal_name": _value(deal, "Deal_Name"),
         "stage": _value(deal, "Stage"),
+        "product_line": product_line(deal) if src == "product_line" else "",
+        "product_or_line": (enquired_product(deal) or product_line(deal))
+        if src == "product_or_line" else "",
+        "reference": _reference(deal) if src == "reference" else "",
     }.get(src)
     if value is None and src.startswith("field:"):
         value = _value(deal, src[6:].strip())
     if value is None and src.startswith("text:"):
         value = src[5:]
     return (value or "").strip() or str(var.get("fallback") or "").strip()
+
+
+def _reference(record: dict) -> str:
+    """What the customer quotes on the helpline: the Deal No, or for a lead (Zoho
+    Leads have no number) the mobile the lead is filed under."""
+    if _is_lead(record):
+        return customer_phone(record)[-10:]
+    return _value(record, config.ZOHO_CRM_DEAL_NUMBER_FIELD or "Deal_No")
 
 
 def customer_phone(deal: dict) -> str:
@@ -508,7 +664,7 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
     phone = re.sub(r"\D", "", to_phone) if to_phone else customer_phone(deal)
     if not phone:
         return {"status": "skipped", "detail": "the deal has no valid mobile number", "phone": ""}
-    if not test and _sent_to_phone_recently(rule.get("id"), phone,
+    if not test and _sent_to_phone_recently(_phone_group(doc, rule), phone,
                                             int(rule.get("once_per_phone_days") or 0)):
         return {"status": "skipped", "phone": phone,
                 "detail": f"this number already got this message in the last "
@@ -551,9 +707,12 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
             await chatwoot.send_template_message(conv_id, _render(info["body"], values), {
                 "name": tpl.get("name"), "language": tpl.get("language"),
                 "category": tpl.get("category"), "processed_params": processed})
+        source = f" ({_value(deal, 'Lead_Source')})" if _value(deal, "Lead_Source") else ""
         if _is_lead(deal):
-            where = (f"new lead {deal.get('id')}"
-                     + (f" ({_value(deal, 'Lead_Source')})" if _value(deal, "Lead_Source") else ""))
+            where = f"new lead {deal.get('id')}{source}"
+        elif trigger_of(rule) == "deal_created":
+            where = (f"new deal {_value(deal, config.ZOHO_CRM_DEAL_NUMBER_FIELD or 'Deal_No') or deal.get('id')}"
+                     f"{source}")
         else:
             where = (f"deal {_value(deal, config.ZOHO_CRM_DEAL_NUMBER_FIELD or 'Deal_No') or deal.get('id')} "
                      f"is at stage “{_value(deal, 'Stage')}”")
@@ -614,15 +773,30 @@ def _too_old(rule: dict, record: dict) -> bool:
     return _now() - ts > timedelta(days=days)
 
 
-def _sent_to_phone_recently(rule_id: str, phone: str, days: int) -> bool:
-    """This rule already reached this number within `days` (another deal for
-    the same person)."""
+def _phone_group(doc: dict, rule: dict) -> list[str]:
+    """The rules that count as "this message" for the once-per-number limit: the
+    rule itself, or every rule sharing its phone_group (the new-deal and new-lead
+    "enquiry registered" rules — a website lead later converted to a deal, or a
+    person with two Facebook deals, hears it once)."""
+    group = str(rule.get("phone_group") or "").strip()
+    if not group:
+        return [str(rule.get("id"))]
+    return [str(r.get("id")) for r in doc.get("rules") or []
+            if str(r.get("phone_group") or "").strip() == group] or [str(rule.get("id"))]
+
+
+def _sent_to_phone_recently(rule_ids, phone: str, days: int) -> bool:
+    """One of these rules already reached this number within `days` (another
+    deal / lead for the same person)."""
     if not days or not phone:
         return False
+    ids = [rule_ids] if isinstance(rule_ids, str) else list(rule_ids)
     since = (_now() - timedelta(days=days)).isoformat()
+    marks = ",".join("?" * len(ids))
     with _lock, _conn() as c:
-        row = c.execute("SELECT 1 FROM runs WHERE rule_id = ? AND phone = ? AND status = 'sent' "
-                        "AND updated_at >= ? LIMIT 1", (rule_id, phone, since)).fetchone()
+        row = c.execute(f"SELECT 1 FROM runs WHERE rule_id IN ({marks}) AND phone = ? "
+                        "AND status = 'sent' AND updated_at >= ? LIMIT 1",
+                        (*ids, phone, since)).fetchone()
     return row is not None
 
 
@@ -644,6 +818,16 @@ async def handle_deal(deal_id: str) -> list[dict]:
         deal = await _fetch_deal(str(deal_id))
     return await _run_rules(doc, _active_rules(doc, "deal_stage"), deal, str(deal_id),
                             _value(deal, "Stage"))
+
+
+async def handle_new_deal(deal_id: str) -> list[dict]:
+    """A deal was created: send or schedule every matching new-deal rule (once each)."""
+    doc = get_doc()
+    if not doc.get("enabled"):
+        return [{"status": "skipped", "detail": "automation is switched off"}]
+    deal = await _fetch_deal(str(deal_id))
+    return await _run_rules(doc, _active_rules(doc, "deal_created"), deal, str(deal_id),
+                            _value(deal, "Stage") or "deal created")
 
 
 async def handle_lead(lead_id: str) -> list[dict]:
@@ -746,6 +930,7 @@ async def preview(deal_id: str) -> dict:
         rows.append({
             "rule": rule.get("id"), "name": rule.get("name"), "enabled": bool(rule.get("enabled")),
             "stage_matches": False if lead_rule else stage_matches(rule, deal),
+            "trigger": trigger_of(rule),
             "filters_match": ok_f,
             "why_not": "runs when a new lead is created, not for deals" if lead_rule else why,
             "template_found": bool(tpl),
@@ -814,12 +999,107 @@ def validate(doc) -> dict:
     return {"ok": not errors, "errors": errors, "warnings": warnings}
 
 
+# ── new deals / leads, found by ORM (no Zoho workflow needed) ─────────────────
+#
+# Every CRM_NEW_RECORD_POLL_SECONDS ORM lists the Deals and Leads created since
+# it last looked and runs the "deal_created" / "lead_created" rules on each —
+# Facebook forms, website forms, toll-free and GMB entries alike, at whatever
+# stage they were created. A record is picked up once it is NEW_RECORD_SETTLE
+# old (Zoho's own create rules — stage, owner — have run by then). The first
+# look, or any look while no such rule is on, only sets the starting point:
+# switching a rule on never messages older enquiries.
+
+NEW_RECORD_SETTLE = timedelta(seconds=90)
+_POLL_MODULES = (("Deals", "deal_created"), ("Leads", "lead_created"))
+_POLL_MAX_PAGES = 10
+
+
+def _cursor(module: str) -> datetime | None:
+    with _lock, _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS cursors (module TEXT PRIMARY KEY, at TEXT NOT NULL)")
+        row = c.execute("SELECT at FROM cursors WHERE module = ?", (module,)).fetchone()
+    return datetime.fromisoformat(row["at"]) if row else None
+
+
+def _set_cursor(module: str, at: datetime) -> None:
+    with _lock, _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS cursors (module TEXT PRIMARY KEY, at TEXT NOT NULL)")
+        c.execute("INSERT INTO cursors (module, at) VALUES (?, ?) "
+                  "ON CONFLICT(module) DO UPDATE SET at = excluded.at", (module, at.isoformat()))
+
+
+def _created(record: dict) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(str(record.get("Created_Time") or ""))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+async def _created_between(module: str, after: datetime, until: datetime) -> list[dict]:
+    """[{id, Created_Time}] created in (after, until], oldest first."""
+    out, token = [], None
+    for _ in range(_POLL_MAX_PAGES):
+        params = {"fields": "Created_Time", "sort_by": "Created_Time", "sort_order": "desc",
+                  "per_page": 200}
+        if token:
+            params["page_token"] = token
+        r = await zoho_crm._crm_request("GET", f"/{module}", params=params)
+        older = False
+        for rec in r.get("data") or []:
+            ts = _created(rec)
+            if ts is None:
+                continue
+            if ts <= after:
+                older = True
+                break
+            if ts <= until:
+                out.append(rec)
+        info = r.get("info") or {}
+        token = info.get("next_page_token")
+        if older or not info.get("more_records") or not token:
+            break
+    return sorted(out, key=_created)
+
+
+async def poll_new_records() -> int:
+    """Run the new-deal / new-lead rules on records created since the last look."""
+    doc = get_doc()
+    done = 0
+    for module, trigger in _POLL_MODULES:
+        until = _now() - NEW_RECORD_SETTLE
+        after = _cursor(module)
+        if after is None or not doc.get("enabled") or not _active_rules(doc, trigger):
+            _set_cursor(module, until)
+            continue
+        for rec in await _created_between(module, after, until):
+            try:
+                res = await (handle_new_deal(rec["id"]) if module == "Deals"
+                             else handle_lead(rec["id"]))
+                if res:
+                    print(f"[crm-automation] new {module[:-1].lower()} {rec['id']}: {res}")
+            except Exception as e:
+                print(f"[crm-automation] new {module[:-1].lower()} {rec.get('id')} failed: {e}")
+            done += 1
+        _set_cursor(module, until)
+    return done
+
+
 async def run_forever():
-    """Every minute: send the follow-ups that are due. Boot-safe."""
+    """Every minute: send the follow-ups that are due; every
+    CRM_NEW_RECORD_POLL_SECONDS: look for new deals and leads. Boot-safe."""
     init()
+    last_poll = None
     while True:
         try:
             await run_due()
         except Exception as e:
             print(f"[crm-automation] due-run error: {e}")
+        if last_poll is None or _now() - last_poll >= timedelta(
+                seconds=max(30, config.CRM_NEW_RECORD_POLL_SECONDS)):
+            last_poll = _now()
+            try:
+                await poll_new_records()
+            except Exception as e:
+                print(f"[crm-automation] new-record poll error: {e}")
         await asyncio.sleep(max(15, config.CRM_AUTOMATION_POLL_SECONDS))
