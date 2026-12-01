@@ -158,7 +158,7 @@
     "REASON": "Reason",
     "COUNT": "Messages",
     "ALERTS": "Alert emails",
-    "ALERTS_HINT": "When a number stops sending (payment issue, account locked or a similar number-wide error), an email goes out at once, then hourly while new messages fail, and again when it is sending.",
+    "ALERTS_HINT": "When a number stops sending (payment issue, account locked or a similar number-wide error), an email goes out at once, then every 5 hours while new messages fail, and again when it is sending.",
     "ALERT_TO": "To:",
     "ALERT_CC": "Cc:",
     "NOBODY": "nobody set"
