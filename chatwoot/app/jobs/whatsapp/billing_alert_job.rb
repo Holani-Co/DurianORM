@@ -3,7 +3,8 @@
 # For each WhatsApp Cloud inbox (Whatsapp::BillingHealth):
 #   • blocked, not alerted yet      → "messages are NOT going" email with the reason, the Pay Now link and
 #                                      every failed message so far (Excel attached);
-#   • still blocked, new failures   → a reminder at most once an hour listing the new failures;
+#   • still blocked, new failures   → a reminder at most every WHATSAPP_ALERT_REMINDER_HOURS (default 5)
+#                                      listing the new failures;
 #   • a template sent later delivers → "WhatsApp is sending again" email, state cleared (free 24-hour
 #                                      replies still deliver during a 131042 block, so they do not count).
 # Only number-wide errors alert (payment 131042, account locked, token dead …); everyday per-customer failures
@@ -11,7 +12,7 @@
 class Whatsapp::BillingAlertJob < ApplicationJob
   queue_as :scheduled_jobs
 
-  REMINDER_EVERY = 1.hour
+  DEFAULT_REMINDER_HOURS = 5
   STATE_TTL = 30.days
 
   def perform
@@ -37,7 +38,7 @@ class Whatsapp::BillingAlertJob < ApplicationJob
 
   def alert_blocked(health, status, state)
     return alert_started(health, status) if state.nil?
-    return if Time.zone.parse(state['last_email_at']) > REMINDER_EVERY.ago
+    return if Time.zone.parse(state['last_email_at']) > reminder_every.ago
 
     failures = health.blocking_failures(Time.zone.parse(state['cursor']) + 0.001)
     return if failures.empty?
@@ -55,6 +56,11 @@ class Whatsapp::BillingAlertJob < ApplicationJob
   def send_alert(kind, health, status, failures)
     Whatsapp::BillingAlertMailer.alert(kind: kind, health: health, status: status, failures: failures, recipients: recipients)
                                 .deliver_now
+  end
+
+  def reminder_every
+    hours = ENV.fetch('WHATSAPP_ALERT_REMINDER_HOURS', DEFAULT_REMINDER_HOURS).to_f
+    (hours.positive? ? hours : DEFAULT_REMINDER_HOURS).hours
   end
 
   def recipients
