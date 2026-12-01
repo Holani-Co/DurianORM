@@ -6032,3 +6032,17 @@ def test_store_without_owner_takes_the_routing_matrix_owner():
     store = {"card_name": "Furniture - Pune - Creaticity"}
     assert sa._retail_matrix_owner(store) == "3608871000257149336"
     assert sa._retail_matrix_owner({"card_name": "Furniture - Amritsar"}) == ""
+
+
+def test_doors_account_never_asks_which_line():
+    now = sa.datetime(2026, 12, 1, 12, 0, tzinfo=sa.timezone.utc)
+    doors = sa._system_prompt("dm", "duriandoor", "doors", now, "", "", 1, channel="instagram")
+    assert "THIS IS THE DOORS ACCOUNT" in doors and "NEVER ask whether they want doors" in doors
+    assert "line=doors" in doors and "THIS IS THE FURNITURE ACCOUNT" not in doors
+    furn = sa._system_prompt("dm", "Whatsapp Furniture", "furniture", now, "", "", 1,
+                             channel="whatsapp")
+    assert "THIS IS THE DOORS ACCOUNT" not in furn and "line=furniture" in furn
+    conv = {"custom_attributes": {}, "meta": {"sender": {"name": "x_1"}}}
+    block = sa._enquiry_checklist({"identity": {}, "location": {}}, conv, vertical="doors")
+    assert "Product line: doors — this account's line" in block and "never ask which" in block
+    assert "Unknown until they say" not in block

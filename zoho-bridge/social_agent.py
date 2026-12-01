@@ -1374,7 +1374,7 @@ def _declined_profile_name(all_messages) -> bool:
 
 
 def _enquiry_checklist(prof: dict, conv: dict, name_declined: bool = False,
-                       name_passed: bool = False) -> str:
+                       name_passed: bool = False, vertical: str = "") -> str:
     """The state block the agent reads every turn: which of an enquiry's details
     we already hold and which are still missing. Worked out by code, so "ask for
     everything missing at once" no longer depends on the agent having called
@@ -1408,9 +1408,13 @@ def _enquiry_checklist(prof: dict, conv: dict, name_declined: bool = False,
         need.append("their full name")
     out = ["ENQUIRY CHECKLIST (worked out by code as of BEFORE this message — whatever "
            "they give in this message counts as held):",
-           "- Product line: yours to judge from what THEY said — furniture, doors or "
-           "fhc. Unknown until they say; ask, never assume — except a store / address / "
-           "visit question, which is answered at once with this account's line."]
+           (f"- Product line: {vertical} — this account's line. Use it unless THEY ask "
+            "for another line themselves (furniture / doors / fhc); never ask which "
+            "line they want or list the lines."
+            if vertical in LINES else
+            "- Product line: yours to judge from what THEY said — furniture, doors or "
+            "fhc. Unknown until they say; ask, never assume — except a store / address / "
+            "visit question, which is answered at once with this account's line.")]
     deals = _deal_lines(ca)
     if deals:
         out.append("- Already registered in this conversation: "
@@ -3996,6 +4000,17 @@ def _system_prompt(surface: str, inbox: str, vertical: str, now: datetime,
             "enquiry as line furniture. Only a customer who asks for doors or for "
             "something built to measure (a modular kitchen, interiors) themselves "
             "is a doors or fhc customer.")
+    if vertical == "doors":
+        fhc_rule = (
+            "\n\nTHIS IS THE DOORS ACCOUNT: people here want doors (ready-made "
+            "doors, veneers, plywood) — or to become a doors dealer. A greeting, a "
+            "vague ask (\"hello\", \"price?\", \"more information\") or a "
+            "dealership ask is a DOORS enquiry: NEVER ask whether they want doors, "
+            "furniture or modular interiors, and never list the product lines. "
+            "Register it as line doors and ask only for the details we still miss. "
+            "Only a customer who asks for furniture or for something built to "
+            "measure (a modular kitchen, interiors) themselves is a furniture or "
+            "fhc customer.")
     visit_rule = (
         " When the customer wants to VISIT a store in person — AFTER you have "
         "registered their enquiry this turn (so a deal exists) — ask for the DAY "
@@ -4190,8 +4205,8 @@ customer's answer.
 - BUSINESS LEADS — wholesale / B2B supply, dealer / franchise, bulk or \
 project orders: a lead like any buyer, so CAPTURE it before any handoff. Ask \
 in ONE line for whichever of full name / contact number / city-or-pincode we \
-don't hold, then call register_enquiry with line=furniture (doors or fhc only \
-if that is what they want) and requirement = a few words ("wholesale supply \
+don't hold, then call register_enquiry with line={vertical} (this account's \
+line; another line only if that is what they ask for) and requirement = a few words ("wholesale supply \
 for a new showroom in Kanpur"). Only once it is registered, escalate_to_human \
 (category bulk, or dealer for a dealership / franchise). Never say it is being \
 forwarded before it is registered.
@@ -4958,7 +4973,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
         contact_name = str(((conv.get("meta") or {}).get("sender") or {}).get("name") or "")
         profile_block += "\n\n" + _enquiry_checklist(
             prof, conv, _declined_profile_name(all_messages),
-            _name_proposed_and_passed(all_messages, contact_name))
+            _name_proposed_and_passed(all_messages, contact_name), vertical)
     templates = await _templates_block(channel, surface)
     # On a comment, the post's caption is the product context (Chatwoot stores
     # it on the conversation) — feed it so the agent can name the product.
