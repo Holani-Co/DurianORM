@@ -106,6 +106,12 @@ def match_store(vertical: str, text: str) -> dict | None:
     exact = [s for s in candidates
              if want and want in ((s.get("card_name") or "").casefold(), s["name"].casefold())]
     hits = exact or (_match_place(candidates, text, vert) if want else [])
+    if len(hits) > 1:
+        # "creaticity" names the furniture store AND the office-furniture one in
+        # the same mall: an office store only when they said office.
+        office = "office" in want
+        pick = [s for s in hits if ("office" in (s.get("card_name") or s["name"]).casefold()) == office]
+        hits = pick if len(pick) == 1 else hits
     return _result(hits[0], None) if len(hits) == 1 else None
 
 # Verticals the locator knows, and the store fields the Settings editor may
