@@ -6105,7 +6105,8 @@ def test_enquiry_registered_defaults():
         ("new_enquiry_fhc", "deal_created"), ("new_enquiry_fhc", "lead_created")}
     assert all(r["template"] == "durian_enquiry_registered" and not r["enabled"]
                and r["phone_group"] == "enquiry_registered" for r in reg)
-    assert rules["registered_fhc_deal"]["variables"][1]["fallback"] == "home interiors"
+    assert rules["registered_fhc_deal"]["variables"][1] == {"source": "product_or_line",
+                                                            "fallback": "home interiors"}
     assert ca.validate(ca.DEFAULT_DOC)["ok"]
 
 
@@ -6218,3 +6219,25 @@ def test_poll_does_nothing_while_the_rules_are_off(monkeypatch):
     asyncio.run(ca.poll_new_records())
     asyncio.run(ca.poll_new_records())
     assert calls == [] and ca._cursor("Deals") is not None
+
+
+def test_enquiry_names_the_product_when_the_form_has_one(monkeypatch):
+    import asyncio
+    import crm_automation as ca
+    cat = {"JACKLIN/A/KB": {"family": "JACKLIN", "name": "KING BED", "category": "BEDS"},
+           "VIVIAN/3": {"family": "VIVIAN", "name": "3 SEATER", "category": "RECLINING SOFAS"}}
+    monkeypatch.setattr(ca.product_catalog, "get",
+                        lambda sku: dict(cat[sku], sku=sku) if sku in cat else None)
+    assert ca.enquired_product({"SKU_Name": ["JACKLIN/A/KB"]}) == "Jacklin King Bed"
+    assert ca.enquired_product({"SKU_Name": ["VIVIAN/3"]}) == "Vivian 3 Seater Recliner"
+    assert ca.enquired_product({"SKU_Name": ["MALIBU/CT"]}) == "Malibu"       # not in the catalog
+    assert ca.enquired_product({"SKU_Name": ["DWS/34723/A"]}) == ""
+    assert ca.enquired_product({"Requirements": ["Kitchen", "Wardrobe"]}) == "kitchen and wardrobe"
+    assert ca.enquired_product({"what_are_you_looking_for": "sliding_wardrobe"}) == "sliding wardrobe"
+    assert ca.enquired_product({"what_are_you_looking_for": "need_expert_recommendation"}) == ""
+    assert ca.enquired_product({"Product_Category": ["Living"]}) == ""
+    deal = _fb_deal(Lead_Source="Website", Integration_Source="Website - Sold Out",
+                    SKU_Name=["JACKLIN/A/KB"], Business_Verticals=["Furniture"])
+    ca_, cw, _, _ = _registered_setup(monkeypatch, deal=deal)
+    asyncio.run(ca_.handle_new_deal("555"))
+    assert cw.sent[0][2]["processed_params"]["body"]["2"] == "Jacklin King Bed"

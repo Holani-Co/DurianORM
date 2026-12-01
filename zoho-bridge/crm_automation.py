@@ -41,6 +41,7 @@ import chatwoot
 import config
 import config_store
 import owner_sync
+import product_catalog
 import store_locator
 import zoho_crm
 
@@ -65,6 +66,7 @@ SOURCES = {
     "deal_name": "Deal name",
     "stage": "Deal stage",
     "product_line": "Product line in words (furniture, doors, home interiors …)",
+    "product_or_line": "The product they enquired about (e.g. Jacklin King Bed), else the product line",
     "reference": "Reference number (the deal number; a lead's mobile number)",
 }
 
@@ -163,7 +165,10 @@ FURNITURE_RULES = (_nurture("furniture", "Furniture", "Furniture", "furniture", 
                    + _nurture("franchise", "Franchise", "the Durian franchise",
                               "furniture", "Furniture")[:1])
 # "Your enquiry is registered" (UTILITY template durian_enquiry_registered:
-# {{1}} name, {{2}} product line, {{3}} reference) for every new enquiry in
+# {{1}} name, {{2}} the product they asked about — "Jacklin King Bed" from a
+# website "Notify me" — else the product line, {{3}} reference). Meta rejects
+# "thank you for your enquiry" wording as Utility (INCORRECT_CATEGORY, 1 Dec),
+# so this confirmation wording stays. for every new enquiry in
 # Zoho — Facebook / website forms, GMB, toll free, newspaper … — found by ORM
 # itself, whatever stage it was created at. FHC / modular interiors enquiries
 # go from the FHC number, everything else from the furniture number. Left out:
@@ -196,7 +201,7 @@ def _enquiry_rules():
             rule = _rule(rid, line, f"{label} · Enquiry registered ({what})", "",
                          "durian_enquiry_registered",
                          [{"source": "contact_name", "fallback": "there"},
-                          {"source": "product_line", "fallback": word},
+                          {"source": "product_or_line", "fallback": word},
                           {"source": "reference", "fallback": ""}],
                          trigger=trigger, language="en", match=_ENQUIRY_MATCH,
                          still_in_stage=False, max_age_days=3, once_per_phone_days=7)
@@ -387,6 +392,50 @@ def product_line(record: dict) -> str:
     return _LINE_WORDS.get(word, word)
 
 
+# What a seater is, by catalog category ("Vivian 3 Seater Recliner").
+_SEATER_NOUN = {"sofas": "Sofa", "reclining sofas": "Recliner", "dining sets": "Dining Set",
+                "sofa cum beds": "Sofa Cum Bed"}
+_PRODUCT_MAX = 60
+
+
+def _as_list(v) -> list[str]:
+    if isinstance(v, list):
+        return [str((x or {}).get("name") if isinstance(x, dict) else x or "").strip() for x in v]
+    return [x.strip() for x in str(v or "").split(",")]
+
+
+def _sku_name(sku: str) -> str:
+    """A website SKU as words: "JACKLIN/A/KB" → "Jacklin King Bed" from the
+    product catalog, else the collection name ("MALIBU/CT" → "Malibu")."""
+    p = product_catalog.get(sku)
+    if p and p.get("family"):
+        name = f"{p['family']} {p.get('name') or ''}".strip()
+        noun = _SEATER_NOUN.get(_norm(p.get("category")))
+        if noun and "seater" in _norm(p.get("name")):
+            name += f" {noun}"
+        return name.title()
+    family = str(sku or "").split("/")[0].strip()
+    return family.title() if len(family) >= 4 and family.isalpha() else ""
+
+
+def enquired_product(record: dict) -> str:
+    """The product the customer enquired about, when the form recorded one: the
+    website's "Notify me" / office-furniture SKU, an FHC form's requirements, a
+    Facebook form's sub-category or "what are you looking for". "" if none."""
+    for sku in _as_list(record.get("SKU_Name")) + _as_list(record.get("Product_SKU_Name")):
+        if sku and (name := _sku_name(sku)):
+            return name[:_PRODUCT_MAX]
+    for field in ("Requirements", "Sub_Products_Category", "what_are_you_looking_for"):
+        items = [x.replace("_", " ").strip().lower() for x in _as_list(record.get(field))]
+        items = [x for x in items if x and x != "-none-" and not any(
+            w in x for w in ("recommend", "expert", "other", "not sure"))][:3]
+        if items:
+            text = items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+            if len(text) <= _PRODUCT_MAX:
+                return text
+    return ""
+
+
 def trigger_of(rule: dict) -> str:
     return rule.get("trigger") if rule.get("trigger") in TRIGGERS else "deal_stage"
 
@@ -511,6 +560,8 @@ def resolve_variable(var: dict, deal: dict, team: list) -> str:
         "deal_name": _value(deal, "Deal_Name"),
         "stage": _value(deal, "Stage"),
         "product_line": product_line(deal) if src == "product_line" else "",
+        "product_or_line": (enquired_product(deal) or product_line(deal))
+        if src == "product_or_line" else "",
         "reference": _reference(deal) if src == "reference" else "",
     }.get(src)
     if value is None and src.startswith("field:"):
