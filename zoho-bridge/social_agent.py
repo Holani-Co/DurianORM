@@ -1036,7 +1036,12 @@ async def _sk_route_to_showroom(ctx, pincode: str = "", city: str = "",
     # vertical-scoped registry (the SAME source as find_showrooms, so the address
     # we showed and the owner we route to can't diverge); else the legacy resolver.
     if config.STORE_LOCATOR_ENABLED:
-        r = store_locator.resolve("furniture", pincode=pincode or None, city=city or None)
+        # The showroom the customer PICKED from the options we listed wins — no
+        # pincode needed for it (ISS-676, conv 13276: "creaticity is ok for me"
+        # was asked for a Pune pincode and no deal was made).
+        r = store_locator.match_store("furniture", showroom) if showroom else None
+        if r is None:
+            r = store_locator.resolve("furniture", pincode=pincode or None, city=city or None)
         if r is None:
             return {"routed": False,
                     "note": "no serviceable showroom for that location — ask for a "
@@ -1044,7 +1049,7 @@ async def _sk_route_to_showroom(ctx, pincode: str = "", city: str = "",
         if r.get("ambiguous"):
             return {"routed": False, "options": r["options"],
                     "note": "several showrooms in that city — ask for their PINCODE"}
-        owner = {"owner_id": str(r.get("crm_owner_id") or ""),
+        owner = {"owner_id": str(r.get("crm_owner_id") or "") or _retail_matrix_owner(r),
                  "owner_name": r.get("card_name") or "", "crm_email": r.get("email") or "",
                  "location": r.get("card_name") or "", "city": r.get("city") or ""}
     else:
@@ -1097,6 +1102,26 @@ async def _sk_route_to_showroom(ctx, pincode: str = "", city: str = "",
     return {"routed": True, "showroom": owner["location"],
             "city": owner["city"], "deal_created": deal_created,
             "next": _route_next(owner["location"], deal_created)}
+
+
+def _retail_matrix_owner(store: dict) -> str:
+    """A store with no CRM owner in the store list (Pune Creaticity and ~17
+    others) still has one in the routing config's retail matrix, keyed
+    "City - Area" — use it rather than letting the deal fall to the central
+    Customer Support owner."""
+    parts = [p.strip() for p in str(store.get("card_name") or "").split(" - ")]
+    if len(parts) < 3:
+        return ""
+    try:
+        import classifier
+        matrix = (classifier.get_routing_rules() or {}).get("crm_owner_routing") or {}
+    except Exception:
+        return ""
+    want = _name_key(f"{parts[-2]} - {parts[-1]}")
+    for key, entry in matrix.items():
+        if _name_key(key) == want and isinstance(entry, dict) and entry.get("owner_id"):
+            return str(entry["owner_id"])
+    return ""
 
 
 async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",

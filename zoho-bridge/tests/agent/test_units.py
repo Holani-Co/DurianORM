@@ -5996,3 +5996,39 @@ def test_name_asked_once_and_passed_is_a_yes():
 def test_door_dealership_goes_to_the_door_team():
     assert sa._handoff_team_name("dealer", "doors") == "doors / veneer / plywood (enquiry & complaints)"
     assert sa._handoff_team_name("dealer", "furniture") == "franchise/dealership"
+
+
+# --- ISS-676 (conv 13276): the customer picked "Furniture - Pune - Creaticity"
+# from our list, gave name + phone, and was still asked for a Pune pincode. ---
+
+def test_picked_showroom_registers_without_a_pincode(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    # Pune has three furniture showrooms: a city alone is still ambiguous
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda vert, pincode=None, city=None: {
+        "ambiguous": True, "options": ["Furniture - Pune - Creaticity",
+                                       "Office Furniture - Pune-Creaticity Mall",
+                                       "Furniture - Pune - Baner"]})
+    monkeypatch.setattr(sa, "_retail_matrix_owner", lambda store: "3608871000257149336")
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = _front_ctx(["Where can I see this product in Pune?", "creaticity",
+                      "Shola Carletti 9860834659"], contact="Delicate-Surf-718")
+    r = asyncio.run(reg(ctx, line="furniture", name="Shola Carletti", phone="9860834659",
+                        city="Pune", showroom="Furniture - Pune - Creaticity"))
+    owner = ctx["conv"]["custom_attributes"]["retail_deal_owner"]
+    assert r["deal_created"] is True and deals == [False]
+    assert owner["location"] == "Furniture - Pune - Creaticity"
+    assert owner["owner_id"] == "3608871000257149336"
+
+
+def test_bare_place_prefers_the_home_furniture_store():
+    hit = sa.store_locator.match_store("furniture", "creaticity")
+    assert hit and hit["card_name"] == "Furniture - Pune - Creaticity"
+    office = sa.store_locator.match_store("furniture", "office furniture creaticity")
+    assert office and office["card_name"].startswith("Office Furniture")
+
+
+def test_store_without_owner_takes_the_routing_matrix_owner():
+    store = {"card_name": "Furniture - Pune - Creaticity"}
+    assert sa._retail_matrix_owner(store) == "3608871000257149336"
+    assert sa._retail_matrix_owner({"card_name": "Furniture - Amritsar"}) == ""
