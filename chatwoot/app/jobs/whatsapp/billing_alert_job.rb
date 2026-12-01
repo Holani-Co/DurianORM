@@ -4,7 +4,8 @@
 #   • blocked, not alerted yet      → "messages are NOT going" email with the reason, the Pay Now link and
 #                                      every failed message so far (Excel attached);
 #   • still blocked, new failures   → a reminder at most once an hour listing the new failures;
-#   • a message sent later delivers → "WhatsApp is sending again" email, state cleared.
+#   • a template sent later delivers → "WhatsApp is sending again" email, state cleared (free 24-hour
+#                                      replies still deliver during a 131042 block, so they do not count).
 # Only number-wide errors alert (payment 131042, account locked, token dead …); everyday per-customer failures
 # do not. Recipients: WHATSAPP_ALERT_TO, WHATSAPP_ALERT_CC (comma-separated). With no WHATSAPP_ALERT_TO nothing is sent.
 class Whatsapp::BillingAlertJob < ApplicationJob

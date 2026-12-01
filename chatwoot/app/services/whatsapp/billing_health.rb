@@ -1,9 +1,9 @@
 # Durian — WhatsApp billing / sending health for one WhatsApp Cloud inbox.
 #
-# Meta stops EVERY outgoing message of a number when its WhatsApp Business
-# account has an unpaid bill (error 131042) — replies, AI answers, CRM follow-ups
-# and campaigns all fail while incoming messages keep arriving, so the inbox
-# looks normal. This reads the failures ORM already stores (messages and
+# Meta stops the paid, business-initiated (template) messages of a number when
+# its WhatsApp Business account has an unpaid bill (error 131042) — CRM
+# follow-ups, lead nurture and campaigns fail, while free replies to customers
+# who wrote in the last 24 hours can still go out, so the inbox looks normal. This reads the failures ORM already stores (messages and
 # campaign deliveries), decides whether the number is blocked right now, and
 # reads Meta's spend figures. Used by Whatsapp::BillingAlertJob (the email) and
 # Settings → WhatsApp Billing. Meta does not expose the remaining balance to our
@@ -41,12 +41,17 @@ class Whatsapp::BillingHealth
       .select { |f| BLOCKING.key?(f[:code]) }.sort_by { |f| f[:at] }
   end
 
-  # { blocked:, code:, since:, last_failure_at:, last_delivered_at: } — blocked while the latest
-  # blocking failure is newer than the latest message that was sent after it and delivered.
+  # A number counts as fixed only once a template (or campaign) message sent after the last
+  # blocking failure is delivered: during a 131042 block free 24-hour-window replies still
+  # deliver, so they prove nothing. If no template has been tried, a full day without a
+  # blocking failure plus any delivery after it also counts.
+  QUIET_RESOLVE = 24.hours
+
+  # { blocked:, code:, since:, last_failure_at:, last_delivered_at: }
   def status
     last = blocking_failures(LOOKBACK.ago).last
     delivered = last_delivered_at
-    return { blocked: false, last_delivered_at: delivered } if last.nil? || (delivered && delivered > last[:at])
+    return { blocked: false, last_delivered_at: delivered } if last.nil? || recovered_after?(last[:at], delivered)
 
     { blocked: true, code: last[:code], since: streak_start(last[:at]), last_failure_at: last[:at], last_delivered_at: delivered }
   end
@@ -117,19 +122,43 @@ class Whatsapp::BillingHealth
     end
   end
 
-  # A message SENT after a time and delivered proves the number works again.
-  def last_delivered_at
-    [Message.where(inbox_id: @inbox.id, message_type: :outgoing, status: %i[delivered read])
-            .where('messages.created_at >= ?', LOOKBACK.ago).maximum(:created_at),
-     CampaignDelivery.joins(:campaign).where(campaigns: { inbox_id: @inbox.id })
-                     .where('campaign_deliveries.delivered_at >= ?', LOOKBACK.ago).maximum(:sent_at)].compact.max
+  def recovered_after?(failed_at, delivered)
+    proof = last_template_delivered_at
+    return true if proof && proof > failed_at
+
+    failed_at < QUIET_RESOLVE.ago && delivered.present? && delivered > failed_at
   end
 
-  # The first blocking failure after the last delivery before `last_at`.
+  def delivered_messages
+    Message.where(inbox_id: @inbox.id, message_type: :outgoing, status: %i[delivered read])
+           .where('messages.created_at >= ?', LOOKBACK.ago)
+  end
+
+  def delivered_templates
+    delivered_messages.where("messages.additional_attributes ? 'template_params'")
+  end
+
+  def last_campaign_delivered_at(before = nil)
+    scope = CampaignDelivery.joins(:campaign).where(campaigns: { inbox_id: @inbox.id })
+                            .where('campaign_deliveries.delivered_at >= ?', LOOKBACK.ago)
+    scope = scope.where('campaign_deliveries.sent_at < ?', before) if before
+    scope.maximum(:sent_at)
+  end
+
+  # Any message sent and delivered (shown on the Settings screen).
+  def last_delivered_at
+    [delivered_messages.maximum(:created_at), last_campaign_delivered_at].compact.max
+  end
+
+  # A template / campaign message sent and delivered — the proof a block is over.
+  def last_template_delivered_at
+    [delivered_templates.maximum(:created_at), last_campaign_delivered_at].compact.max
+  end
+
+  # The first blocking failure after the last template delivered before `last_at`.
   def streak_start(last_at)
-    delivered_before = Message.where(inbox_id: @inbox.id, message_type: :outgoing, status: %i[delivered read])
-                              .where('messages.created_at < ?', last_at).where('messages.created_at >= ?', LOOKBACK.ago)
-                              .maximum(:created_at)
+    delivered_before = [delivered_templates.where('messages.created_at < ?', last_at).maximum(:created_at),
+                        last_campaign_delivered_at(last_at)].compact.max
     blocking_failures(delivered_before || LOOKBACK.ago).first&.dig(:at) || last_at
   end
 
