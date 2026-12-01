@@ -5,8 +5,9 @@ module Whatsapp::BillingErrors
   # Errors that stop the whole number (not one customer): code => [reason, what it means, how to fix].
   BLOCKING = {
     '131042' => ['Business payment eligibility issue',
-                 'The WhatsApp Business account has an unpaid Meta bill (or no valid payment method), so Meta has stopped ALL ' \
-                 'outgoing messages from this number.',
+                 'The WhatsApp Business account has an unpaid Meta bill (or no valid payment method), so Meta has stopped ' \
+                 'template messages from this number (CRM follow-ups, lead nurture, campaigns, automatic messages). ' \
+                 'Replies to customers who wrote in the last 24 hours may still go.',
                  'Pay the outstanding amount in Meta Business → Billing Hub using the Pay Now link.'],
     '131031' => ['WhatsApp Business account locked',
                  'Meta has locked this WhatsApp Business account (policy or verification), so nothing can be sent.',
