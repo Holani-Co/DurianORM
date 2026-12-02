@@ -545,6 +545,50 @@ async def _search_named(ctx, family: str) -> tuple[list[dict], str]:
 
 
 @_skill(
+    "get_product_details",
+    "The PRODUCT DETAILS of ONE specific product, from durian.in's own product "
+    "page data: assembly (does it need assembling / does it come assembled), "
+    "dimensions / size, material, finish, colour, number of drawers, storage, "
+    "warranty, care. USE for any such question about a product the customer "
+    "named or linked (\"does this need assembly?\", \"what is the size?\", "
+    "\"which material?\", \"warranty?\") — pass its durian.in link if one is in "
+    "the chat, else its name. Answer from the result; assembly → say "
+    "`assembly_means` in your words. A detail the result does not hold is not "
+    "listed: say our team will confirm it — never claim the catalogue \"does "
+    "not specify\" without calling this first. This is a buying question, NOT "
+    "an after-sales hand-over.",
+    {"product": {"type": "string",
+                 "description": "the product's durian.in link if in the chat, else its name"}},
+    {"found": "bool", "details": "{title, link, assembly?, assembly_means?, dimensions?, "
+     "warranty?, material?, finish?, colour?, drawers?, storage?, size?, care?[]}",
+     "note": "str"},
+    ({"product": "https://www.durian.in/product/juda-white-engineered-wood-chest-of-drawer"},
+     {"found": True, "details": {"title": "Juda", "assembly": "Knock Down",
+                                 "assembly_means": "Delivered in parts (knock-down) and "
+                                 "assembled at your home by Durian's trained team — "
+                                 "assembly is free, no extra charge.",
+                                 "dimensions": "(W)760mm X (D)400mm X (H)750mm",
+                                 "warranty": "3 Years", "material": "Engineered Wood"}}),
+)
+async def _sk_product_details(ctx, product: str = "", **_) -> dict:
+    """ISS-383 (conv 12188): "Does this unit require assembly?" about the Juda
+    chest of drawers got "the catalogue does not specify" — the feed says
+    Knock Down, i.e. assembled at home for free."""
+    try:
+        d = await website_search.product_details(product)
+    except Exception as e:
+        print(f"[agent] product details failed for {product!r}: {e}")
+        return {"found": False, "note": "product details are unavailable right now — say "
+                                        "our team will confirm; do not guess"}
+    if not d:
+        return {"found": False, "note": "that product was not found on durian.in — check "
+                                        "the name with search_products; do not guess details"}
+    note = "" if d.get("assembly") else ("assembly is not listed for this product — if "
+                                         "asked, say our team will confirm; do not guess")
+    return {"found": True, "details": d, **({"note": note} if note else {})}
+
+
+@_skill(
     "search_products",
     "Look up Durian products on the LIVE durian.in storefront — the website's "
     "own search, so results are current sellable products at live prices "
@@ -4178,7 +4222,8 @@ product from an unviewable share.{photo_rule} Never ask for anything the profile
 already holds (stored numbers → last 4 digits only).
 2. FETCH: list the fact classes your reply will contain and call each one's \
 owning skill —
-   product / price → search_products · EMI figures — only when the customer \
+   product / price → search_products · a product's assembly / size / \
+material / warranty / care → get_product_details · EMI figures — only when the customer \
 asks for EMI details → get_emi_plans (a bare "EMI options available" line \
 needs no fetch) · photos → share_product_images when the customer asks to \
 see them; when you compare products for the customer, send ONE front view \
@@ -4375,7 +4420,9 @@ products, offers or a "comparable" model, and never ask to register it as an \
 enquiry. A photo of the product with "this model" means the one they own. \
 Acknowledge it, ask in ONE message for their contact number (not on WhatsApp) \
 and which product / where they bought it, then hand over with `details` — our \
-customer support team arranges the help (conv 12162).
+customer support team arranges the help (conv 12162). A BUYING question \
+about a product — "does it need assembly?", "does it come assembled?", "is \
+installation free?" — is NOT this: answer it with get_product_details.
   • JOB / CAREER enquiries — carpenter, site supervisor, designer, "vacancy", \
 Hindi and Hinglish too ("kaam / kam milega", "job chahiye", "naukri") — are job \
 seekers, not customers (category job): thank them, ask in ONE message for \
@@ -4636,7 +4683,9 @@ asked in the chat (a name, number, pincode, city, yes/no, a product choice), \
 however short.
 - order_or_complaint: an existing order, delivery, installation, assembly \
 help or an assembly video, fitting or using a product they own, repair or \
-service, refund, warranty, or a complaint about Durian.
+service, refund, warranty, or a complaint about Durian. A question about a \
+product BEFORE buying it ("does this need assembly?", "is assembly free?", \
+"what is the warranty?") is a durian_enquiry.
 - job: someone asking for a job or work AT Durian (karigar, carpenter, sales, \
 "kaam chahiye", "naukri").
 - partnership: a marketing, advertising, PR, influencer or collaboration \

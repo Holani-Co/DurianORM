@@ -6357,3 +6357,86 @@ def test_prompt_sends_online_buyers_to_the_online_team():
     tools = [t["name"] for t in sa.tools_for_responses("dm")]
     assert "register_online_order" in tools
     assert "register_online_order" not in [t["name"] for t in sa.tools_for_responses("comment")]
+
+
+# --- ISS-383 (conv 12188): "Does this unit require assembly?" about the Juda
+# chest of drawers was answered "the catalogue does not specify". The product
+# page's details come from the storefront feed (assemblyType Knock Down …).
+
+_JUDA_ROW = {"_root_": "9", "title": "Juda", "availability": "true", "vertical": "Furniture",
+             "productURL": "https://www.durian.in/product/juda-white-engineered-wood-chest-of-drawer",
+             "category": ["Chest of Drawers"], "assemblyType": ["Knock Down"],
+             "dimension": ["(W)760mm X (D)400mm X (H)750mm"], "warranty": ["3 Years"],
+             "primaryMaterial": ["Engineered Wood"], "noOfDrawers": ["4"],
+             "careMaintenance": ["&bull; Clean your storage pieces regularly.\n&bull; Use a "
+                                 "soft microfibre cloth.\n&bull; Never use an abrasive "
+                                 "sponge.\n&bull; Wipe spills."]}
+
+
+def _feed_client(monkeypatch, rows, asked):
+    import website_search as ws
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"response": {"products": rows}}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None):
+            asked.append(params)
+            return _Resp()
+    monkeypatch.setattr(ws.httpx, "AsyncClient", _Client)
+    return ws
+
+
+def test_product_details_read_the_product_page_data(monkeypatch):
+    import asyncio
+    asked = []
+    other = dict(_JUDA_ROW, title="Juda Bed", productURL="https://www.durian.in/product/juda-bed",
+                 assemblyType=["Assembly Not Required"])
+    ws = _feed_client(monkeypatch, [other, _JUDA_ROW], asked)
+    d = asyncio.run(ws.product_details(_JUDA_ROW["productURL"]))
+    assert d["title"] == "Juda" and d["assembly"] == "Knock Down"      # the linked page, not row 1
+    assert "assembled at your home" in d["assembly_means"] and "free" in d["assembly_means"]
+    assert d["dimensions"].startswith("(W)760mm") and d["warranty"] == "3 Years"
+    assert d["material"] == "Engineered Wood" and d["drawers"] == "4"
+    assert d["care"] == ["Clean your storage pieces regularly.", "Use a soft microfibre cloth.",
+                         "Never use an abrasive sponge."]
+    assert asked[0]["q"] == "juda white engineered wood chest of drawer"
+    assert "assemblyType" in asked[0]["fields"]
+    # by name: the best storefront match
+    assert asyncio.run(ws.product_details("Juda Bed"))["assembly_means"].startswith("Comes ready")
+
+
+def test_assembly_question_is_answered_from_the_details(monkeypatch):
+    import asyncio
+    asked = []
+    _feed_client(monkeypatch, [_JUDA_ROW], asked)
+    skill = sa.SKILLS["get_product_details"]["handler"]
+    r = asyncio.run(skill({}, product="Juda chest of drawers"))
+    assert r["found"] and r["details"]["assembly"] == "Knock Down" and "note" not in r
+    _feed_client(monkeypatch, [dict(_JUDA_ROW, assemblyType=[])], asked)
+    r = asyncio.run(skill({}, product="Juda chest of drawers"))
+    assert "assembly" not in r["details"] and "do not guess" in r["note"]
+    _feed_client(monkeypatch, [], asked)
+    assert asyncio.run(skill({}, product="Nothing"))["found"] is False
+
+
+def test_buying_questions_about_assembly_are_not_after_sales():
+    now = sa.datetime(2026, 12, 2, 12, 0, tzinfo=sa.timezone.utc)
+    p = sa._system_prompt("dm", "Furniture Bot", "furniture", now, "", "", 1, channel="website")
+    assert "get_product_details" in p and "BUYING question" in p
+    assert "get_product_details" in [t["name"] for t in sa.tools_for_responses("dm")]
+    import inspect
+    assert "is a durian_enquiry" in inspect.getsource(sa)
