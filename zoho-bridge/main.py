@@ -8870,12 +8870,44 @@ async def _resync_owners() -> bool:
         return False
 
 
+# Whole words only: "outdoor furniture" / "indoor use" are not doors (ISS-169).
+_DOORS_WORDS_RE = re.compile(
+    r"\b(?:doors?|door\s*frames?|veneers?|plywoods?|ply\s*boards?|laminates?)\b", re.I)
+# A door that is part of a piece of furniture ("2-door wardrobe", "cupboard with
+# glass doors", "sliding door wardrobe") is furniture, not a doors order.
+_FURNITURE_DOOR_RE = re.compile(
+    r"\b(?:\d+\s*-?\s*doors?\s+(?:wardrobes?|almirahs?|cupboards?|cabinets?|storage|lockers?)"
+    r"|(?:wardrobes?|almirahs?|cupboards?|cabinets?|lockers?|showcases?|sideboards?|bookcases?"
+    r"|book\s*shelf|shelves|racks?|storage)\s+(?:with\s+)?(?:\w+\s+){0,2}doors?"
+    r"|(?:glass|sliding|hinged|swing|shutter)\s+doors?(?=\s+(?:wardrobes?|cabinets?|cupboards?"
+    r"|almirahs?|showcases?|storage)))\b", re.I)
+_FURNITURE_WORDS_RE = re.compile(
+    r"\b(?:furniture|chairs?|desks?|tables?|sofas?|beds?|bench(?:es)?|workstations?"
+    r"|cabinets?|wardrobes?|almirahs?|cupboards?|recliners?|mattress(?:es)?|stools?"
+    r"|lockers?|seating|sofa\s*cum\s*beds?|dining|shelves|bookcases?)\b", re.I)
+
+
 def _mentions_doors(body_text: str, subject: str) -> bool:
-    """A doors/veneer/plywood/laminate enquiry — even when it classifies as a
-    bulk order (e.g. '100 doors') it must route to the doors desks, not the
-    furniture bulk owners."""
-    t = f"{subject} {body_text}".lower()
-    return any(w in t for w in ("door", "veneer", "plywood", "laminate"))
+    """A bulk order that is ABOUT doors / veneer / plywood (e.g. '100 flush
+    doors') goes to the doors desks, not the furniture bulk owners.
+
+    ISS-169: a bare substring test sent GLA University's "Bulk Furniture
+    Procurement" (convs 8429 / 8888 / 16546: "outdoor furniture") and APMT's
+    café tables and chairs (conv 10663: "indoor use") to the doors owner with
+    vertical Doors. Now: whole words only, a door that belongs to a piece of
+    furniture doesn't count, the subject decides when it names either, and
+    otherwise doors must be mentioned at least as often as furniture."""
+    def count(rx, text: str) -> int:
+        return len(rx.findall(text or ""))
+
+    def doors(text: str) -> int:
+        return count(_DOORS_WORDS_RE, _FURNITURE_DOOR_RE.sub(" ", text or ""))
+
+    s_doors, s_furn = doors(subject), count(_FURNITURE_WORDS_RE, subject)
+    if s_doors or s_furn:
+        return s_doors > 0 and s_doors >= s_furn
+    b_doors, b_furn = doors(body_text), count(_FURNITURE_WORDS_RE, body_text)
+    return b_doors > 0 and b_doors >= b_furn
 
 
 async def _classify_owner_region(mapping_keys: list, body_text: str,

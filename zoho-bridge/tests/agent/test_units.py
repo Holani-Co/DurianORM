@@ -6440,3 +6440,35 @@ def test_buying_questions_about_assembly_are_not_after_sales():
     assert "get_product_details" in [t["name"] for t in sa.tools_for_responses("dm")]
     import inspect
     assert "is a durian_enquiry" in inspect.getsource(sa)
+
+
+# --- ISS-169: furniture bulk orders were routed to the doors owner because the
+# check matched "door" inside "outdoor" / "indoor" (convs 8429, 8888, 10663, 16546).
+
+def test_bulk_furniture_with_outdoor_or_indoor_is_not_doors():
+    import main
+    gla_subject = ("Invitation for Furniture Catalogue Submission & Meeting – Bulk Furniture "
+                   "Procurement | GLA University, Mathura")
+    gla_body = ("We are exploring established furniture companies for the bulk procurement of "
+                "furniture … - hostel furniture - outdoor furniture - customized furniture. "
+                "Student desks and benches, writing-pad chairs.")
+    assert main._mentions_doors(gla_body, gla_subject) is False
+    apmt_subject = ("APMT RFQ: PR 4696045_SITC of Café table, Chair and coffee station for "
+                    "admin_Urgent Need")
+    apmt_body = "Supply of upholstered chairs, suitable for indoor use as per SOW."
+    assert main._mentions_doors(apmt_body, apmt_subject) is False
+    # a door that is part of the furniture is still furniture
+    assert main._mentions_doors("We need 40 two-door wardrobes and 3-door almirahs, "
+                                "cupboards with glass doors for the hostel.",
+                                "Hostel furniture requirement") is False
+    assert main._mentions_doors("Quote for 3 door wardrobe x 50 and study tables", "") is False
+
+
+def test_real_doors_bulk_orders_still_go_to_the_doors_desk():
+    import main
+    assert main._mentions_doors("We need 250 flush doors with door frames for our project.",
+                                "Requirement of flush doors for a residential project")
+    assert main._mentions_doors("Please quote plywood 18mm and teak veneer sheets, 500 nos.", "")
+    assert main._mentions_doors("Bulk order: 120 doors for our hotel rooms, laminate finish.",
+                                "RFQ")
+    assert main._mentions_doors("", "Door frames and doors – bulk enquiry")
