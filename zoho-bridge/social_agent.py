@@ -1654,6 +1654,140 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
                                    showroom=showroom), requirement)
 
 
+def _ecom_owner() -> dict:
+    return {"owner_id": config.ECOM_CRM_OWNER_ID, "owner_name": config.ECOM_CRM_OWNER_NAME,
+            "crm_email": config.ECOM_CRM_OWNER_EMAIL, "location": "Online sales (E-commerce)",
+            "city": "", "online": True}
+
+
+@_skill(
+    "register_online_order",
+    "The customer wants to BUY / ORDER ONLINE (on the website, delivered home) "
+    "instead of at a showroom — e.g. \"I want to purchase online\", \"I don't "
+    "want to visit the showroom\", \"connect me to the online sales person\", "
+    "\"transfer my deal to the online team\". Registers it with our ONLINE "
+    "sales team (e-commerce): creates their deal for that team — or moves a "
+    "showroom enquiry already registered in this chat to it — and hands the "
+    "chat to the e-commerce person. Needs their name and contact number only "
+    "(NO city / pincode / showroom). Missing → returns `missing` / "
+    "`confirm_name` exactly like register_enquiry: ask, then call again. Use "
+    "this — never register_enquiry, never escalate_to_human — for an online "
+    "purchase. A plain \"can I buy it online?\" is answered with the product "
+    "link; call this once they want to go ahead or want the online team.",
+    {"name": {"type": "string", "description": "their name, if they typed it"},
+     "name_confirmed": {"type": "boolean",
+                        "description": "true ONLY after the customer answered yes "
+                                       "to \"register this under the name X?\""},
+     "phone": {"type": "string", "description": "the customer's own contact number"},
+     "product": {"type": "string",
+                 "description": "what they want to order (product name / link), if known"}},
+    {"registered": "bool", "deal_created": "bool", "moved": "bool — an existing "
+     "showroom enquiry was moved to the online team",
+     "missing": "list — ask for these in ONE message", "confirm_name": "str",
+     "next": "what the customer may be told"},
+    ({"name": "Neha", "phone": "7208916569", "product": "Juda Queen Size Bed"},
+     {"registered": True, "moved": True}),
+)
+async def _sk_online_order(ctx, name: str = "", name_confirmed: bool = False,
+                           phone: str = "", product: str = "", **_) -> dict:
+    """ISS-705 (conv 9359): "i want to purchase by online … kindly transfer my
+    deal to online team" was kept on the Thane showroom deal and ended in
+    agent-needed. An online buyer's deal belongs to the e-commerce owner."""
+    conv, conv_id, prof = ctx["conv"], ctx["conv_id"], ctx["profile"]
+    ca = conv.setdefault("custom_attributes", {})
+    if ca.get("online_order"):
+        return {"registered": True, "deal_created": False, "already_registered": True,
+                "next": "Their online order request is already with our online sales "
+                        "team — say so; never ask for details again."}
+    have_phone = await _record_enquiry_phone(ctx, phone) \
+        or ((prof.get("identity") or {}).get("phone") or {}).get("value") \
+        or ca.get("retail_customer_phone") or ""
+    state, who = await _enquiry_name(ctx, name, bool(name_confirmed))
+    missing = ([] if have_phone else ["their contact number"]) + \
+        (["their full name"] if state == "ask" else [])
+    if missing or state == "confirm":
+        out = {"registered": False, "missing": missing}
+        todo = ["ask for ALL of these in ONE message: " + "; ".join(missing)] if missing else []
+        if state == "confirm":
+            out["confirm_name"] = who
+            todo.append(f'ask "Shall we register this under the name {who}?" and wait '
+                        "for their answer")
+        out["note"] = ("NOT registered yet — " + "; and ".join(todo) + ". Ask for nothing "
+                       "else (no city or showroom). Do NOT say it is registered or passed "
+                       "on. Call register_online_order again once they reply.")
+        return out
+
+    owner = _ecom_owner()
+    product = re.sub(r"\s+", " ", str(product or "")).strip()[:200]
+    attrs = {"retail_deal_owner": owner, "phase2_category": "product_enquiry",
+             "retail_customer_phone": have_phone, "enquiry_customer_name": who,
+             "enquiry_line": "furniture", "online_order": True, "pending_enquiry_name": None,
+             "pending_showroom_choice": None}
+    furn = _deal_lines(ca, include_closed=True).get("furniture")
+    if furn and furn not in _closed_deal_ids(ca):
+        await _deal_closed(ctx, furn)      # closed in Zoho → a new deal, not a move
+    existing = _deal_lines(ca).get("furniture")
+    old_owner = (ca.get("retail_deal_owner") or {}).get("location") or ""
+    ca.update({k: v for k, v in attrs.items() if v is not None})
+    ca.pop("pending_enquiry_name", None)
+    ca.pop("pending_showroom_choice", None)
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, attrs)
+    except Exception:
+        pass
+    moved = created = False
+    if existing:
+        moved = await zoho_crm.update_deal(existing, {"Owner": {"id": owner["owner_id"]}})
+        await _post_deal_note(
+            ctx, existing,
+            "The customer wants to buy ONLINE (not at a showroom)"
+            + (f" — moved from {old_owner}" if old_owner and moved else "")
+            + f" to {owner['owner_name']} (online sales)."
+            + (f"\nProduct: {product}" if product else ""),
+            title="Online order — moved to E-COMMERCE" if moved else "Online order request")
+    else:
+        created = await _maybe_auto_deal(ctx)
+        deal_id = _deal_lines(ca).get("furniture")
+        if created and deal_id and product:
+            await _post_deal_note(ctx, deal_id, f"Online order request. Product: {product}",
+                                  title="Online order")
+    deal_id = _deal_lines(ca).get("furniture") or ""
+    for fn, lbl in ((chatwoot.add_label, config.ECOM_LABEL),
+                    (chatwoot.remove_label, "agent-needed"),
+                    (chatwoot.remove_label, f"agent-needed-{ctx.get('channel')}")):
+        try:
+            await fn(conv_id, lbl)
+        except Exception:
+            pass
+    assigned = False
+    if config.ECOM_ASSIGNEE_ID:
+        try:
+            await chatwoot.assign_agent(conv_id, config.ECOM_ASSIGNEE_ID)
+            assigned = True
+        except Exception as e:
+            print(f"[agent] online order: assign failed for conv {conv_id}: {e}")
+    what = ("moved the showroom deal to" if moved else "created the deal for" if created
+            else "could NOT update the deal for")
+    try:
+        await chatwoot.post_private_note(
+            conv_id, f"🛒 **Online order** — the customer wants to buy online. ORM {what} "
+                     f"{owner['owner_name']} (online sales)"
+                     + (f" — {zoho_crm.deal_url(deal_id)}" if deal_id else "")
+                     + (f". Product: {product}" if product else "")
+                     + (". Assigned to the e-commerce team." if assigned else
+                        ". Assign it to the e-commerce person."))
+    except Exception:
+        pass
+    ctx["online_order_done"] = True
+    ok = moved or created
+    return {"registered": ok, "deal_created": created, "moved": moved,
+            "next": ("Tell them our online sales team has their request and will contact "
+                     "them shortly to help them order online; share the product link if "
+                     "you have it. Do NOT mention a showroom or a visit." if ok else
+                     "Tell them our online sales team will contact them shortly to help "
+                     "them order online. Do NOT say it is registered.")}
+
+
 @_skill(
     "note_upcoming_store_lead",
     "Pass a customer who wants a store that is only OPENING SOON (find_showrooms "
@@ -2878,6 +3012,9 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                        customer_message: str = "", profile_updates=None,
                        **_) -> dict:
     category = category if category in _HANDOFF_CATEGORIES else "other"
+    if ctx.get("online_order_done") and category == "other":
+        return {"escalated": False,
+                "note": "the online sales team already has this chat — just reply"}
     conv = ctx.get("conv") or {}
     ca = conv.setdefault("custom_attributes", {}) if isinstance(conv, dict) else {}
     if ctx.get("surface") != "comment":
@@ -4202,6 +4339,14 @@ CALL the skill first (it sees the room photo and placement is often \
 obvious); need_variant / need_placement notes are your script: ask exactly \
 that ONE question (at most these two questions), then call again with the \
 customer's answer.
+- ONLINE PURCHASE — the customer wants to buy / order online (on the \
+website, home delivery) instead of at a showroom, says they don't want to \
+visit a showroom, or asks for the online sales person / online team: call \
+register_online_order (name + contact number only — never a city, pincode \
+or showroom). It also moves a showroom enquiry already registered here to \
+the online team. Never point an online buyer back to a showroom and never \
+escalate_to_human for it. Answering "can I buy it online?" with the product \
+link needs no registration.
 - BUSINESS LEADS — wholesale / B2B supply, dealer / franchise, bulk or \
 project orders: a lead like any buyer, so CAPTURE it before any handoff. Ask \
 in ONE line for whichever of full name / contact number / city-or-pincode we \
