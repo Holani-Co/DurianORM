@@ -6258,3 +6258,185 @@ def test_placeholder_names_are_never_used_in_a_greeting():
     assert ca.resolve_variable(var, deal, []) == "there"
     deal = {"Contact_Name": {"name": "Not Mentioned"}, "Deal_Name": "Priya Nair — GMB"}
     assert ca.resolve_variable(var, deal, []) == "Priya Nair"
+
+
+# --- ISS-705 (conv 9359): a customer who wants to buy ONLINE gets the
+# e-commerce owner's deal (a showroom deal already made is moved), the chat is
+# assigned to the e-commerce person, labelled online-order, no agent-needed.
+
+def _ecom_setup(monkeypatch):
+    fake, deals, notes = _front_setup(monkeypatch)
+    fake.assigned, fake.removed = [], []
+
+    async def assign_agent(conv_id, agent_id):
+        fake.assigned.append(agent_id)
+
+    async def remove_label(conv_id, label):
+        fake.removed.append(label)
+    fake.assign_agent, fake.remove_label = assign_agent, remove_label
+    updates = []
+
+    async def update_deal(deal_id, fields):
+        updates.append((deal_id, fields))
+        return True
+
+    async def stage(deal_id):
+        return "Qualified Deal (Please Select This )"
+    monkeypatch.setattr(sa.zoho_crm, "update_deal", update_deal)
+    monkeypatch.setattr(sa.zoho_crm, "get_deal_stage", stage)
+    monkeypatch.setattr(sa.config, "ECOM_CRM_OWNER_ID", "3608871000223842094")
+    monkeypatch.setattr(sa.config, "ECOM_ASSIGNEE_ID", 7)
+    return fake, deals, notes, updates
+
+
+def test_online_buyer_gets_an_ecommerce_deal_and_sushil(monkeypatch):
+    import asyncio
+    fake, deals, notes, updates = _ecom_setup(monkeypatch)
+    order = sa.SKILLS["register_online_order"]["handler"]
+    ctx = _front_ctx(["I want to buy the Juda bed online", "Neha Singh 7208916569"])
+    r = asyncio.run(order(ctx, name="Neha Singh", phone="7208916569",
+                          product="Juda Queen Size Bed"))
+    ca = ctx["conv"]["custom_attributes"]
+    assert r["registered"] and r["deal_created"] and not r["moved"] and deals == [False]
+    assert ca["retail_deal_owner"]["owner_id"] == "3608871000223842094"
+    assert ca["retail_deal_owner"]["owner_name"] == "E-COMMERCE" and ca["online_order"]
+    assert fake.assigned == [7] and "online-order" in fake.labels
+    assert {"agent-needed", "agent-needed-instagram"} <= set(fake.removed)
+    assert notes and "Juda Queen Size Bed" in notes[0][1]
+    assert "showroom" in r["next"] and "Do NOT mention a showroom" in r["next"]
+    assert not updates
+    # the same chat again: no second deal, no second hand-over
+    again = asyncio.run(order(ctx, name="Neha Singh", phone="7208916569"))
+    assert again.get("already_registered") and deals == [False] and fake.assigned == [7]
+
+
+def test_showroom_deal_is_moved_when_they_want_to_buy_online(monkeypatch):
+    import asyncio
+    fake, deals, notes, updates = _ecom_setup(monkeypatch)
+    order = sa.SKILLS["register_online_order"]["handler"]
+    ctx = _front_ctx(["i want to purchase by online", "kindly transfer my deal to online team"],
+                     contact="Neha", profile={"identity": {"phone": {"value": "7208916569"},
+                                                            "name": {"value": "Neha"}},
+                                              "location": {}},
+                     ca={"crm_deals": {"furniture": "3608871000655884039"},
+                         "crm_deal_id": "3608871000655884039",
+                         "enquiry_customer_name": "Neha",
+                         "retail_deal_owner": {"owner_id": "3608871000104057837",
+                                               "location": "Furniture - Thane - Subhash Nagar"}})
+    r = asyncio.run(order(ctx))
+    assert r["registered"] and r["moved"] and not r["deal_created"] and deals == []
+    assert updates == [("3608871000655884039", {"Owner": {"id": "3608871000223842094"}})]
+    assert "moved from Furniture - Thane - Subhash Nagar" in notes[0][1]
+    assert fake.assigned == [7]
+    assert "E-COMMERCE" in fake.notes[-1] and "moved the showroom deal" in fake.notes[-1]
+
+
+def test_online_order_asks_only_for_name_and_number(monkeypatch):
+    import asyncio
+    fake, deals, _, _ = _ecom_setup(monkeypatch)
+    order = sa.SKILLS["register_online_order"]["handler"]
+    r = asyncio.run(order(_front_ctx(["I want to order online"], contact="")))
+    assert r["registered"] is False and len(r["missing"]) == 2
+    assert not any("city" in m or "pincode" in m for m in r["missing"])
+    assert not deals and not fake.assigned
+
+
+def test_no_generic_handover_after_an_online_order():
+    import asyncio
+    ctx = {"conv": {"custom_attributes": {}}, "conv_id": 1, "online_order_done": True,
+           "surface": "dm"}
+    r = asyncio.run(sa._sk_escalate(ctx, reason="wants online team", category="other"))
+    assert r["escalated"] is False and not ctx.get("escalate")
+
+
+def test_prompt_sends_online_buyers_to_the_online_team():
+    now = sa.datetime(2026, 12, 2, 12, 0, tzinfo=sa.timezone.utc)
+    p = sa._system_prompt("dm", "Whatsapp Furniture", "furniture", now, "", "", 1,
+                          channel="whatsapp")
+    assert "ONLINE PURCHASE" in p and "register_online_order" in p
+    tools = [t["name"] for t in sa.tools_for_responses("dm")]
+    assert "register_online_order" in tools
+    assert "register_online_order" not in [t["name"] for t in sa.tools_for_responses("comment")]
+
+
+# --- ISS-383 (conv 12188): "Does this unit require assembly?" about the Juda
+# chest of drawers was answered "the catalogue does not specify". The product
+# page's details come from the storefront feed (assemblyType Knock Down …).
+
+_JUDA_ROW = {"_root_": "9", "title": "Juda", "availability": "true", "vertical": "Furniture",
+             "productURL": "https://www.durian.in/product/juda-white-engineered-wood-chest-of-drawer",
+             "category": ["Chest of Drawers"], "assemblyType": ["Knock Down"],
+             "dimension": ["(W)760mm X (D)400mm X (H)750mm"], "warranty": ["3 Years"],
+             "primaryMaterial": ["Engineered Wood"], "noOfDrawers": ["4"],
+             "careMaintenance": ["&bull; Clean your storage pieces regularly.\n&bull; Use a "
+                                 "soft microfibre cloth.\n&bull; Never use an abrasive "
+                                 "sponge.\n&bull; Wipe spills."]}
+
+
+def _feed_client(monkeypatch, rows, asked):
+    import website_search as ws
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"response": {"products": rows}}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None):
+            asked.append(params)
+            return _Resp()
+    monkeypatch.setattr(ws.httpx, "AsyncClient", _Client)
+    return ws
+
+
+def test_product_details_read_the_product_page_data(monkeypatch):
+    import asyncio
+    asked = []
+    other = dict(_JUDA_ROW, title="Juda Bed", productURL="https://www.durian.in/product/juda-bed",
+                 assemblyType=["Assembly Not Required"])
+    ws = _feed_client(monkeypatch, [other, _JUDA_ROW], asked)
+    d = asyncio.run(ws.product_details(_JUDA_ROW["productURL"]))
+    assert d["title"] == "Juda" and d["assembly"] == "Knock Down"      # the linked page, not row 1
+    assert "assembled at your home" in d["assembly_means"] and "free" in d["assembly_means"]
+    assert d["dimensions"].startswith("(W)760mm") and d["warranty"] == "3 Years"
+    assert d["material"] == "Engineered Wood" and d["drawers"] == "4"
+    assert d["care"] == ["Clean your storage pieces regularly.", "Use a soft microfibre cloth.",
+                         "Never use an abrasive sponge."]
+    assert asked[0]["q"] == "juda white engineered wood chest of drawer"
+    assert "assemblyType" in asked[0]["fields"]
+    # by name: the best storefront match
+    assert asyncio.run(ws.product_details("Juda Bed"))["assembly_means"].startswith("Comes ready")
+
+
+def test_assembly_question_is_answered_from_the_details(monkeypatch):
+    import asyncio
+    asked = []
+    _feed_client(monkeypatch, [_JUDA_ROW], asked)
+    skill = sa.SKILLS["get_product_details"]["handler"]
+    r = asyncio.run(skill({}, product="Juda chest of drawers"))
+    assert r["found"] and r["details"]["assembly"] == "Knock Down" and "note" not in r
+    _feed_client(monkeypatch, [dict(_JUDA_ROW, assemblyType=[])], asked)
+    r = asyncio.run(skill({}, product="Juda chest of drawers"))
+    assert "assembly" not in r["details"] and "do not guess" in r["note"]
+    _feed_client(monkeypatch, [], asked)
+    assert asyncio.run(skill({}, product="Nothing"))["found"] is False
+
+
+def test_buying_questions_about_assembly_are_not_after_sales():
+    now = sa.datetime(2026, 12, 2, 12, 0, tzinfo=sa.timezone.utc)
+    p = sa._system_prompt("dm", "Furniture Bot", "furniture", now, "", "", 1, channel="website")
+    assert "get_product_details" in p and "BUYING question" in p
+    assert "get_product_details" in [t["name"] for t in sa.tools_for_responses("dm")]
+    import inspect
+    assert "is a durian_enquiry" in inspect.getsource(sa)

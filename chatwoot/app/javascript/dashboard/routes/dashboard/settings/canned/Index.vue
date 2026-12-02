@@ -9,7 +9,10 @@ import BaseSettingsHeader from '../components/BaseSettingsHeader.vue';
 import {
   parseShortCode,
   parseReviewCode,
+  channelMeta,
 } from 'dashboard/helper/templateTaxonomy';
+import { downloadCsvFile } from 'dashboard/helper/downloadHelper';
+import format from 'date-fns/format';
 import { computed, onMounted, ref, watch, defineOptions } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useStoreGetters, useStore } from 'dashboard/composables/store';
@@ -177,6 +180,39 @@ const confirmDeletion = () => {
   deleteCannedResponse(activeResponse.value.id);
 };
 
+// ISS-234: download the canned responses on screen (the selected tab, filters
+// and search; "All" = every one) with when each was created and last updated.
+const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+const csvDate = iso =>
+  iso ? format(new Date(iso), 'dd MMM yyyy, hh:mm a') : '';
+
+const downloadCannedResponses = () => {
+  const head = [
+    t('CANNED_MGMT.DOWNLOAD.SHORT_CODE'),
+    t('CANNED_MGMT.DOWNLOAD.CHANNEL'),
+    t('CANNED_MGMT.DOWNLOAD.CONTENT'),
+    t('CANNED_MGMT.DOWNLOAD.CREATED'),
+    t('CANNED_MGMT.DOWNLOAD.UPDATED'),
+  ];
+  const rows = filteredRecords.value.map(r =>
+    [
+      r.short_code,
+      channelMeta(parseShortCode(r.short_code || '').channel).label,
+      r.content,
+      csvDate(r.created_at),
+      csvDate(r.updated_at),
+    ]
+      .map(csvCell)
+      .join(',')
+  );
+  // The byte-order mark makes Excel read emoji and ₹ correctly.
+  const csv = `\uFEFF${[head.map(csvCell).join(','), ...rows].join('\r\n')}`;
+  downloadCsvFile(
+    `canned-responses-${format(new Date(), 'dd-MM-yyyy')}.csv`,
+    csv
+  );
+};
+
 const tableHeaders = computed(() => {
   return [
     t('CANNED_MGMT.LIST.TABLE_HEADER.SHORT_CODE'),
@@ -207,6 +243,17 @@ const tableHeaders = computed(() => {
           </span>
         </template>
         <template #actions>
+          <Button
+            v-if="records.length"
+            v-tooltip.top="$t('CANNED_MGMT.DOWNLOAD.TOOLTIP')"
+            :label="$t('CANNED_MGMT.DOWNLOAD.BUTTON')"
+            icon="i-lucide-download"
+            size="sm"
+            slate
+            faded
+            :disabled="!filteredRecords.length"
+            @click="downloadCannedResponses"
+          />
           <Button
             :label="$t('CANNED_MGMT.HEADER_BTN_TXT')"
             size="sm"
