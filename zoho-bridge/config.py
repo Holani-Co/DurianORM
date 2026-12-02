@@ -877,6 +877,17 @@ SOCIAL_HANDOFF_TEAMS = {
                     os.environ.get("SOCIAL_HANDOFF_TEAMS", "").split(";"))
     if k.strip() and v.strip()}
 
+# ── Online orders (register_online_order skill, ISS-705) ──────────────────
+# A chat customer who wants to buy ONLINE gets a deal owned by the Zoho
+# "E-COMMERCE" user (Sushil Kanoujia's CRM login) — a showroom deal already made
+# in the chat is moved to it — and the ORM conversation is assigned to the
+# e-commerce person (Sushil Kanoujia), labelled online-order, no agent-needed.
+ECOM_CRM_OWNER_ID = os.environ.get("ECOM_CRM_OWNER_ID", "3608871000223842094")
+ECOM_CRM_OWNER_NAME = os.environ.get("ECOM_CRM_OWNER_NAME", "E-COMMERCE")
+ECOM_CRM_OWNER_EMAIL = os.environ.get("ECOM_CRM_OWNER_EMAIL", "sushil.k@durian.in")
+ECOM_ASSIGNEE_ID = int(os.environ.get("ECOM_ASSIGNEE_ID", "7") or 0)
+ECOM_LABEL = os.environ.get("ECOM_LABEL", "online-order")
+
 # ── Room visualizer (visualize_in_room skill) ──────────────────────────────
 # Dark until GEMINI_API_KEY exists. Gated: enquiry registered first, then
 # VISUALIZER_DAILY_CAP previews per customer per day (client-configurable);

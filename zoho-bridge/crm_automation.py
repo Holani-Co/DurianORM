@@ -600,12 +600,37 @@ def template_mismatches(doc: dict, templates: list) -> list[str]:
     return out
 
 
+# Names staff type when the caller gave none (GMB DashLoc calls, toll free …):
+# never greet a customer as "Hi Not Mentioned" — the variable's fallback
+# ("there") is used instead.
+_PLACEHOLDER_NAMES = {"not mentioned", "notmentioned", "not available", "na", "n a", "none",
+                      "unknown", "customer", "no name", "noname", "test", "nil", "null"}
+
+
+def person_name(raw) -> str:
+    """A customer name fit for a greeting: placeholders and bare punctuation
+    dropped, a doubled surname ("Hiral Shah Shah") said once, an all-lowercase
+    name capitalised. "" when nothing usable is left."""
+    words = re.sub(r"[^\w\s.'-]", " ", str(raw or "")).replace(".", " ").split()
+    words = [w for w in words if w.strip("'-")]
+    out = []
+    for w in words:
+        if not out or w.casefold() != out[-1].casefold():
+            out.append(w)
+    name = " ".join(out)
+    if not re.search(r"[^\W\d_]", name) or _norm(name).replace("/", " ") in _PLACEHOLDER_NAMES \
+            or re.fullmatch(r"\+?\d[\d\s-]*", name):
+        return ""
+    return name.title() if name == name.lower() else name
+
+
 def resolve_variable(var: dict, deal: dict, team: list) -> str:
     src = str(var.get("source") or "")
     exec_ = exec_contact(deal, team) if src in ("owner_name", "owner_phone") else {}
-    contact = (_value(deal, "Contact_Name") or _value(deal, "Full_Name")
-               or " ".join(x for x in (_value(deal, "First_Name"), _value(deal, "Last_Name")) if x)
-               or str(deal.get("Deal_Name") or "").split(" — ")[0])
+    contact = next((n for n in (
+        person_name(_value(deal, "Contact_Name")), person_name(_value(deal, "Full_Name")),
+        person_name(" ".join(x for x in (_value(deal, "First_Name"), _value(deal, "Last_Name")) if x)),
+        person_name(str(deal.get("Deal_Name") or "").split(" — ")[0])) if n), "")
     value = {
         "contact_name": contact,
         "first_name": contact.split()[0] if contact.split() else "",

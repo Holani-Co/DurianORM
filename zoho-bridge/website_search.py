@@ -144,3 +144,86 @@ async def search(query: str, rows: int = 4, sort: str = "",
         if not found and retry != query:
             found = await run(retry)
         return found
+
+
+# ── One product's own "Product Details" (ISS-383) ─────────────────────────────
+# The storefront's product page shows a Product Details table (assembly,
+# dimensions, material, warranty, care …) that the page loads from this same
+# feed. "Does the Juda chest of drawers need assembly?" was answered "the
+# catalogue does not specify" (conv 12188) while the feed said Knock Down.
+_DETAIL_FIELDS = ",".join((
+    "title", "productURL", "availability", "discontinuedProducts", "vertical", "_root_",
+    "productId", "category", "assemblyType", "dimension", "widthMm", "depthMm", "heightMm",
+    "warranty", "primaryMaterial", "materialType", "frameMaterial", "finish",
+    "primaryColour", "noOfDrawers", "storageType", "size", "madeToOrder",
+    "careMaintenance"))
+
+# What each assembly value means for the customer. Durian's product pages list
+# "Free Installation and Assembly — product assembly with no extra charges, by
+# trained professionals", so a knock-down piece is assembled at home for free.
+ASSEMBLY_MEANING = {
+    "knock down": "Delivered in parts (knock-down) and assembled at your home by "
+                  "Durian's trained team — assembly is free, no extra charge.",
+    "assembly not required": "Comes ready to use — no assembly needed.",
+    "pre assembled": "Delivered pre-assembled — ready to use.",
+}
+
+
+def _slug(text: str) -> str:
+    path = urlsplit(text).path if "://" in (text or "") else ""
+    m = re.search(r"/product/([^/?#]+)", path or "")
+    return m.group(1).lower() if m else ""
+
+
+def _join(v) -> str:
+    vals = v if isinstance(v, (list, tuple)) else [v]
+    return ", ".join(str(x).strip() for x in vals if str(x or "").strip())
+
+
+def _care(v) -> list[str]:
+    raw = _join(v).replace("&bull;", "\n").replace("•", "\n")
+    lines = [re.sub(r"\s+", " ", x).strip(" .") for x in raw.split("\n")]
+    return [x + "." for x in lines if len(x) > 3][:3]
+
+
+def product_details_row(p: dict) -> dict:
+    """The customer-facing facts of one feed row — only what the feed holds."""
+    assembly = _join(p.get("assemblyType"))
+    out = {"title": (p.get("title") or "").strip(), "link": (p.get("productURL") or "").strip(),
+           "category": _join(p.get("category")),
+           "assembly": assembly,
+           "assembly_means": ASSEMBLY_MEANING.get(assembly.lower(), ""),
+           "dimensions": _join(p.get("dimension")),
+           "warranty": _join(p.get("warranty")),
+           "material": _join(p.get("primaryMaterial") or p.get("materialType")
+                             or p.get("frameMaterial")),
+           "finish": _join(p.get("finish")), "colour": _join(p.get("primaryColour")),
+           "drawers": _join(p.get("noOfDrawers")), "storage": _join(p.get("storageType")),
+           "size": _join(p.get("size")),
+           "made_to_order": _true(_first(p.get("madeToOrder"))),
+           "care": _care(p.get("careMaintenance"))}
+    return {k: v for k, v in out.items() if v not in ("", [], None, False)}
+
+
+async def product_details(product: str) -> dict | None:
+    """The Product Details of the product the customer means — its durian.in
+    link (exact page) or its name (best storefront match). None if not found.
+    Raises on network/API failure."""
+    product = (product or "").strip()
+    slug = _slug(product)
+    query = re.sub(r"[-_]+", " ", slug) if slug else product
+    if not query:
+        return None
+    url = (f"{config.UNBXD_SEARCH_URL}/{config.UNBXD_API_KEY}/"
+           f"{config.UNBXD_SITE_KEY}/search")
+    async with httpx.AsyncClient(timeout=8) as client:
+        r = await client.get(url, params={"q": query, "rows": 24, "fields": _DETAIL_FIELDS})
+        r.raise_for_status()
+        rows = (r.json().get("response") or {}).get("products") or []
+    live = [p for p in rows
+            if not _true(p.get("discontinuedProducts"))
+            and str(p.get("vertical") or "").strip().lower() not in _NON_RETAIL_VERTICALS
+            and storefront_link(p.get("productURL") or "")]
+    if slug:      # the exact page the customer linked, else the closest match
+        live = [p for p in live if _slug(p.get("productURL") or "") == slug] or live
+    return product_details_row(live[0]) if live else None
