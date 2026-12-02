@@ -197,6 +197,32 @@ def store_for_owner(owner_id, owner_name: str = "") -> dict | None:
                                     bool(s.get("phone"))))
 
 
+_NOT_COCO_WORDS = {"dealer", "dealers", "franchise", "franchisee", "fofo"}
+
+
+def owner_store_type(owner_id, owner_name: str = "") -> str:
+    """The kind of store a Zoho deal owner is — "coco", "fofo", "dealer",
+    "store" — or "" when it can't be told. In order: the store whose CRM owner
+    this is (Settings → Stores); an owner named "… Dealer Showroom" /
+    "… Franchise" is not company-owned; an owner named after a city ("Kolkata
+    Showroom") takes that city's furniture stores' type when they all agree."""
+    store = store_for_owner(owner_id, owner_name)
+    if store and store.get("store_type"):
+        return str(store["store_type"]).strip().lower()
+    words = set(re.findall(r"[a-z]+", (owner_name or "").lower()))
+    if not words:
+        return ""
+    if words & _NOT_COCO_WORDS:
+        return "fofo"
+    types = set()
+    for st in _stores():
+        verts = [str(v).lower() for v in (st.get("verticals") or [st.get("primary_vertical") or ""])]
+        city = set(re.findall(r"[a-z]+", (st.get("city") or "").lower()))
+        if "furniture" in verts and city and city <= words:
+            types.add(str(st.get("store_type") or "").strip().lower())
+    return types.pop() if len(types) == 1 else ""
+
+
 def upcoming(vertical: str, pincode=None, city: str = None) -> dict | None:
     """An enabled 'upcoming store' entry matching the customer's location for this
     vertical, or None. Client-managed in the stores override under `upcoming`:

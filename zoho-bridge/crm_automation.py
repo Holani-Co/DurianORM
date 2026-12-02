@@ -222,13 +222,19 @@ ENQUIRY_RULES = _enquiry_rules()
 # from the furniture number; the FHC version is ready but off. A number gets
 # one coupon a month. Codes are kept in crm_coupons (Settings → Coupons).
 COUPON_SETTINGS = {"prefix": "FACEBOOK", "start": 100, "valid_days": 30}
+# The coupon is for COCO (company-owned) stores only: the deal's owner must be a
+# COCO store (store_locator.owner_store_type). Other FB-form deals keep the
+# normal flow (enquiry registered + nurture).
+STORE_TYPE_FIELD = "ORM_Owner_Store_Type"
+_COCO_ONLY = {"field": STORE_TYPE_FIELD, "op": "equals", "value": "coco"}
 COUPON_LINES = [
     {"id": "coupon_furniture", "name": "FB campaign coupon · Furniture number", "enabled": True,
      "inbox_id": 29, "match": [{"field": "Layout", "op": "equals", "value": "Standard"},
                                {"field": "Business_Verticals", "op": "blank_or_contains",
-                                "value": "Furniture"}]},
+                                "value": "Furniture"}, dict(_COCO_ONLY)]},
     {"id": "coupon_fhc", "name": "FB campaign coupon · FHC number", "enabled": True,
-     "inbox_id": 25, "match": [{"field": "Layout", "op": "equals", "value": "Home Studio"}]},
+     "inbox_id": 25, "match": [{"field": "Layout", "op": "equals", "value": "Home Studio"},
+                               dict(_COCO_ONLY)]},
 ]
 
 
@@ -421,6 +427,10 @@ def _norm(s) -> str:
 def _value(deal: dict, field: str) -> str:
     if field == NUMBER_FIELD:
         return whatsapp_number_of(deal)
+    if field == STORE_TYPE_FIELD:
+        owner = deal.get("Owner") or {}
+        return store_locator.owner_store_type(owner.get("id"), owner.get("name") or "") \
+            if isinstance(owner, dict) else ""
     v = deal.get(field)
     if isinstance(v, dict):
         v = v.get("name") or v.get("display_value") or v.get("id")

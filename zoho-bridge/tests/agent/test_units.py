@@ -6269,6 +6269,10 @@ def _coupon_setup(monkeypatch, deal, rule_ids):
     async def create_note(module, rid, title, content):
         notes.append((module, rid, title, content))
     monkeypatch.setattr(ca.crm_coupons.zoho_crm, "create_note", create_note)
+    # COCO-store owners only; the deals here belong to a COCO showroom unless a
+    # test says otherwise (owner name "… FOFO" / "Unknown").
+    monkeypatch.setattr(ca.store_locator, "owner_store_type", lambda oid, name="": (
+        "fofo" if "FOFO" in name else "" if "Unknown" in name else "coco"))
     return ca, cw, state, notes
 
 
@@ -6604,3 +6608,43 @@ def test_real_doors_bulk_orders_still_go_to_the_doors_desk():
     assert main._mentions_doors("Bulk order: 120 doors for our hotel rooms, laminate finish.",
                                 "RFQ")
     assert main._mentions_doors("", "Door frames and doors – bulk enquiry")
+
+
+
+def test_coupon_only_for_coco_store_deals(monkeypatch):
+    import asyncio
+    ids = {"coupon_furniture_fb", "registered_furniture_deal"}
+    for owner in ({"name": "Thane FOFO Dealer Showroom", "id": "1"},
+                  {"name": "Unknown Owner", "id": "2"}):
+        ca, cw, _, _ = _coupon_setup(monkeypatch, _fb_form_deal(Owner=owner), ids)
+        out = asyncio.run(ca.handle_new_deal("555"))
+        assert [(o["rule"], o["status"]) for o in out] == [("registered_furniture_deal", "sent")]
+        assert ca.crm_coupons.listing()["total"] == 0          # normal flow, no coupon
+    ca, cw, _, _ = _coupon_setup(monkeypatch, _fb_form_deal(
+        Owner={"name": "Worli Showroom", "id": "3"}), ids)
+    out = {o["rule"]: o["status"] for o in asyncio.run(ca.handle_new_deal("555"))}
+    assert out == {"coupon_furniture_fb": "sent", "registered_furniture_deal": "skipped"}
+
+
+def test_owner_store_type_from_store_list_name_and_city(monkeypatch):
+    import store_locator as sl
+    stores = [
+        {"name": "Durian Furniture - Worli", "city": "Mumbai", "store_type": "coco",
+         "crm_owner_id": "11", "verticals": ["furniture"]},
+        {"name": "Durian Furniture - Kolkata - Topsia", "city": "Kolkata", "store_type": "coco",
+         "crm_owner_id": "", "verticals": ["furniture"]},
+        {"name": "Durian Furniture - Faridabad - Aryasamaj Rd", "city": "Faridabad",
+         "store_type": "dealer", "crm_owner_id": "", "verticals": ["furniture"]},
+        {"name": "Durian Furniture - Faridabad - Mewla", "city": "Faridabad",
+         "store_type": "coco", "crm_owner_id": "", "verticals": ["furniture"]},
+        {"name": "Durian Furniture - Visakhapatnam", "city": "Visakhapatnam",
+         "store_type": "fofo", "crm_owner_id": "", "verticals": ["furniture"]},
+        {"name": "Durian Furniture - Patna - Danapur", "city": "Patna", "store_type": "coco",
+         "crm_owner_id": "", "verticals": ["furniture"]}]
+    monkeypatch.setattr(sl, "_stores", lambda: stores)
+    assert sl.owner_store_type("11", "Worli Showroom") == "coco"          # CRM owner in the list
+    assert sl.owner_store_type("99", "Kolkata Showroom") == "coco"        # city, one store
+    assert sl.owner_store_type("99", "Patna Showroom") == "coco"          # not Visakhapatnam
+    assert sl.owner_store_type("99", "Faridabad Showroom") == ""          # dealer + coco: unclear
+    assert sl.owner_store_type("99", "Noida Dealer Showroom") == "fofo"   # a dealer is never COCO
+    assert sl.owner_store_type("99", "Varsha Patil") == ""                # not a store
