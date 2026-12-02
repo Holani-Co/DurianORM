@@ -6241,3 +6241,20 @@ def test_enquiry_names_the_product_when_the_form_has_one(monkeypatch):
     ca_, cw, _, _ = _registered_setup(monkeypatch, deal=deal)
     asyncio.run(ca_.handle_new_deal("555"))
     assert cw.sent[0][2]["processed_params"]["body"]["2"] == "Jacklin King Bed"
+
+
+def test_placeholder_names_are_never_used_in_a_greeting():
+    import crm_automation as ca
+    assert ca.person_name("Not Mentioned") == ""
+    assert ca.person_name("NA") == "" and ca.person_name(".") == "" and ca.person_name("") == ""
+    assert ca.person_name("9876543210") == ""
+    assert ca.person_name("Mohit .") == "Mohit"
+    assert ca.person_name("Hiral Shah Shah") == "Hiral Shah"
+    assert ca.person_name("rakesh vaghela") == "Rakesh Vaghela"
+    assert ca.person_name("Evangelyne syiem Syiem") == "Evangelyne syiem"
+    assert ca.person_name("McDonald D'Souza") == "McDonald D'Souza"
+    var = {"source": "contact_name", "fallback": "there"}
+    deal = {"Contact_Name": {"name": "Not Mentioned"}, "Deal_Name": "Not Mentioned"}
+    assert ca.resolve_variable(var, deal, []) == "there"
+    deal = {"Contact_Name": {"name": "Not Mentioned"}, "Deal_Name": "Priya Nair — GMB"}
+    assert ca.resolve_variable(var, deal, []) == "Priya Nair"
