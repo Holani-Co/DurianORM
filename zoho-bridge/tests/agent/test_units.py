@@ -39,6 +39,59 @@ def test_reask_detector():
     assert not sa.reasks_known_details("Our team will send the details to your phone.", prof)
 
 
+# ISS-254 came back (conv 15875, website Furniture Bot): "Find the Stores near
+# you" → "please share your pincode" and "Please share thane showroom details" →
+# the Thane store card + "please also share your full name and contact number"
+# were BOTH held for an agent (agent-needed, nothing sent): the profile held a
+# name and phone, and a city from a different chat.
+_P15875 = {"identity": {"name": {"value": "Test Person", "conv": 15351},
+                        "phone": {"value": "9000012345", "conv": 15351}},
+           "location": {"city": {"value": "Mumbai", "conv": 15351}}}
+_THANE_REPLY = ("Furniture - Thane - Subhash Nagar\n"
+                " Talwar Compound, Pokharan Rd No. 2, Subhash Nagar, Thane West 400601\n"
+                " 11:00 am to 08:30pm\n Mr. Store Manager\n📞 9000000001\n"
+                "️ https://maps.google.com/maps?cid=10613318947519234831\n\n"
+                "What furniture are you looking for? To help you better, please also "
+                "share your full name and contact number.")
+
+
+def test_location_from_another_chat_may_be_asked_again():
+    ask = "Please share your pincode so we can show you the nearest Durian furniture showroom."
+    assert not sa.reasks_known_details(ask, _P15875, conv_id=15875)
+    # learned in THIS chat → still a re-ask
+    assert sa.reasks_known_details(ask, _P15875, conv_id=15351)
+    # no conversation given → the old, profile-wide rule
+    assert sa.reasks_known_details(ask, _P15875)
+    # a profile entry without a conversation counts as another chat
+    old = {"identity": {"phone": {"value": "9000012345"}}, "location": {"city": {"value": "Pune"}}}
+    assert not sa.reasks_known_details(ask, old, conv_id=15875)
+    # phone and name are still never re-asked, wherever they came from
+    assert sa.reasks_known_details("Please share your contact number.", _P15875, conv_id=15875)
+    assert sa.reasks_known_details("Could you share your full name?", _P15875, conv_id=15875)
+
+
+def test_reask_is_dropped_and_the_store_card_still_goes(monkeypatch):
+    monkeypatch.setattr(sa.config, "SOCIAL_AUTO_SEND_ENABLED", True)
+    monkeypatch.setattr(sa.config, "SOCIAL_AUTO_SEND_MIN_CONFIDENCE", 80)
+    trimmed = sa.drop_reasks(_THANE_REPLY, _P15875, conv_id=15875)
+    assert "share your full name" not in trimmed and "To help you better" not in trimmed
+    assert trimmed.endswith("What furniture are you looking for?")
+    assert "Talwar Compound, Pokharan Rd No. 2, Subhash Nagar" in trimmed
+    assert "maps.google.com/maps?cid=10613318947519234831" in trimmed
+    assert sa.says_something(trimmed)
+    sources = _THANE_REPLY
+    assert sa.hold_reason(_THANE_REPLY, surface="", prof=_P15875, sources=sources,
+                          conv_id=15875)[0] == "reply re-asks for details we already hold"
+    assert sa.hold_reason(trimmed, surface="", prof=_P15875, sources=sources,
+                          conv_id=15875) == ("", 92)
+    # a reply that is ONLY the re-ask leaves nothing worth sending → still held
+    only = "Hello! Please share your full name and contact number.\n\nRegards,\nTeam Durian"
+    assert not sa.says_something(sa.drop_reasks(only, _P15875, conv_id=15875))
+    # nothing to drop → unchanged
+    assert sa.drop_reasks("Our Thane store is open 11 to 8.", _P15875, conv_id=15875) == \
+        "Our Thane store is open 11 to 8."
+
+
 def test_ungrounded_facts():
     """The send/hold test: only a price, number or link found nowhere in what
     the turn could quote is a reason to hold."""
@@ -3221,6 +3274,27 @@ def _send_call(reply):
     return ("finish", {"action": "send", "reply": reply, "confidence": 92,
                        "reasoning": "unrelated political discussion",
                        "profile_updates": []})
+
+
+def test_turn_sends_the_store_answer_without_the_reask(monkeypatch):
+    # ISS-254 conv 15875: the store answer sat as a draft with agent-needed
+    # because it ended by asking for a name and number the profile held.
+    import copy
+    monkeypatch.setattr(sa.profile_mod, "empty_profile", lambda: copy.deepcopy(_P15875))
+    answer = ("Our Thane showroom is at Talwar Compound, Subhash Nagar, Thane West, "
+              "open 11 am to 8:30 pm. What furniture are you looking for?")
+    res, cw = _scripted_turn(monkeypatch, [_send_call(
+        answer + " To help you better, please also share your full name and contact number.")],
+        surface="", latest="Please share thane showroom details")
+    assert [m["content"] for m in cw.public] == [answer]
+    assert "agent-needed" not in cw.labels
+    trace = [t for m in cw.public + cw.private for t in (m["attrs"].get("ai_trace") or [])]
+    assert any(t.get("label") == "Re-ask dropped" for t in trace), [m["attrs"] for m in cw.public]
+    # nothing but the re-ask → still held for a person, as before
+    res, cw = _scripted_turn(monkeypatch, [_send_call(
+        "Please share your full name and contact number.")],
+        surface="", latest="hi")
+    assert cw.public == [] and res.get("hold") == "reply re-asks for details we already hold"
 
 
 def test_comment_prompt_ignores_hostile_rants_but_not_abuse_about_durian():

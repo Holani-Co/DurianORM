@@ -3430,13 +3430,20 @@ def mask_stored_phone(reply: str, stored: str, typed_this_thread: bool) -> str:
     return re.sub(r"\+?\d[\d\s\-()]{8,16}\d", _sub, reply)
 
 
-def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False) -> bool:
+def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False,
+                         conv_id=None) -> bool:
     """True when the reply asks again for a contact number or location the
     profile already holds. `location_ask_ok` — the store lookup THIS turn itself
     asked for a pincode (the customer named a new place with several showrooms) —
     exempts a location ask; re-asking their phone still counts. Asking for a NAME
     counts only when the profile actually holds one (it used to be flagged
-    always, which held every "could you share your full name" — conv 9725)."""
+    always, which held every "could you share your full name" — conv 9725).
+
+    With `conv_id`, a location counts as held only when it was learned in THIS
+    conversation. A place from an earlier chat may be stale, and every website
+    visit is a new chat where the customer sees none of the old one (ISS-254
+    conv 15875: "Find the Stores near you" → "please share your pincode" was held
+    because a city sat in the profile from a different chat)."""
     ident, loc = prof.get("identity") or {}, prof.get("location") or {}
     have_loc = (loc.get("city") or {}).get("value") or (loc.get("pincode") or {}).get("value")
     if not ((ident.get("phone") or {}).get("value") and have_loc):
@@ -3445,7 +3452,38 @@ def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False) 
         return True
     if (ident.get("name") or {}).get("value") and _NAME_ASK_RE.search(reply or ""):
         return True
-    return bool(not location_ask_ok and _LOCATION_ASK_RE.search(reply or ""))
+    if conv_id is not None:
+        have_loc = any((loc.get(k) or {}).get("value")
+                       and str((loc.get(k) or {}).get("conv") or "") == str(conv_id)
+                       for k in ("city", "pincode"))
+    return bool(have_loc and not location_ask_ok and _LOCATION_ASK_RE.search(reply or ""))
+
+
+_SIGN_OFF_RE = re.compile(r"^\W*(?:warm\s+|best\s+|kind\s+)?(?:regards|thanks|thank\s+you|"
+                          r"team\s+durian)\W*$", re.I)
+
+
+def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=None) -> str:
+    """The reply without the sentences that re-ask a detail we hold — an answer
+    must not be lost to the question tacked onto it (ISS-254 conv 15875: the
+    Thane store card was held for an agent because it ended "please also share
+    your full name and contact number", which the profile had)."""
+    out = []
+    for line in (reply or "").split("\n"):
+        parts = re.split(r"(?<=[.?!])(\s+)", line)
+        kept = [(s, sep) for s, sep in zip(parts[::2], parts[1::2] + [""])
+                if not reasks_known_details(s, prof, location_ask_ok, conv_id)]
+        new = "".join(s + sep for s, sep in kept).rstrip()
+        if new or not line.strip():
+            out.append(new)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def says_something(text: str) -> bool:
+    """More than a greeting or sign-off is left — worth sending."""
+    body = [ln for ln in (text or "").split("\n")
+            if ln.strip() and not _SIGN_OFF_RE.match(ln.strip())]
+    return len(re.findall(r"\w+", " ".join(body))) >= 5
 
 
 def link_violation(reply: str, sources: str = "") -> bool:
@@ -3522,7 +3560,7 @@ def ungrounded_facts(reply: str, sources: str) -> list[str]:
 def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
                 over_budget: bool = False, location_ask_ok: bool = False,
                 wrote_this_turn: bool = False, no_finish: bool = False,
-                routed: bool = False) -> tuple[str, int]:
+                routed: bool = False, conv_id=None) -> tuple[str, int]:
     """(why this reply is held for a human — "" means send it, confidence).
 
     Every reason here is something code can point at; the model's own opinion
@@ -3537,7 +3575,7 @@ def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
         return "turn budget exhausted — human takes over", confidence
     if surface == "comment" and comment_violation(reply):
         return comment_violation(reply), confidence
-    if reasks_known_details(reply, prof, location_ask_ok):
+    if reasks_known_details(reply, prof, location_ask_ok, conv_id):
         return "reply re-asks for details we already hold", confidence
     if link_violation(reply, sources):
         return "reply contains a non-allowlisted link", confidence
@@ -5570,13 +5608,26 @@ async def _handle_locked(conv, conv_id, channel, surface,
         tr.get("name") in ("find_showrooms", "register_enquiry")
         and isinstance(tr.get("result"), dict) and tr["result"].get("options")
         for tr in tool_results)
+    # A question re-asking what we hold is dropped, not allowed to hold back the
+    # answer it rides on (ISS-254: the Thane store card + "please share your
+    # name and number" sat as a draft with agent-needed). Only when the reply
+    # still says something without it; a reply that is nothing but the re-ask
+    # is held as before.
+    if surface != "comment" and reasks_known_details(reply, prof, location_ask_ok, conv_id):
+        trimmed = drop_reasks(reply, prof, location_ask_ok, conv_id)
+        if trimmed != reply and says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Re-ask dropped",
+                          "detail": "Removed a request for details we already hold; "
+                                    f"sent the rest. Draft was: {reply[:300]}"})
+            reply = trimmed
     # Send or hold is decided by code, from things it can point at (see
     # hold_reason) — never from the model's opinion of its own reply. What the
     # turn may legitimately quote: this turn's skill results, the approved
     # templates, client guidance, and the conversation itself.
     hold, confidence = hold_reason(
         reply, surface=surface, prof=prof, over_budget=over_budget,
-        location_ask_ok=location_ask_ok,
+        location_ask_ok=location_ask_ok, conv_id=conv_id,
         wrote_this_turn=_wrote_this_turn(reply, tool_results),
         no_finish=bool(finish.get("_no_finish")),
         routed=_already_routed(conv),
