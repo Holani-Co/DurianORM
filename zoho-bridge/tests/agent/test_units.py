@@ -6472,3 +6472,99 @@ def test_real_doors_bulk_orders_still_go_to_the_doors_desk():
     assert main._mentions_doors("Bulk order: 120 doors for our hotel rooms, laminate finish.",
                                 "RFQ")
     assert main._mentions_doors("", "Door frames and doors – bulk enquiry")
+
+
+# --- ISS-688 came back (conv 4136): a door dealership for Surat registered its
+# deal on the door desk (Rohit K), but the reply said it "will be handled by
+# Doors - Indore" and pasted that store's address and manager. --------------
+
+_C4136 = ["Hi I am Priya, I want Durian door dealership for Surat 395009. "
+          "Kindly assist me & connect with team", "You can 9000012345"]
+
+
+def _deal_city(fake):
+    return [m["deal_customer_details"] for m in fake.merged
+            if "deal_customer_details" in m][-1]["city"]
+
+
+def _lead_ctx(texts):
+    return {"all_messages": [{"message_type": 0, "content": t} for t in texts],
+            "incoming_all": list(texts)}
+
+
+def test_business_lead_is_read_from_the_customers_ask():
+    assert sa._business_lead(_lead_ctx(_C4136)) == "dealer"
+    assert sa._business_lead(_lead_ctx(["I want to take franchise of Durian in Kanpur"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["mujhe distributor banna hai"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["how to become a door dealer?"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["need wholesale supply of doors"])) == "bulk"
+    # a buyer looking for a store is not a business lead
+    assert sa._business_lead(_lead_ctx(["who is your dealer in Surat?", "dealer near me"])) == ""
+    assert sa._business_lead(_lead_ctx(["I want a main door for my flat"])) == ""
+    # the agent's own reading counts; "customer" leaves it to the ask
+    assert sa._business_lead(_lead_ctx(["hello"]), "dealer") == "dealer"
+    assert sa._business_lead(_lead_ctx(_C4136), "customer") == "dealer"
+    # a dealership asked in an EARLIER (resolved) engagement doesn't carry over
+    old = {"all_messages": [
+        {"message_type": 0, "content": "I want a dealership"},
+        {"message_type": 2, "content": "Conversation was marked resolved by Neha Singh"},
+        {"message_type": 0, "content": "price of the Ace door?"}]}
+    assert sa._business_lead(old) == ""
+
+
+def test_door_dealership_deal_names_no_store(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        city="Surat", pincode="395009"))
+    assert r["deal_created"] is True and len(deals) == 1
+    assert r["business_lead"] == "dealer" and "store_card" not in r
+    assert "escalate_to_human with category dealer" in r["next"]
+    assert "doors store" not in str(r) and "Kirti Nagar" not in str(r)
+    # the deal keeps the customer's own city, not a store's
+    assert _deal_city(fake) == "Surat"
+
+
+def test_door_dealership_with_only_a_pincode_keeps_the_customers_place(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        pincode="395009", lead="dealer"))
+    assert r["deal_created"] is True and "store_card" not in r
+    assert _deal_city(fake) == "Pincode 395009"
+
+
+def test_retail_door_enquiry_still_gets_its_store_card(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(["I want a main door for my flat in Delhi 110015", "Rahul Verma 9000012345"],
+                          contact="Rahul Verma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Rahul Verma", name_confirmed=True,
+                        phone="9000012345", city="Delhi", pincode="110015"))
+    assert r["deal_created"] is True and "doors store" in r["store_card"]
+    assert "business_lead" not in r
+
+
+def test_furniture_franchise_is_not_announced_as_a_showroom(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = _front_ctx(["I want to take a Durian furniture franchise in Delhi", "Amit Shah 9876543210"],
+                     contact="Amit Shah")
+    r = asyncio.run(reg(ctx, line="furniture", name="Amit Shah", name_confirmed=True,
+                        phone="9876543210", city="Delhi", pincode="110015"))
+    assert r["deal_created"] is True and r["business_lead"] == "dealer"
+    assert "showroom" not in r and "furniture store" not in r["next"]
+
+
+def test_business_leads_prompt_and_skill_say_no_store():
+    now = sa.datetime(2026, 12, 2, 12, 0, tzinfo=sa.timezone.utc)
+    p = sa._system_prompt("dm", "duriandoor", "doors", now, "", "", 1, channel="instagram")
+    assert "lead=dealer" in p and "never name or" in p
+    spec = sa.SKILLS["register_enquiry"]
+    assert spec["params"]["lead"]["enum"] == ["customer", "dealer", "bulk"]
