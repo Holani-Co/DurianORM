@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 import chatwoot
 import config
 import config_store
+import crm_coupons
 import owner_sync
 import product_catalog
 import store_locator
@@ -68,6 +69,7 @@ SOURCES = {
     "product_line": "Product line in words (furniture, doors, home interiors …)",
     "product_or_line": "The product they enquired about (e.g. Jacklin King Bed), else the product line",
     "reference": "Reference number (the deal number; a lead's mobile number)",
+    "coupon_code": "Coupon code — the next in the series (FACEBOOK100, 101 …), once per deal",
 }
 
 _WS_STAGE_QUALIFIED = "Qualified Deal (Please Select This )"
@@ -211,6 +213,42 @@ def _enquiry_rules():
 
 
 ENQUIRY_RULES = _enquiry_rules()
+
+# Facebook campaign-form coupon: a new deal whose Enquiry Source (Lead_Source)
+# is "FB Campaign Form" gets template durian_fb_coupon ({{1}} name, {{2}} its
+# own code from one running series, FACEBOOK100, 101 …) — and nothing else
+# (rules marked "exclusive": the enquiry-registered message and the nurture
+# skip that deal while the coupon rule is on and takes it). Furniture deals
+# from the furniture number; the FHC version is ready but off. A number gets
+# one coupon a month. Codes are kept in crm_coupons (Settings → Coupons).
+COUPON_SETTINGS = {"prefix": "FACEBOOK", "start": 100, "valid_days": 30}
+COUPON_LINES = [
+    {"id": "coupon_furniture", "name": "FB campaign coupon · Furniture number", "enabled": True,
+     "inbox_id": 29, "match": [{"field": "Layout", "op": "equals", "value": "Standard"},
+                               {"field": "Business_Verticals", "op": "blank_or_contains",
+                                "value": "Furniture"}]},
+    {"id": "coupon_fhc", "name": "FB campaign coupon · FHC number", "enabled": True,
+     "inbox_id": 25, "match": [{"field": "Layout", "op": "equals", "value": "Home Studio"}]},
+]
+
+
+def _coupon_rules():
+    out = []
+    for line, label in (("coupon_furniture", "Furniture"), ("coupon_fhc", "FHC")):
+        rule = _rule(f"{line}_fb", line, f"{label} · FB campaign form coupon (new deal)", "",
+                     "durian_fb_coupon",
+                     [{"source": "contact_name", "fallback": "there"},
+                      {"source": "coupon_code", "fallback": ""}],
+                     trigger="deal_created", language="en",
+                     match=[{"field": "Lead_Source", "op": "equals", "value": "FB Campaign Form"},
+                            {"field": "Stage", "op": "not_contains", "value": "Closed"}],
+                     still_in_stage=False, max_age_days=3, once_per_phone_days=30)
+        rule.update(phone_group="fb_coupon", exclusive=True)
+        out.append(rule)
+    return out
+
+
+COUPON_RULES = _coupon_rules()
 # Furniture rules of the first draft (fur_crm_* templates that were never
 # created): replaced by the nurture rules while still switched off.
 _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
@@ -219,7 +257,8 @@ _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
 DEFAULT_DOC = {
     "enabled": False,
     "team": [],
-    "lines": DEFAULT_LINES + ENQUIRY_LINES,
+    "lines": DEFAULT_LINES + ENQUIRY_LINES + COUPON_LINES,
+    "coupons": dict(COUPON_SETTINGS),
     "rules": [
         _rule("ws_qualified", "fhc", "Workspaces · Qualified", _WS_STAGE_QUALIFIED,
               "durian_ws_qualified", _WS_VARS_EXEC_PHONE),
@@ -235,7 +274,7 @@ DEFAULT_DOC = {
               "durian_ws_closed_lost", _WS_VARS_NAME),
         _rule("ws_closed_won", "fhc", "Workspaces · Closed Won", "Closed Won",
               "durian_ws_closed_won", _WS_VARS_NAME),
-    ] + FURNITURE_RULES + ENQUIRY_RULES,
+    ] + FURNITURE_RULES + ENQUIRY_RULES + COUPON_RULES,
 }
 
 
@@ -246,7 +285,7 @@ def with_lines(doc: dict) -> dict:
     from before the lead nurture gains the Doors / Franchise lines and the
     nurture rules (switched off), replacing the never-used fur_* rules."""
     if doc.get("lines"):
-        return _with_enquiry(_with_nurture(doc))
+        return _with_coupons(_with_enquiry(_with_nurture(doc)))
     out = json.loads(json.dumps(doc))
     out["lines"] = json.loads(json.dumps(DEFAULT_LINES))
     out["lines"][0]["inbox_id"] = int(doc.get("inbox_id") or 25)
@@ -254,7 +293,7 @@ def with_lines(doc: dict) -> dict:
     for rule in out.get("rules") or []:
         rule.setdefault("line", "fhc")
     out["rules"] = (out.get("rules") or []) + json.loads(json.dumps(FURNITURE_RULES))
-    return _with_enquiry(out)
+    return _with_coupons(_with_enquiry(out))
 
 
 def _with_nurture(doc: dict) -> dict:
@@ -282,6 +321,21 @@ def _with_enquiry(doc: dict) -> dict:
     out = json.loads(json.dumps(doc))
     out["lines"] += [json.loads(json.dumps(ln)) for ln in ENQUIRY_LINES if ln["id"] not in have_lines]
     out["rules"] += [json.loads(json.dumps(r)) for r in ENQUIRY_RULES if r["id"] not in ids]
+    return out
+
+
+def _with_coupons(doc: dict) -> dict:
+    """A document from before the FB campaign coupon gains its lines, its two
+    rules (switched off) and the series settings."""
+    ids = {r.get("id") for r in doc.get("rules") or []}
+    have_lines = {ln.get("id") for ln in doc.get("lines") or []}
+    if COUPON_RULES[0]["id"] in ids and {ln["id"] for ln in COUPON_LINES} <= have_lines \
+            and isinstance(doc.get("coupons"), dict):
+        return doc
+    out = json.loads(json.dumps(doc))
+    out["lines"] += [json.loads(json.dumps(ln)) for ln in COUPON_LINES if ln["id"] not in have_lines]
+    out["rules"] += [json.loads(json.dumps(r)) for r in COUPON_RULES if r["id"] not in ids]
+    out.setdefault("coupons", dict(COUPON_SETTINGS))
     return out
 
 
@@ -317,6 +371,7 @@ def init() -> None:
         cols = {r[1] for r in c.execute("PRAGMA table_info(runs)").fetchall()}
         if "snapshot" not in cols:      # the lead as it was, for a delayed send
             c.execute("ALTER TABLE runs ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''")
+    crm_coupons.init()
 
 
 def _now() -> datetime:
@@ -563,6 +618,7 @@ def resolve_variable(var: dict, deal: dict, team: list) -> str:
         "product_or_line": (enquired_product(deal) or product_line(deal))
         if src == "product_or_line" else "",
         "reference": _reference(deal) if src == "reference" else "",
+        "coupon_code": str(deal.get("_coupon_code") or "") if src == "coupon_code" else "",
     }.get(src)
     if value is None and src.startswith("field:"):
         value = _value(deal, src[6:].strip())
@@ -677,7 +733,11 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         return {"status": "skipped", "phone": phone,
                 "detail": f"template {rule.get('template')!r} is not approved / synced in the inbox"}
     info = template_summary(tpl)
-    values = [resolve_variable(v, deal, doc.get("team") or []) for v in rule.get("variables") or []]
+    variables = rule.get("variables") or []
+    coupon_at = [i for i, v in enumerate(variables) if v.get("source") == "coupon_code"]
+    values = [resolve_variable(v, deal, doc.get("team") or []) for v in variables]
+    for i in coupon_at:                 # handed out only once the message is going
+        values[i] = "FACEBOOKTEST" if test else "(coupon)"
     if len(values) != info["var_count"]:
         return {"status": "failed", "phone": phone,
                 "detail": f"template has {info['var_count']} variables, rule fills {len(values)}"
@@ -698,15 +758,34 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         if not test and await chatwoot.latest_whatsapp_consent(_contact_id, inbox_id) == "OPTED_OUT":
             return {"status": "skipped", "phone": phone, "conv_id": conv_id,
                     "detail": "customer opted out (replied STOP)"}
+        coupon = None
+        if coupon_at and not test:
+            coupon = crm_coupons.assign(
+                doc, deal, rule_id=str(rule.get("id")), inbox_id=inbox_id, phone=phone,
+                customer=resolve_variable({"source": "contact_name"}, deal, []),
+                deal_no=_value(deal, config.ZOHO_CRM_DEAL_NUMBER_FIELD or "Deal_No"))
+            for i in coupon_at:
+                values[i] = coupon["code"]
+            processed["body"] = {str(i + 1): v for i, v in enumerate(values)}
         as_chat = not test and await _chat_window_open(conv_id)
-        if as_chat:
-            await chatwoot.send_outgoing_message(
-                conv_id, chat_text(tpl, _render(info["body"], values),
-                                   (processed.get("header") or {}).get("media_url", "")))
-        else:
-            await chatwoot.send_template_message(conv_id, _render(info["body"], values), {
-                "name": tpl.get("name"), "language": tpl.get("language"),
-                "category": tpl.get("category"), "processed_params": processed})
+        try:
+            if as_chat:
+                sent = await chatwoot.send_outgoing_message(
+                    conv_id, chat_text(tpl, _render(info["body"], values),
+                                       (processed.get("header") or {}).get("media_url", "")))
+            else:
+                sent = await chatwoot.send_template_message(conv_id, _render(info["body"], values), {
+                    "name": tpl.get("name"), "language": tpl.get("language"),
+                    "category": tpl.get("category"), "processed_params": processed})
+        except Exception as e:
+            if coupon:
+                crm_coupons.mark(coupon["deal_id"], status="failed", detail=str(e)[:300],
+                                 conv_id=conv_id)
+            raise
+        if coupon:
+            crm_coupons.mark(coupon["deal_id"], status="sent", conv_id=conv_id,
+                             message_id=(sent or {}).get("id") if isinstance(sent, dict) else None)
+            await crm_coupons.note_on_deal(coupon)
         source = f" ({_value(deal, 'Lead_Source')})" if _value(deal, "Lead_Source") else ""
         if _is_lead(deal):
             where = f"new lead {deal.get('id')}{source}"
@@ -716,6 +795,8 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         else:
             where = (f"deal {_value(deal, config.ZOHO_CRM_DEAL_NUMBER_FIELD or 'Deal_No') or deal.get('id')} "
                      f"is at stage “{_value(deal, 'Stage')}”")
+        if coupon:
+            where += f" — coupon {coupon['code']}"
         how = (" as a normal chat message (the customer wrote in the last 24 hours, "
                "so WhatsApp needs no template)") if as_chat else ""
         await chatwoot.post_private_note(
@@ -841,12 +922,27 @@ async def handle_lead(lead_id: str) -> list[dict]:
                             _LEAD_KEY + str(lead_id), "lead created", snap)
 
 
+def exclusive_rule_for(doc: dict, record: dict) -> dict | None:
+    """A switched-on "exclusive" rule (the FB campaign coupon) that takes this
+    record: then that is the only message it gets."""
+    if not doc.get("enabled"):
+        return None
+    return next((r for r in doc.get("rules") or []
+                 if r.get("enabled") and r.get("exclusive")
+                 and rule_applies(doc, r, record)[0]), None)
+
+
 async def _run_rules(doc: dict, rules: list, record: dict, key: str, stage: str,
                      snapshot: str = "") -> list[dict]:
     out = []
     deal, deal_id = record, key
+    only = exclusive_rule_for(doc, deal)
     for rule in rules:
         if not stage_matches(rule, deal) or not rule_applies(doc, rule, deal)[0]:
+            continue
+        if only and rule.get("id") != only.get("id"):
+            out.append({"rule": rule["id"], "status": "skipped",
+                        "detail": f"gets only “{only.get('name') or only.get('id')}”"})
             continue
         if _too_old(rule, deal):
             out.append({"rule": rule["id"], "status": "skipped",
@@ -897,6 +993,11 @@ async def run_due() -> int:
         if not applies:
             _finish(job["deal_id"], job["rule_id"], "cancelled", why)
             continue
+        only = exclusive_rule_for(doc, deal)
+        if only and only.get("id") != rule.get("id"):
+            _finish(job["deal_id"], job["rule_id"], "cancelled",
+                    f"gets only “{only.get('name') or only.get('id')}”")
+            continue
         _finish(job["deal_id"], job["rule_id"], "sending")
         res = await send_rule(rule, deal, doc)
         _finish(job["deal_id"], job["rule_id"], res["status"], res.get("detail", ""),
@@ -935,7 +1036,8 @@ async def preview(deal_id: str) -> dict:
             "why_not": "runs when a new lead is created, not for deals" if lead_rule else why,
             "template_found": bool(tpl),
             "message": _render(template_summary(tpl)["body"],
-                               [resolve_variable(v, deal, doc.get("team") or [])
+                               [resolve_variable(v, {**deal, "_coupon_code": "(next coupon code)"},
+                                                 doc.get("team") or [])
                                 for v in rule.get("variables") or []]) if tpl else ""})
     return {"deal": {"id": deal.get("id"), "name": _value(deal, "Deal_Name"),
                      "stage": _value(deal, "Stage"), "owner": _value(deal, "Owner"),
@@ -991,6 +1093,14 @@ def validate(doc) -> dict:
         for m in r.get("match") or []:
             if m.get("op") not in OPS:
                 errors.append(f"{label}: unknown filter {m.get('op')!r}.")
+    cs = doc.get("coupons") or {}
+    if cs and not re.fullmatch(r"[A-Za-z0-9]{2,20}", str(cs.get("prefix") or "")):
+        errors.append("Coupons: the prefix must be 2–20 letters or digits (e.g. FACEBOOK).")
+    try:
+        if cs and not (0 <= int(cs.get("start", 100)) and 1 <= int(cs.get("valid_days", 30)) <= 365):
+            errors.append("Coupons: start must be 0 or more and validity 1–365 days.")
+    except (TypeError, ValueError):
+        errors.append("Coupons: start and validity must be numbers.")
     for t in doc.get("team") or []:
         if not str(t.get("owner") or "").strip() and (t.get("phone") or t.get("name")):
             errors.append("Sales team: every row needs the deal owner's Zoho name or email.")
@@ -1089,7 +1199,7 @@ async def run_forever():
     """Every minute: send the follow-ups that are due; every
     CRM_NEW_RECORD_POLL_SECONDS: look for new deals and leads. Boot-safe."""
     init()
-    last_poll = None
+    last_poll = last_coupon_sync = None
     while True:
         try:
             await run_due()
@@ -1102,4 +1212,8 @@ async def run_forever():
                 await poll_new_records()
             except Exception as e:
                 print(f"[crm-automation] new-record poll error: {e}")
+        if last_coupon_sync is None or _now() - last_coupon_sync >= timedelta(hours=1):
+            last_coupon_sync = _now()
+            if crm_coupons.listing(1)["total"]:
+                await crm_coupons.sync(get_doc())
         await asyncio.sleep(max(15, config.CRM_AUTOMATION_POLL_SECONDS))

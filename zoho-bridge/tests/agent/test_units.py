@@ -4134,7 +4134,7 @@ def test_auto_refuses_mismatched_or_unready_templates(monkeypatch):
 def test_auto_validate_and_defaults():
     import crm_automation as ca
     v = ca.validate(ca.DEFAULT_DOC)
-    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 20
+    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 22
     assert not any(r["enabled"] for r in ca.DEFAULT_DOC["rules"])   # off until filters are set
     bad = {"inbox_id": 25, "rules": [_rule(stage=""), _rule(delay=9999)],
            "team": [{"owner": "X", "phone": "12"}]}
@@ -5299,7 +5299,9 @@ def test_live_doc_gains_nurture_and_drops_unused_fur_rules():
     assert "fur_qualified" not in ids and "fur_followup_1" in ids     # a used rule is kept
     assert "furniture_msg1" in ids and "franchise_msg1" in ids
     assert {ln["id"] for ln in out["lines"]} == {"fhc", "furniture", "doors", "franchise",
-                                                 "new_enquiry_furniture", "new_enquiry_fhc"}
+                                                 "new_enquiry_furniture", "new_enquiry_fhc",
+                                                 "coupon_furniture", "coupon_fhc"}
+    assert out["coupons"] == {"prefix": "FACEBOOK", "start": 100, "valid_days": 30}
     assert ca.with_lines(out) == out                                    # idempotent
 
 
@@ -6241,3 +6243,135 @@ def test_enquiry_names_the_product_when_the_form_has_one(monkeypatch):
     ca_, cw, _, _ = _registered_setup(monkeypatch, deal=deal)
     asyncio.run(ca_.handle_new_deal("555"))
     assert cw.sent[0][2]["processed_params"]["body"]["2"] == "Jacklin King Bed"
+
+
+# --- Facebook campaign-form coupon: FB Campaign Form deals get ONLY the coupon
+# template with their own code (FACEBOOK100, 101 …); stores enter the code in the
+# deal's Coupon Code field and ORM marks it used.
+
+_COUPON_TPL = {"name": "durian_fb_coupon", "language": "en", "status": "APPROVED",
+               "category": "MARKETING", "components": [{"type": "BODY", "text":
+               "Hello {{1}}!\n\nEXTRA 5% OFF with your exclusive coupon code:\n\n{{2}}"}]}
+
+
+def _coupon_setup(monkeypatch, deal, rule_ids):
+    import crm_automation as ca
+    import config_store
+    _, cw, state = _auto_setup(monkeypatch, [], deal=deal,
+                               cw=_AutoCW(templates=[_COUPON_TPL, _REGISTERED, _MSG2]))
+    doc = ca.get_doc()
+    for r in doc["rules"]:
+        r["enabled"] = r["id"] in rule_ids
+    doc["enabled"] = True
+    config_store.publish(doc, domain=config_store.CRM_AUTOMATION)
+    notes = []
+
+    async def create_note(module, rid, title, content):
+        notes.append((module, rid, title, content))
+    monkeypatch.setattr(ca.crm_coupons.zoho_crm, "create_note", create_note)
+    return ca, cw, state, notes
+
+
+def _fb_form_deal(**extra):
+    fields = dict(Business_Verticals=["Furniture"], Lead_Source="FB Campaign Form",
+                  Integration_Source="Durian Furniture Tier 1 Dec 2026-Product Form")
+    fields.update(extra)
+    return _fb_deal(**fields)
+
+
+def test_coupon_defaults():
+    import crm_automation as ca
+    rules = {r["id"]: r for r in ca.DEFAULT_DOC["rules"]}
+    lines = {ln["id"]: ln for ln in ca.DEFAULT_DOC["lines"]}
+    for rid, inbox in (("coupon_furniture_fb", 29), ("coupon_fhc_fb", 25)):
+        r = rules[rid]
+        assert r["trigger"] == "deal_created" and r["exclusive"] and not r["enabled"]
+        assert r["template"] == "durian_fb_coupon" and r["once_per_phone_days"] == 30
+        assert {"field": "Lead_Source", "op": "equals", "value": "FB Campaign Form"} in r["match"]
+        assert [v["source"] for v in r["variables"]] == ["contact_name", "coupon_code"]
+        assert lines[r["line"]]["inbox_id"] == inbox
+    assert ca.DEFAULT_DOC["coupons"] == {"prefix": "FACEBOOK", "start": 100, "valid_days": 30}
+    bad = dict(ca.DEFAULT_DOC, coupons={"prefix": "FB 1!", "start": 100, "valid_days": 30})
+    assert "prefix" in " ".join(ca.validate(bad)["errors"])
+
+
+def test_fb_form_deal_gets_its_own_coupon_and_only_that(monkeypatch):
+    import asyncio
+    ids = {"coupon_furniture_fb", "registered_furniture_deal", "furniture_msg2"}
+    ca, cw, state, notes = _coupon_setup(monkeypatch, _fb_form_deal(), ids)
+    out = {o["rule"]: o for o in asyncio.run(ca.handle_new_deal("555"))}
+    assert out["coupon_furniture_fb"]["status"] == "sent"
+    assert out["registered_furniture_deal"]["status"] == "skipped"
+    assert "gets only" in out["registered_furniture_deal"]["detail"]
+    _, content, params = cw.sent[0]
+    assert params["name"] == "durian_fb_coupon"
+    assert params["processed_params"]["body"] == {"1": "Ravi Kumar", "2": "FACEBOOK100"}
+    assert "FACEBOOK100" in content and "coupon FACEBOOK100" in cw.notes[0]
+    assert notes and notes[0][:2] == ("Deals", "555") and "Coupon Code field" in notes[0][3]
+    # the Qualified webhook for the same deal: the nurture stays quiet
+    out = asyncio.run(ca.handle_deal("555"))
+    assert all(o["status"] == "skipped" for o in out if o["rule"] == "furniture_msg2")
+    assert len(cw.sent) == 1
+    # the next FB deal (another person) gets the next code; the first keeps its own
+    state["deal"] = _fb_form_deal(id="556", Mobile="91234 56789", Deal_No="D-2")
+    asyncio.run(ca.handle_new_deal("556"))
+    assert cw.sent[1][2]["processed_params"]["body"]["2"] == "FACEBOOK101"
+    listing = ca.crm_coupons.listing()
+    assert [c["code"] for c in listing["coupons"]] == ["FACEBOOK101", "FACEBOOK100"]
+    first = listing["coupons"][1]
+    assert first["deal_id"] == "555" and first["status"] == "sent" and first["message_id"] == 1
+    assert first["phone"] == "919876543210" and first["customer"] == "Ravi Kumar"
+
+
+def test_same_person_gets_one_coupon_a_month(monkeypatch):
+    import asyncio
+    ca, cw, state, _ = _coupon_setup(monkeypatch, _fb_form_deal(), {"coupon_furniture_fb"})
+    asyncio.run(ca.handle_new_deal("555"))
+    state["deal"] = _fb_form_deal(id="556")              # same mobile, second form fill
+    out = asyncio.run(ca.handle_new_deal("556"))
+    assert out[0]["status"] == "skipped" and "already got this message" in out[0]["detail"]
+    assert ca.crm_coupons.listing()["total"] == 1        # no code wasted
+
+
+def test_other_deals_keep_the_normal_flow(monkeypatch):
+    import asyncio
+    ids = {"coupon_furniture_fb", "registered_furniture_deal"}
+    for deal in (_fb_deal(Lead_Source="Website", Business_Verticals=["Furniture"]),
+                 _fb_form_deal(Business_Verticals=["Doors"]),       # a doors FB form
+                 _fb_deal(Lead_Source="Facebook", Business_Verticals=["Furniture"])):
+        ca, cw, _, _ = _coupon_setup(monkeypatch, deal, ids)
+        out = asyncio.run(ca.handle_new_deal("555"))
+        assert [(o["rule"], o["status"]) for o in out] == [("registered_furniture_deal", "sent")]
+        assert ca.crm_coupons.listing()["total"] == 0
+
+
+def test_coupon_redemption_and_delivery_sync(monkeypatch):
+    import asyncio
+    ca, cw, state, _ = _coupon_setup(monkeypatch, _fb_form_deal(), {"coupon_furniture_fb"})
+    asyncio.run(ca.handle_new_deal("555"))
+    state["deal"] = _fb_form_deal(id="556", Mobile="91234 56789", Deal_No="D-2")
+    asyncio.run(ca.handle_new_deal("556"))
+    cc = ca.crm_coupons
+
+    async def req(method, path, params=None, json_body=None):
+        assert path == "/Deals/search" and "starts_with:FACEBOOK" in params["criteria"]
+        return {"data": [
+            {"id": "555", "Coupon_Code": "facebook 100", "Deal_No": "D-540071",
+             "Owner": {"name": "Kirti Nagar ShowRoom"}},
+            {"id": "999", "Coupon_Code": "FACEBOOK101", "Deal_No": "D-9", "Owner": {"name": "X"}},
+            {"id": "998", "Coupon_Code": "FACEBOOK777"}], "info": {"more_records": False}}
+    monkeypatch.setattr(cc.zoho_crm, "_crm_request", req)
+
+    async def msgs(conv_id, max_pages=10):
+        return [{"id": 1, "status": "failed",
+                 "content_attributes": {"external_error": "131042: Business eligibility payment issue"}}]
+    monkeypatch.setattr(cc.chatwoot, "get_conversation_messages_raw", msgs)
+    asyncio.run(cc.sync(ca.get_doc()))
+    rows = {c["code"]: c for c in cc.listing()["coupons"]}
+    assert rows["FACEBOOK100"]["redeemed_deal_id"] == "555"
+    assert rows["FACEBOOK100"]["redeemed_by"] == "Kirti Nagar ShowRoom"
+    assert rows["FACEBOOK100"]["redeemed_note"] == ""
+    assert "another deal" in rows["FACEBOOK101"]["redeemed_note"]
+    assert rows["FACEBOOK100"]["whatsapp_status"] == "failed"
+    assert "131042" in rows["FACEBOOK100"]["detail"]
+    assert cc.listing()["redeemed"] == 2

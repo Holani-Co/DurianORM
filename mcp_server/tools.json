@@ -2075,7 +2075,7 @@
     {
       "name": "get_crm_automation_rules",
       "title": "Show the CRM automation rules",
-      "description": "The rules that send WhatsApp messages when a Zoho CRM deal changes stage, with their templates. Administrators only.",
+      "description": "The rules that send WhatsApp messages for Zoho CRM deals and leads (stage changes, new deals and leads), with their templates, recent sends and the Facebook campaign coupon codes (who got which code, delivery, use in store). Administrators only.",
       "method": "GET",
       "path": "/api/v1/accounts/:account_id/integrations/crm_automation_config",
       "who": "admin",
