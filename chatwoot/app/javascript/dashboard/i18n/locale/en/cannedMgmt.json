@@ -13,6 +13,15 @@
       "ALL": "All",
       "OTHER": "Other"
     },
+    "DOWNLOAD": {
+      "BUTTON": "Download",
+      "TOOLTIP": "Download the canned responses shown (this tab, filters and search) as a CSV, with when each was created and last updated",
+      "SHORT_CODE": "Short code",
+      "CHANNEL": "Channel",
+      "CONTENT": "Content",
+      "CREATED": "Created",
+      "UPDATED": "Last updated"
+    },
     "REVIEW_FILTER": {
       "VERTICAL": "Vertical",
       "CATEGORY": "Category",
