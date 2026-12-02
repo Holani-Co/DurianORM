@@ -392,6 +392,7 @@
       "RULES": "Rules",
       "TEAM": "Sales team",
       "ACTIVITY": "Activity",
+      "COUPONS": "Coupons",
       "TEST": "Test",
       "HISTORY": "History"
     },
@@ -457,6 +458,22 @@
       "ERRORS": "Fix these first",
       "WARNINGS": "Heads-up",
       "UNSAVED": "You have unpublished changes."
+    },
+    "COUPONS": {
+      "HINT": "Facebook campaign-form deals get the coupon message with their own code ({prefix}{start}, then the next number), valid {days} days. When a customer uses it, the store types the code in the deal's Coupon Code field in Zoho; ORM checks every hour and marks it used here.",
+      "SUMMARY": "{total} codes sent · {used} used",
+      "SEARCH": "Search code, customer, phone, deal or store…",
+      "DOWNLOAD": "Download CSV",
+      "EMPTY": "No coupons sent yet.",
+      "CODE": "Code",
+      "CUSTOMER": "Customer",
+      "DEAL": "Deal",
+      "SENT": "Sent",
+      "VALID_TILL": "Valid till {date}",
+      "WHATSAPP": "WhatsApp",
+      "USED": "Used in store",
+      "USED_ON": "Used on {deal}",
+      "NOT_USED": "Not used yet"
     },
     "ACTIVITY": {
       "EMPTY": "Nothing sent yet.",

@@ -8328,6 +8328,7 @@ async def admin_crm_automation_get(x_routing_admin_secret: Optional[str] = Heade
             "templates": templates, "sources": crm_automation.SOURCES, "ops": crm_automation.OPS,
             "triggers": list(crm_automation.TRIGGERS),
             "runs": crm_automation.recent_runs(100),
+            "coupons": crm_automation.crm_coupons.listing(500),
             "webhook_ready": bool((config.CRM_AUTOMATION_WEBHOOK_SECRET or "").strip())}
 
 

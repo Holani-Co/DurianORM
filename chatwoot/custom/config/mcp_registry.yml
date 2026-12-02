@@ -852,7 +852,7 @@ read:
     action: api/v1/accounts/integrations/crm_automation_config#show
     route: GET /api/v1/accounts/:account_id/integrations/crm_automation_config
     title: "Show the CRM automation rules"
-    description: "The rules that send WhatsApp messages when a Zoho CRM deal changes stage, with their templates. Administrators only."
+    description: "The rules that send WhatsApp messages for Zoho CRM deals and leads (stage changes, new deals and leads), with their templates, recent sends and the Facebook campaign coupon codes (who got which code, delivery, use in store). Administrators only."
     who: admin
   - name: list_crm_automation_versions
     action: api/v1/accounts/integrations/crm_automation_config#versions
