@@ -1168,9 +1168,54 @@ def _retail_matrix_owner(store: dict) -> str:
     return ""
 
 
+# ── Business leads: dealership / franchise / wholesale ───────────────────────
+# Registered as a deal like any buyer, but handled by the business team — never
+# by a store. ISS-688 conv 4136: "I want Durian door dealership for Surat 395009"
+# got its deal on the door desk (Rohit K), yet the reply said it "will be handled
+# by Doors - Indore" and pasted that store's address and manager — the retail
+# store card every doors deal carries.
+_DEALERSHIP_RE = re.compile(
+    r"\b(?:dealer\s*-?\s*ship\w*|distributor\s*-?\s*ship\w*|franchis\w*|"
+    r"channel\s+partner\w*|"
+    r"(?:become|becoming|be|appoint\w*|take|taking)\s+(?:a\s+|an\s+|your\s+|the\s+)?"
+    r"(?:durian\s+)?(?:doors?\s+|furniture\s+)?(?:dealer|distributor|stockist|reseller)s?\b|"
+    r"(?:dealer|distributor)\s+(?:banna|bana|banana|banne|bnna|ban\s+sakt\w*))", re.I)
+_WHOLESALE_RE = re.compile(
+    r"\b(?:wholesal\w*|b2b|bulk\s+(?:order|supply|requirement|purchase|quantit|buy)\w*)",
+    re.I)
+_BUSINESS_LEADS = ("dealer", "bulk")
+_BUSINESS_LABEL = {"dealer": "dealership / franchise", "bulk": "wholesale / bulk"}
+
+
+def _business_lead(ctx, lead: str = "") -> str:
+    """"dealer" / "bulk" when this enquiry is a business lead — the agent said
+    so, or the customer asked for a dealership / franchise / wholesale supply in
+    this engagement — else "". Only explicit asks count: "who is your dealer in
+    Surat?" is a buyer looking for a store."""
+    lead = str(lead or "").strip().lower()
+    if lead in _BUSINESS_LEADS:
+        return lead
+    blob = "\n".join(m.get("content") or ""
+                     for m in _engagement_incoming(ctx.get("all_messages") or []))
+    if _DEALERSHIP_RE.search(blob):
+        return "dealer"
+    if _WHOLESALE_RE.search(blob):
+        return "bulk"
+    return ""
+
+
+def _business_next(lead: str) -> str:
+    return (f"the {_BUSINESS_LABEL.get(lead, 'business')} enquiry IS registered (deal "
+            "created) for our business team. It is NOT handled by a store: do NOT name, "
+            "list or share any store, showroom, studio, address, timing or store "
+            f"manager. Now call escalate_to_human with category {lead} — it hands the "
+            "chat to that team and writes the customer's message for you.")
+
+
 async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                                city: str = "", confirm: bool = False,
-                               pincode: str = "", showroom: str = "", **_) -> dict:
+                               pincode: str = "", showroom: str = "",
+                               business: str = "", **_) -> dict:
     """The DOORS / FHC half of register_enquiry: mark the category + the
     customer's details on the conversation and create the deal (owner resolved
     by category + city in the deal core). Reached through register_enquiry.
@@ -1183,14 +1228,18 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
     used once they confirm (confirm=true). A city with several studios and no
     pincode returns `options` to ask which one is nearest. The studio they pick
     (`showroom`) carries its own pincode into the deal, so the deal is created
-    for that studio."""
+    for that studio.
+
+    `business` (dealer / bulk) is a dealership, franchise or wholesale lead: our
+    business team handles it, never a store, so no studio is asked about or
+    named (ISS-688 conv 4136)."""
     conv_id = ctx["conv_id"]
     chosen = store_locator.match_store(category, showroom) if showroom else None
     if chosen:
         pincode = chosen.get("pincode") or pincode
         city = city or chosen.get("city") or ""
     several = None
-    if not chosen and city and category in ("fhc", "doors"):
+    if not chosen and city and category in ("fhc", "doors") and not business:
         try:
             several = store_locator.resolve(category, city=city, primary_only=True)
         except Exception:
@@ -1199,7 +1248,8 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
             several = None
     if not chosen and pincode and not confirm and not _typed_this_chat(ctx, pincode):
         try:
-            known = store_locator.resolve(category, pincode=pincode, primary_only=True)
+            known = None if business else \
+                store_locator.resolve(category, pincode=pincode, primary_only=True)
         except Exception:
             known = None
         studio = (known or {}).get("card_name") if known and not known.get("ambiguous") else ""
@@ -1226,7 +1276,7 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                         "pincode). Do NOT pick one or say it's registered. When they "
                         "choose, call register_enquiry again with showroom=<that option, "
                         "exactly as listed> and confirm=true."}
-    if store_locator.upcoming(category, city=city or None) and \
+    if not business and store_locator.upcoming(category, city=city or None) and \
             not store_locator.resolve(category, city=city or None):
         return {"registered": False, "upcoming": True,
                 "note": f"Our store in {city} is only OPENING SOON — call "
@@ -1272,6 +1322,9 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
     # _create_deal_or_defer.
     if category in ("fhc", "doors") and config.SOCIAL_AGENT_AUTO_DEAL and _deal_creator:
         created = await _create_deal_or_defer(ctx, category)
+        if created and business:
+            return {"registered": True, "category": cat, "deal_created": True,
+                    "business_lead": business, "next": _business_next(business)}
         if created:
             # Tell the customer the deal is created AND, when their city has a
             # real store/studio for this vertical, send its address card (the one
@@ -1576,8 +1629,11 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
     "different location it asks you to have them choose one — the same way. "
     "A pincode or city we only know from their profile (an earlier chat) is "
     "proposed back to them first (the result says so), then call again with "
-    "confirm=true. Never tell the customer an enquiry is registered until the "
-    "result says deal_created or registered.",
+    "confirm=true. A dealership / franchise / distributorship ask is lead=dealer "
+    "and a wholesale / B2B / bulk supply ask is lead=bulk: our business team "
+    "handles those, never a store, so no store or studio is named. Never tell "
+    "the customer an enquiry is registered until the result says deal_created "
+    "or registered.",
     {"line": {"type": "string", "enum": list(LINES),
               "description": "what the customer is looking for, from THEIR words"},
      "name": {"type": "string", "description": "their name, if they typed it"},
@@ -1591,6 +1647,10 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
                                  "exactly as listed"},
      "requirement": {"type": "string",
                      "description": "a few words on what they want, if they said"},
+     "lead": {"type": "string", "enum": ["customer", *_BUSINESS_LEADS],
+              "description": "dealer = they want a dealership / franchise / "
+                             "distributorship; bulk = wholesale / B2B / bulk "
+                             "supply; else customer"},
      "confirm": {"type": "boolean",
                  "description": "true ONLY after the customer confirmed a location "
                                 "(one of two showrooms, or a city we knew from records)"}},
@@ -1599,6 +1659,7 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
      "confirm_name": "str — ask the customer to confirm this name before registering",
      "options": "list[str] — several showrooms/studios there; list them and ask which is nearest",
      "store_card": "the store handling it — paste its facts exactly",
+     "business_lead": "dealer / bulk — registered for the business team, name no store",
      "next": "what the customer may be told", "note": "what to do next"},
     ({"line": "furniture", "name": "Rahul Verma", "phone": "9560150835", "pincode": "110054"},
      {"registered": True, "deal_created": True, "showroom": "Delhi - Kirti Nagar"}),
@@ -1606,10 +1667,11 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
 async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool = False,
                        phone: str = "", pincode: str = "", city: str = "",
                        showroom: str = "", requirement: str = "", confirm: bool = False,
-                       category: str = "", **_) -> dict:
+                       lead: str = "", category: str = "", **_) -> dict:
     conv, conv_id, prof = ctx["conv"], ctx["conv_id"], ctx["profile"]
     ca = conv.setdefault("custom_attributes", {})
     line = _norm_line(line or category)
+    business = _business_lead(ctx, lead)
     pincode = pincode.strip() if isinstance(pincode, str) else ""
     city = city.strip() if isinstance(city, str) else ""
     showroom = showroom.strip() if isinstance(showroom, str) else ""
@@ -1670,6 +1732,13 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
                 res["note"] = ((res.get("note") or "") + " Their new details were added to "
                                "the furniture enquiry already registered.").strip()
         res.setdefault("registered", bool(res.get("deal_created")))
+        if business and res.get("deal_created"):
+            # The deal still carries its showroom owner; the customer is told
+            # about the business team only.
+            res.pop("showroom", None)
+            res.pop("city", None)
+            res.update({"business_lead": business, "next": _business_next(business)})
+            return res
         if res.get("deal_created") or res.get("need_phone") or res.get("options"):
             res["note"] = ((res.get("note") or "") + _SHOW_OPTIONS["furniture"]).strip()
         return _ask_product_once(res, requirement)
@@ -1687,15 +1756,16 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
     if not city:
         store = None
         try:
-            store = store_locator.resolve(line, pincode=pincode or None)
+            # A business lead's location is theirs, not the nearest store's city.
+            store = None if business else store_locator.resolve(line, pincode=pincode or None)
         except Exception:
             pass
         city = ((store or {}).get("city") if store and not store.get("ambiguous") else "") \
             or (f"Pincode {pincode}" if pincode else showroom)
-    return _ask_product_once(
-        await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
-                                   confirm=bool(confirm), pincode=pincode,
-                                   showroom=showroom), requirement)
+    res = await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
+                                     confirm=bool(confirm), pincode=pincode,
+                                     showroom=showroom, business=business)
+    return res if business else _ask_product_once(res, requirement)
 
 
 def _ecom_owner() -> dict:
@@ -4396,10 +4466,13 @@ link needs no registration.
 project orders: a lead like any buyer, so CAPTURE it before any handoff. Ask \
 in ONE line for whichever of full name / contact number / city-or-pincode we \
 don't hold, then call register_enquiry with line={vertical} (this account's \
-line; another line only if that is what they ask for) and requirement = a few words ("wholesale supply \
-for a new showroom in Kanpur"). Only once it is registered, escalate_to_human \
-(category bulk, or dealer for a dealership / franchise). Never say it is being \
-forwarded before it is registered.
+line; another line only if that is what they ask for), lead=dealer for a \
+dealership / franchise or lead=bulk for wholesale / bulk supply, and \
+requirement = a few words ("wholesale supply for a new showroom in Kanpur"). \
+Only once it is registered, escalate_to_human (category bulk, or dealer for a \
+dealership / franchise). Never say it is being forwarded before it is \
+registered. Our business team handles these, never a store: never name or \
+share a store, showroom, studio or store manager for a business lead.
 - HAND-OVERS (escalate_to_human) are ROUTED to the right team and the customer's \
 message is written for you — so NEVER write "we've shared / forwarded your \
 request", "a teammate will review this" or "our team will get back to you" \
