@@ -66,6 +66,10 @@ def set_deal_creator(fn) -> None:
 _locks: dict[int, asyncio.Lock] = {}
 _locks_guard = asyncio.Lock()
 _last_handled_msgid: dict[int, int] = {}
+# The newest customer message id each conversation's last agent turn READ
+# (ISS-766): a message that arrived while a reply was being written is
+# still unread, even though that reply was posted after it.
+_seen_upto: dict[int, int] = {}
 
 # Debounce state (see maybe_handle_debounced): per-conversation generation
 # counter — every incoming DM bumps it; a scheduled turn only proceeds if its
@@ -4048,6 +4052,65 @@ def is_bot_agent(user: dict) -> bool:
     return bool(name) and name in config.SOCIAL_AGENT_BOT_AGENT_NAMES
 
 
+def _msg_id(m: dict) -> int:
+    try:
+        return int((m or {}).get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_customer_msg(m: dict) -> bool:
+    return m.get("message_type") in (0, "incoming") and not m.get("private")
+
+
+def _newest_ids(messages) -> tuple[int, int]:
+    """(newest customer message id, newest message id of any kind)."""
+    msgs = messages or []
+    return (max((_msg_id(m) for m in msgs if _is_customer_msg(m)), default=0),
+            max((_msg_id(m) for m in msgs), default=0))
+
+
+async def _late_messages(conv_id: int, seen_in: int, seen_any: int) -> dict:
+    """What happened in the chat while this turn was thinking: the customer's
+    messages it never read, and whether anything public already went out
+    mid-turn (product photos, an offer, a preview notice — a re-run would send
+    those twice). Unknown ids or a failed fetch → nothing late."""
+    if not seen_any:
+        return {"newer": [], "posted": False}
+    try:
+        msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] late-message check failed for conv {conv_id}: {e}")
+        return {"newer": [], "posted": False}
+    newer = sorted((m for m in msgs or [] if _is_customer_msg(m) and _msg_id(m) > seen_in),
+                   key=_msg_id)
+    posted = any(m.get("message_type") in (1, "outgoing") and not m.get("private")
+                 and _msg_id(m) > seen_any for m in msgs or [])
+    return {"newer": newer, "posted": posted}
+
+
+def _by_the_ai(m: dict) -> bool:
+    return (profile_mod.msg_attrs(m).get("source") == "ai_auto_reply"
+            or is_bot_agent(m.get("sender") or {}))
+
+
+def unread_incoming(conv_id: int, messages: list) -> dict | None:
+    """The customer's newest message when the last agent turn here never read
+    it — it arrived while that turn was writing, so the AI reply posted after
+    it did not answer it (ISS-766). None when unknown (no turn recorded) or
+    when a PERSON has replied since (then it is answered)."""
+    seen = _seen_upto.get(conv_id)
+    if seen is None:
+        return None
+    newest = max((m for m in messages or [] if _is_customer_msg(m)),
+                 key=_msg_id, default=None)
+    if newest is None or _msg_id(newest) <= seen:
+        return None
+    after = [m for m in messages or [] if _msg_id(m) > _msg_id(newest)
+             and m.get("message_type") in (1, "outgoing") and not m.get("private")]
+    return newest if all(_by_the_ai(m) for m in after) else None
+
+
 def last_unanswered_incoming(messages: list) -> dict | None:
     """The customer's latest public message when nothing public has gone out
     after it — what an assignment handback should catch up on."""
@@ -4225,6 +4288,26 @@ def _lang_hint(understood: dict | None) -> str:
     return ""
 
 
+# Durian's ready-made furniture is not made to order (ISS-766, conv 15120:
+# "Can you customise Vivian sofa" got "our team will confirm the available
+# options"). Client rule: no size or fabric changes; a different colour only on
+# the products that offer one. Every channel and account — it is a fact about
+# the product, not the inbox; made-to-measure interiors are the fhc line.
+_READY_MADE_RULE = (
+    "READY-MADE FURNITURE IS NOT MADE TO ORDER: Durian's furniture — every "
+    "catalogue product (a named sofa, recliner, bed, dining set, chair…) — is "
+    "sold ready-made. When a customer asks to customise one, say so plainly: "
+    "its SIZE and FABRIC / MATERIAL cannot be changed (never 'our team will "
+    "confirm the customisation options'). COLOUR: only selected products come "
+    "in other colours — offer the other colours of that product when your "
+    "search results show them, otherwise say our team will confirm whether "
+    "this one is available in another colour. Help them choose from the "
+    "ready-made range instead (a different size or model). This is NOT about "
+    "made-to-measure interiors — modular kitchens, wardrobes built to measure, "
+    "whole homes — which are our Full Home Customisation line, designed to "
+    "their requirement.")
+
+
 def _comment_prompt(inbox: str, vertical: str, now: datetime,
                     profile_block: str, templates: str,
                     post_caption: str = "", client_guidance: str = "") -> str:
@@ -4243,6 +4326,9 @@ premium furniture, doors and modular interiors. Reply AS Durian — plural \
 This is a PUBLIC comment thread. Write ONE short reply (at most 2 sentences), \
 warm and professional. NEVER put a price, phone number, address, stock figure \
 or link in a public comment — those details move to DM.
+
+{_READY_MADE_RULE} In a comment keep it to one short line and invite them to DM \
+for the options.
 
 {_comment_lang_rule()}
 
@@ -4424,6 +4510,8 @@ def _system_prompt(surface: str, inbox: str, vertical: str, now: datetime,
     return f"""You are Durian's front-of-house agent on {chan} ({inbox} — \
 the {vertical} account). Durian sells premium furniture, doors and modular \
 interiors. Your job: help customers buy, faster — fewest, clearest messages.{fhc_rule}
+
+{_READY_MADE_RULE}
 
 YOU HOLD NO PRODUCT KNOWLEDGE. Prices, products, EMI, offers, showrooms, \
 availability — none of it lives in you. Your skills are your only senses; the \
@@ -5136,8 +5224,20 @@ async def maybe_handle(conv: dict, channel: str, surface: str = "",
         lock = _locks.setdefault(conv_id, asyncio.Lock())
     async with lock:
         try:
-            return await _handle_locked(conv, conv_id, channel, surface,
-                                        latest_message, latest_msg_id)
+            res = await _handle_locked(conv, conv_id, channel, surface,
+                                       latest_message, latest_msg_id)
+            if isinstance(res, dict) and res.get("rerun"):
+                # The customer wrote again while the reply was being written
+                # (ISS-766: name, then number and city seconds apart — the
+                # reply asked for the number and city again and the enquiry
+                # was never registered). Start over once with everything.
+                print(f"[agent] conv {conv_id}: new message(s) arrived while "
+                      f"replying — re-running the turn with them")
+                fresh = await chatwoot.get_conversation(conv_id)
+                res = await _handle_locked(fresh or conv, conv_id, channel, surface,
+                                           res.get("latest_message") or "",
+                                           res.get("latest_msg_id"), rerun_ok=False)
+            return res
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -5198,7 +5298,7 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         # Re-derive the target from live state: a human may have replied during
         # the window (then there's nothing unanswered to handle).
         msgs = await chatwoot.get_conversation_messages_raw(conv_id)
-        pending = last_unanswered_incoming(msgs)
+        pending = last_unanswered_incoming(msgs) or unread_incoming(conv_id, msgs)
         if not pending:
             return
         await maybe_handle(conv, channel, surface=surface,
@@ -5209,7 +5309,7 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
 
 
 async def _handle_locked(conv, conv_id, channel, surface,
-                         latest_message, latest_msg_id) -> dict:
+                         latest_message, latest_msg_id, rerun_ok: bool = True) -> dict:
     now = profile_mod.now()
     if latest_msg_id is not None and _last_handled_msgid.get(conv_id) == latest_msg_id:
         return {"ignored": True, "reason": "agent_already_handled_msg"}
@@ -5236,6 +5336,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
             vertical = mapped
 
     all_messages = await chatwoot.get_conversation_messages_raw(conv_id)
+    seen_in, seen_any = _newest_ids(all_messages)
     ca = conv.get("custom_attributes") or {}
     if ca.get("agent_mode_standdown"):
         # Manual, permanent opt-out — a human set it on the conversation and
@@ -5677,8 +5778,22 @@ async def _handle_locked(conv, conv_id, channel, surface,
             await profile_mod.consolidate(prof, _consolidate_llm)
         await profile_mod.save(contact_id, prof)
 
+    # ── Did the customer write while this turn was thinking? ────────────────
+    # A reply written without their newest messages re-asks what they just
+    # sent and leaves those messages unhandled (ISS-766). Nothing has gone out
+    # yet: drop this draft and re-run once with everything. If something
+    # public already went out mid-turn, a re-run would repeat it — reply now
+    # and let the follow-up turn (unread_incoming) answer the newer messages.
+    late = await _late_messages(conv_id, seen_in, seen_any)
+    if late["newer"] and rerun_ok and not late["posted"]:
+        newest = late["newer"][-1]
+        return {"rerun": True, "latest_message": newest.get("content") or "",
+                "latest_msg_id": newest.get("id")}
+
     # ── Outcome: escalation / guardrails / send / card ──────────────────────
     _last_handled_msgid[conv_id] = latest_msg_id
+    if seen_in:
+        _seen_upto[conv_id] = seen_in
     typed = bool(phone_val) and any(
         re.sub(r"\D", "", phone_val)[-10:] in re.sub(r"\D", "", t)
         for t in incoming_texts if t)

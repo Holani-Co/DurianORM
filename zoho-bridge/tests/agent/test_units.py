@@ -2730,7 +2730,7 @@ class _TurnChatwoot:
 def _scripted_turn(monkeypatch, calls, *, surface="comment", latest="Price",
                    conv_extra=None, channel="instagram",
                    inbox_name="durianfurniture_official", teams=None,
-                   understood=None):
+                   understood=None, during=None):
     """Run one real _handle_locked turn where the model makes `calls`
     ([(tool_name, args), ...]) in its first response."""
     import asyncio
@@ -2759,6 +2759,8 @@ def _scripted_turn(monkeypatch, calls, *, surface="comment", latest="Price",
 
     async def fake_llm(**kw):
         cw.llm_calls.append(kw)
+        if during and len(cw.llm_calls) == 1:
+            during(cw)                  # e.g. the customer writes mid-turn
         return responses.pop(0) if responses else NS(output=[], output_text="")
     monkeypatch.setattr(sa, "_responses_with_retry", fake_llm)
     if understood is not None:
@@ -6973,3 +6975,181 @@ def test_not_sold_hint_and_narrowed_named_product_rule():
     desc = sa.SKILLS["search_products"]["description"]
     assert "A Durian product NAME the customer used" in desc
     assert "product TYPE Durian doesn't make" in desc and "category_pages" in desc
+
+
+# --- ISS-766: a reply never goes out blind to messages sent while it was being
+#     written (all channels); ready-made furniture isn't customised
+
+def _write_mid_turn(*texts, start=8):
+    def add(cw):
+        cw.msgs = cw.msgs + [{"id": start + i, "message_type": 0, "content": t,
+                              "created_at": 1} for i, t in enumerate(texts)]
+    return add
+
+
+def test_turn_reruns_when_the_customer_wrote_meanwhile(monkeypatch):
+    for channel, surface in (("website", ""), ("whatsapp", ""), ("instagram", ""),
+                             ("facebook", ""), ("instagram", "comment")):
+        res, cw = _scripted_turn(
+            monkeypatch, [_send_call("Please share your contact number and city.")],
+            surface=surface, channel=channel, latest="Ravi Kumar",
+            during=_write_mid_turn("98765 43210", "Pune 411001"))
+        assert res == {"rerun": True, "latest_message": "Pune 411001",
+                       "latest_msg_id": 9}, (channel, surface)
+        assert cw.public == [], (channel, surface)        # the stale draft never went out
+        assert sa._last_handled_msgid.get(77) != 9
+
+
+def test_second_run_replies_and_leaves_the_rest_to_a_follow_up(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as NS
+    res, cw = _scripted_turn(
+        monkeypatch, [_send_call("Thanks Ravi, noted.")], surface="",
+        channel="website", latest="Ravi Kumar", during=_write_mid_turn("ok"))
+    assert res.get("rerun")
+    # the re-run itself (rerun_ok=False) sends even if more arrived meanwhile
+    sa._last_handled_msgid.pop(77, None)
+    sa._seen_upto.pop(77, None)
+    cw.msgs = [{"id": 7, "message_type": 0, "content": "Ravi Kumar"}]
+    cw.public.clear()
+    responses = [NS(output=[NS(type="function_call", name="finish", call_id="c0",
+                               arguments=__import__("json").dumps(_send_call("Thanks Ravi, noted.")[1]))],
+                    output_text="")]
+
+    async def llm(**kw):
+        cw.msgs = cw.msgs + [{"id": 8, "message_type": 0, "content": "one more"}]
+        return responses.pop(0) if responses else NS(output=[], output_text="")
+    monkeypatch.setattr(sa, "_responses_with_retry", llm)
+    conv = {"id": 77, "inbox_id": 16, "labels": [], "custom_attributes": {},
+            "meta": {"sender": {"id": 5, "name": "S"}}, "additional_attributes": {}}
+    res = asyncio.run(sa._handle_locked(conv, 77, "website", "", "Ravi Kumar", 7,
+                                        rerun_ok=False))
+    assert not (isinstance(res, dict) and res.get("rerun"))
+    assert sa._seen_upto[77] == 7                   # "one more" is still unread
+    reply = {"id": 9, "message_type": 1, "content": "Thanks Ravi, noted.",
+             "content_attributes": {"source": "ai_auto_reply"}}
+    assert sa.unread_incoming(77, cw.msgs + [reply])["content"] == "one more"
+
+
+def test_turn_with_a_mid_turn_post_does_not_rerun(monkeypatch):
+    def photo_and_message(cw):
+        cw.msgs = cw.msgs + [
+            {"id": 8, "message_type": 1, "content": "", "sender": {"name": "DurianAI"}},
+            {"id": 9, "message_type": 0, "content": "9876543210"}]
+    res, cw = _scripted_turn(monkeypatch, [_send_call("Here are our recliners.")],
+                             surface="", channel="website", latest="recliner photos",
+                             during=photo_and_message)
+    assert not res.get("rerun")              # re-running would send the photos twice
+    assert sa._seen_upto[77] == 7            # the follow-up turn picks up "9876543210"
+
+
+def test_late_message_check(monkeypatch):
+    import asyncio
+
+    class _CW:
+        def __init__(self, msgs):
+            self.msgs = msgs
+
+        async def get_conversation_messages_raw(self, conv_id):
+            if self.msgs is None:
+                raise RuntimeError("down")
+            return self.msgs
+    late = sa._late_messages
+    base = [{"id": 7, "message_type": 0, "content": "hi"}]
+    monkeypatch.setattr(sa, "chatwoot", _CW(base))
+    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False}
+    monkeypatch.setattr(sa, "chatwoot", _CW(base + [
+        {"id": 8, "message_type": 1, "content": "photo"},
+        {"id": 9, "message_type": 1, "private": True, "content": "note"},
+        {"id": 10, "message_type": 3, "content": "Get notified by email"},
+        {"id": 11, "message_type": 0, "content": "9876543210"}]))
+    out = asyncio.run(late(1, 7, 7))
+    assert [m["id"] for m in out["newer"]] == [11] and out["posted"] is True
+    assert asyncio.run(late(1, 0, 0)) == {"newer": [], "posted": False}   # no ids known
+    monkeypatch.setattr(sa, "chatwoot", _CW(None))
+    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False}   # fetch failed
+
+
+def test_unread_message_is_answered_unless_a_person_replied():
+    sa._seen_upto[55] = 7
+    msgs = [{"id": 7, "message_type": 0, "content": "Ravi"},
+            {"id": 8, "message_type": 0, "content": "98765 43210"},
+            {"id": 9, "message_type": 0, "content": "Pune 411001"},
+            {"id": 10, "message_type": 1, "content": "Please share your number",
+             "content_attributes": {"source": "ai_auto_reply"}},
+            {"id": 11, "message_type": 1, "private": True, "content": "🤖 note"}]
+    assert sa.unread_incoming(55, msgs)["id"] == 9
+    human = msgs + [{"id": 12, "message_type": 1, "content": "Hi Ravi, calling you",
+                     "sender": {"name": "Neha Singh"}}]
+    assert sa.unread_incoming(55, human) is None
+    sa._seen_upto[55] = 9
+    assert sa.unread_incoming(55, msgs) is None              # it was read
+    sa._seen_upto.pop(55)
+    assert sa.unread_incoming(55, msgs) is None              # nothing recorded → old rule
+
+
+def test_debounced_run_picks_up_the_unread_message(monkeypatch):
+    import asyncio
+    msgs = [{"id": 7, "message_type": 0, "content": "Ravi"},
+            {"id": 8, "message_type": 0, "content": "Pune 411001"},
+            {"id": 9, "message_type": 1, "content": "Please share your city",
+             "sender": {"name": "DurianAI"}}]
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "meta": {"sender": {"id": 5}}}
+
+        async def get_conversation_messages_raw(self, conv_id):
+            return msgs
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    monkeypatch.setattr(sa.config, "SOCIAL_DEBOUNCE_SECONDS", 0.001)
+    seen = []
+
+    async def fake_handle(conv, channel, surface="", latest_message="", latest_msg_id=None):
+        seen.append((latest_message, latest_msg_id))
+    monkeypatch.setattr(sa, "maybe_handle", fake_handle)
+    sa._seen_upto[66] = 7
+    sa._debounce_gen[66] = 1
+    asyncio.run(sa._debounced_run(66, "website", "", 1))
+    assert seen == [("Pune 411001", 8)]
+    sa._seen_upto.pop(66, None)
+
+
+def test_maybe_handle_reruns_once_with_the_newest_message(monkeypatch):
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((latest_message, latest_msg_id, rerun_ok))
+        if rerun_ok:
+            return {"rerun": True, "latest_message": "Pune 411001", "latest_msg_id": 9}
+        return {"handled": "agent_sent"}
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "fresh": True}
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    res = asyncio.run(sa.maybe_handle({"id": 88}, "whatsapp", "", "Ravi", 7))
+    assert res == {"handled": "agent_sent"}
+    assert calls == [("Ravi", 7, True), ("Pune 411001", 9, False)]
+
+
+def test_ready_made_rule_on_every_channel_and_account():
+    from datetime import datetime
+    now = datetime(2026, 12, 3)
+    for channel in ("instagram", "facebook", "whatsapp", "website"):
+        for vertical in ("furniture", "fhc", "doors"):
+            p = sa._system_prompt(surface="", inbox="x", vertical=vertical, now=now,
+                                  profile_block="P", templates="T", n_customer_msgs=1,
+                                  channel=channel)
+            assert sa._READY_MADE_RULE in p, (channel, vertical)
+    c = sa._comment_prompt("durianfurniture_official", "furniture", now, "P", "T")
+    assert sa._READY_MADE_RULE in c and "invite them to DM" in c
+    rule = sa._READY_MADE_RULE
+    assert "SIZE and FABRIC" in rule and "cannot be changed" in rule
+    assert "only selected products come in other colours" in rule
+    assert "Full Home Customisation" in rule
