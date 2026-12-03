@@ -114,6 +114,89 @@ def match_store(vertical: str, text: str) -> dict | None:
         hits = pick if len(pick) == 1 else hits
     return _result(hits[0], None) if len(hits) == 1 else None
 
+# The client's pincode sheet ("Pincode Final for CRM", built into
+# data/pincode_tags.json) names the furniture showroom each pincode's leads go
+# to. Its labels → registry store ids. A label naming a whole city maps to every
+# store there (the customer then picks one). "Ghitorni - SR" / "Faridabad - SR"
+# are left out until the client says which store "SR" is — those pincodes fall
+# back to asking the customer. Keys are compared via _tag_key().
+_TAG_STORES = {
+    "agra": ["furniture-store-in-agra"],
+    "ahmedabad": ["furniture-store-in-ahmedabad", "durian-furniture-ahmedabad-sp-ring-road"],
+    "aizawl": ["furniture-store-in-aizawl"],
+    "ajmer": ["furniture-store-in-ajmer"],
+    "aurangabad": ["furniture-store-in-aurangabad"],
+    "bangalore-banaswadi": ["durian-furniture-bengaluru-banaswadi"],
+    "bangalore-jp": ["furniture-store-in-bengaluru-jp-nagar"],
+    "bangalore-marathalli": ["furniture-store-in-bengaluru-marathahalli"],
+    "bangalore-sn": ["furniture-store-in-bengaluru"],
+    "bhubaneshwar-samantarapur": ["furniture-store-in-bhubaneshwar"],
+    "bikaner": ["durian-furniture-bikaner-rani-bazar"],
+    "chandigarh": ["furniture-store-in-chandigarh"],
+    "chennai-knk": ["furniture-store-in-chennai"],
+    "chennai-omr": ["furniture-store-in-chennai-omr"],
+    "coimbatore": ["furniture-store-in-coimbatore"],
+    "delhi-ghitorni": ["furniture-store-in-new-delhi-ghitorni"],
+    "delhi-gurgaon": ["furniture-store-in-gurgaon"],
+    "delhi-kirtinagar": ["furniture-store-in-new-delhi-kirti-nagar"],
+    "delhi-noida sec10": ["durian-furniture-new-delhi-noida"],
+    "delhi-noida sec49": ["furniture-store-in-noida-sector-49"],
+    "dhanbad": ["furniture-store-in-dhanbad"],
+    "goregaon": ["furniture-store-in-mumbai-goregaon"],
+    "gorakhpur": ["furniture-store-in-gorakhpur-hanuman-mandir-road"],
+    "guwahati": ["furniture-store-in-guwahati-lachitnagar"],
+    "hyderabad-banjara hills": ["furniture-store-in-telangana"],
+    "hyderabad-kompally": ["furniture-store-in-hyderabad-kompally"],
+    "hyderabad-sarath city": ["furniture-store-in-hyderabad-sarath-city"],
+    "indore": ["furniture-store-in-indore"],
+    "jaipur": ["furniture-store-in-jaipur-vaishali", "furniture-store-in-jaipur-shanti-nagar",
+               "furniture-store-in-jaipur"],
+    "jammu": ["furniture-store-in-jammu"],
+    "jamshedpur": ["furniture-store-in-jamshedpur"],
+    "kanpur": ["furniture-store-in-kanpur"],
+    "kolkata": ["furniture-store-in-kolkata-topsia"],
+    "lucknow-arjunganj": ["furniture-store-in-lucknow-arjunganj"],
+    "lucknow-indiranagar": ["furniture-store-in-lucknow-indira-nagar"],
+    "ludhiana": ["furniture-store-in-ludhiana"],
+    "mohali": ["furniture-store-in-mohali"],
+    "patna": ["furniture-store-in-patna"],
+    "prayagraj": ["furniture-store-in-allahabad", "durian-furniture-prayagraj-phaphamau"],
+    "pune-baner": ["furniture-store-in-pune-baner"],
+    "pune-creaticity": ["furniture-store-in-pune-creaticity"],
+    "raipur": ["durian-furniture-in-raipur-great-eastern-road", "furniture-store-in-raipur"],
+    "ranchi": ["furniture-store-in-ranchi"],
+    "shillong": ["furniture-store-in-demseiniong-shillong"],
+    "siliguri": ["furniture-store-in-siliguri"],
+    "surat": ["furniture-store-in-surat"],
+    "vadodara": ["furniture-store-in-vadodara"],
+    "varanasi": ["furniture-store-in-varanasi"],
+    "vishakhapatnam": ["furniture-store-in-visakhapatnam"],
+    "worli": ["furniture-store-in-mumbai-worli"],
+}
+
+
+def _tag_key(label) -> str:
+    """'Lucknow -Indiranagar' / 'bangalore-SN' → 'lucknow-indiranagar' / 'bangalore-sn'."""
+    return re.sub(r"\s+", " ", re.sub(r"\s*-\s*", "-", str(label or ""))).strip().casefold()
+
+
+def _tagged_store_ids(pincode) -> set:
+    """Store ids the client's pincode sheet assigns this pincode to (furniture)."""
+    return set(_TAG_STORES.get(_tag_key(pincode_resolver.furniture_tag(pincode)), []))
+
+
+# Stores the sheet knew when it was made. One opened since (Thane, Patia,
+# Alambagh, Bhilai, Sohna Road …) was never a choice the sheet could make, so
+# when such a store is nearer than the tagged one the tag may be out of date
+# (Thane city's own pincodes are still tagged "Goregaon"). The office-furniture
+# showroom shares the Creaticity building and never takes a retail territory.
+_SHEET_STORES = {i for ids in _TAG_STORES.values() for i in ids} | {
+    "office-furniture-store-in-pune-creaticity"}
+
+
+# Most stores listed when an approximate pincode leaves several in range.
+_MAX_OPTIONS = 4
+
 # Verticals the locator knows, and the store fields the Settings editor may
 # override (everything the customer can receive, plus coords/owner for routing).
 VERTICALS = ("furniture", "doors", "fhc")
@@ -280,29 +363,50 @@ def _result(store: dict, distance_km) -> dict:
     }
 
 
-def _nearest_in_range(stores: list, loc, radius: float):
-    """(store, distance_km) of the nearest store with coords within `radius`, or
-    (None, None). A store without real coordinates is skipped here (it still
-    matches its exact pincode and its name) — never placed at a pincode centroid,
-    which for a metro is one point shared by most of its pincodes."""
-    best = best_d = None
+def _in_range(stores: list, loc, radius: float) -> list:
+    """[(store, distance_km)] of the stores with coords within `radius`, nearest
+    first. A store without real coordinates is skipped here (it still matches its
+    exact pincode and its name) — never placed at a pincode centroid, which for a
+    metro is one point shared by most of its pincodes."""
+    out = []
     for s in stores:
         if s.get("lat") is None or s.get("lon") is None:
             continue
         d = pincode_resolver.haversine_km(loc[0], loc[1], s["lat"], s["lon"])
-        if best_d is None or d < best_d:
-            best, best_d = s, d
-    if best is None or best_d > radius:
-        return None, None
-    return best, round(best_d, 1)
+        if d <= radius:
+            out.append((s, round(d, 1)))
+    return sorted(out, key=lambda sd: sd[1])
+
+
+def _approximate_pick(pin: str, vert: str, near: list) -> dict:
+    """Several stores are in range of a pincode the geocoder only places
+    approximately, so "nearest" can't be trusted (ISS-739: Borivali 400092 sits
+    on a point near Mumbai Central → Worli, not Goregaon). The client's own
+    pincode sheet decides when it names ONE of those stores and no store opened
+    since the sheet is nearer; otherwise ask the customer which store is
+    nearest — never guess."""
+    tagged = _tagged_store_ids(pin) if vert == "furniture" else set()
+    hits = [(s, d) for s, d in near if s["id"] in tagged]
+    if hits and any(d < hits[0][1] and s["id"] not in _SHEET_STORES for s, d in near):
+        hits = []          # a newer store is nearer → the tag may be stale → ask
+    if len(hits) == 1:
+        return _result(*hits[0])
+    opts = [s for s, _ in (hits or near)][:_MAX_OPTIONS]
+    cities = {s.get("city") for s in opts}
+    return {"ambiguous": True, "vertical": vert, "reason": "approximate_pincode",
+            "city": cities.pop() if len(cities) == 1 else "",
+            "options": [s.get("card_name") or s["name"] for s in opts]}
 
 
 def resolve(vertical: str, pincode=None, city: str = None,
             primary_only: bool = False) -> dict | None:
     """Nearest serviceable store of `vertical` for the customer's pincode (or
     city). Returns a result dict, None (nothing in range → capture the lead), or
-    {"ambiguous": True, "options": [...]} when a city alone matches several and
-    we should ask for a pincode.
+    {"ambiguous": True, "options": [...]} when we must ask which store: a city
+    alone matches several (reason "city" → ask for a pincode), or the pincode is
+    only placed approximately with several stores in range and the client's
+    pincode sheet doesn't settle it (reason "approximate_pincode" → ask which
+    store is nearest, never for the pincode again).
 
     A store whose PRIMARY vertical matches is preferred over one that only
     "Services" the vertical (a dedicated FHC studio beats a doors store that also
@@ -343,14 +447,16 @@ def resolve(vertical: str, pincode=None, city: str = None,
         if loc:
             radius = _radius_km(vert)
             for tier in (primary, service):   # dedicated-vertical stores win
-                best, dist = _nearest_in_range(tier, loc, radius)
-                if best:
-                    return _result(best, dist)
+                near = _in_range(tier, loc, radius)
+                if len(near) > 1 and pincode_resolver.is_approximate(pin):
+                    return _approximate_pick(pin, vert, near)
+                if near:
+                    return _result(*near[0])
         # The pincode found nothing in range (or can't be placed) → fall through
         # to the place they named, so a stale pincode never masks it.
 
     if len(place_hits) > 1:                   # e.g. "Mumbai" → ask for a pincode
-        return {"ambiguous": True, "vertical": vert,
+        return {"ambiguous": True, "vertical": vert, "reason": "city",
                 "options": [m.get("card_name") or m["name"] for m in place_hits]}
     return None
 

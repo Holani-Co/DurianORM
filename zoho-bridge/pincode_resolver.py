@@ -36,13 +36,25 @@ _geo: dict | None = None          # {pincode: [lat, lon]} — offline geocoder
 _pin_tag: dict | None = None      # {pincode: showroom_tag}
 _tagged_pts: list | None = None   # [(lat, lon, tag)] for tagged AND geocoded pins
 _nf_stores: list | None = None    # [{vertical, store, city, lat, lon}]
+_shared: dict | None = None       # {(lat, lon): how many pincodes sit on that point}
+
+# The geocoder (GeoNames) gives many pincodes no point of their own: a whole
+# district's pincodes share one approximate point. In Mumbai 55 pincodes —
+# Borivali, Kandivali, Malad, Dahisar, Andheri East … — sit on ONE point near
+# Mumbai Central, so "nearest store" from it picked Worli for Borivali
+# (ISS-739). A point shared by this many pincodes is a district guess, not the
+# customer's location.
+_APPROX_SHARED_MIN = 3
 
 
 def _load() -> None:
-    global _geo, _pin_tag, _tagged_pts, _nf_stores
+    global _geo, _pin_tag, _tagged_pts, _nf_stores, _shared
     if _geo is not None:
         return
     _geo = json.loads((_DATA / "pincode_geo.json").read_text())
+    _shared = {}
+    for c in _geo.values():
+        _shared[(c[0], c[1])] = _shared.get((c[0], c[1]), 0) + 1
     t = json.loads((_DATA / "pincode_tags.json").read_text())
     tags = t["tags"]
     _pin_tag = {p: tags[i] for p, i in t["pins"].items()}
@@ -184,3 +196,21 @@ def coords(pincode) -> tuple[float, float] | None:
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in kilometres."""
     return _haversine(lat1, lon1, lat2, lon2)
+
+
+def is_approximate(pincode) -> bool:
+    """True when the geocoder places this pincode on a point it shares with
+    many others (a district-level guess) — distance from it can't tell which of
+    two nearby stores is really closer."""
+    _load()
+    pin = normalize_pincode(pincode)
+    c = _geo.get(pin) if pin else None
+    return bool(c) and _shared.get((c[0], c[1]), 0) >= _APPROX_SHARED_MIN
+
+
+def furniture_tag(pincode) -> str | None:
+    """The furniture showroom the client's pincode sheet names for this exact
+    pincode ("Tagged Showroom for Lead", e.g. "Goregaon"), or None."""
+    _load()
+    pin = normalize_pincode(pincode)
+    return _pin_tag.get(pin) if pin else None
