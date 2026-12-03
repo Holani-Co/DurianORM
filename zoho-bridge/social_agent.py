@@ -740,6 +740,18 @@ async def _sk_get_emi_plans(ctx, sku: str = "", price=None, **_) -> dict:
                        "interest": inr(p["interest"])} for p in emi.get("plans") or []]}
 
 
+def _wide_pincode(r: dict) -> bool:
+    """The locator could not pick ONE store because the customer's pincode is
+    only placed approximately with several stores around it (ISS-739) — asking
+    for the pincode again would loop; ask which store is nearest instead."""
+    return (r or {}).get("reason") == "approximate_pincode"
+
+
+_WIDE_PINCODE_ASK = ("their pincode covers a wide area with several of our stores in it — "
+                     "do NOT pick one and do NOT ask for their pincode again. List ALL of "
+                     "these options and ask which one is nearest to them")
+
+
 # NOTE: a plain helper, deliberately NOT under the @_skill decorator below. The
 # dispatcher calls a skill as handler(ctx, **args); when this function sat between
 # the decorator and _sk_find_showrooms it stole the registration, so `ctx` (a dict)
@@ -789,11 +801,13 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
                          "one, then keep helping: ask their requirement + a phone number "
                          "for our team." + register + " action: send.")}
     if r.get("ambiguous"):
+        ask = (_WIDE_PINCODE_ASK if _wide_pincode(r) else
+               "several showrooms/studios there — do NOT pick one. List ALL of these "
+               "options to the customer and ask which one is nearest to them (or "
+               "their area pincode)")
         return {"resolved": True, "options": r["options"],
-                "note": "several showrooms/studios there — do NOT pick one. List ALL of these "
-                        "options to the customer and ask which one is nearest to them (or "
-                        "their area pincode); then share that one's details, and register "
-                        "the enquiry with showroom=<the option they chose>."}
+                "note": ask + "; then share that one's details, and register the enquiry "
+                              "with showroom=<the option they chose>."}
     out = {"resolved": True, "showroom": r["card_name"], "city": r.get("city") or "",
            "address_message": store_locator.format_card(r),
            "next": ("customer wants the store details → paste the card's facts EXACTLY "
@@ -1092,7 +1106,9 @@ async def _sk_route_to_showroom(ctx, pincode: str = "", city: str = "",
                             "nearby pincode, or capture their details for the team"}
         if r.get("ambiguous"):
             return {"routed": False, "options": r["options"],
-                    "note": "several showrooms in that city — ask for their PINCODE"}
+                    "note": (_WIDE_PINCODE_ASK + ", then call again with showroom=<the "
+                             "option they chose>") if _wide_pincode(r) else
+                            "several showrooms in that city — ask for their PINCODE"}
         owner = {"owner_id": str(r.get("crm_owner_id") or "") or _retail_matrix_owner(r),
                  "owner_name": r.get("card_name") or "", "crm_email": r.get("email") or "",
                  "location": r.get("card_name") or "", "city": r.get("city") or ""}
@@ -1267,6 +1283,21 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                         "confirm=true (same pincode); if they name another area or studio, "
                         "call again with showroom=<it> (or the pincode they give). Do NOT say "
                         "it's registered yet."}
+    if not chosen and pincode and category in ("fhc", "doors") and not business:
+        try:
+            wide = store_locator.resolve(category, pincode=pincode, primary_only=True)
+        except Exception:
+            wide = None
+        if _wide_pincode(wide):
+            return {"registered": False, "choose_showroom": True,
+                    "options": wide["options"],
+                    "note": f"Pincode {pincode} covers a wide area with more than one "
+                            f"{_LINE_LABEL.get(category, category)} studio near it — NOT "
+                            "registered yet. List ALL of these options to the customer and "
+                            "ask which one is nearest to them; do NOT ask for their pincode "
+                            "again, pick one, or say it's registered. When they choose, call "
+                            "register_enquiry again with showroom=<that option, exactly as "
+                            "listed> and confirm=true."}
     if several and not chosen and not pincode:
         return {"registered": False, "choose_showroom": True,
                 "options": several["options"],
@@ -1760,8 +1791,9 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
             store = None if business else store_locator.resolve(line, pincode=pincode or None)
         except Exception:
             pass
-        city = ((store or {}).get("city") if store and not store.get("ambiguous") else "") \
-            or (f"Pincode {pincode}" if pincode else showroom)
+        # An approximate pincode with several stores around it still names
+        # their city when those stores share one ("Mumbai").
+        city = (store or {}).get("city") or (f"Pincode {pincode}" if pincode else showroom)
     res = await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
                                      confirm=bool(confirm), pincode=pincode,
                                      showroom=showroom, business=business)
@@ -1998,7 +2030,9 @@ async def _sk_book_store_visit(ctx, date: str = "", slot: str = "morning", peopl
                                          "ask for their pincode, or capture the lead instead"}
     if store.get("ambiguous"):
         return {"booked": False, "options": store["options"],
-                "note": "several stores in that city — ask for their PINCODE to pick one"}
+                "note": (_WIDE_PINCODE_ASK + ", then call again with city=<the option "
+                         "they chose>") if _wide_pincode(store) else
+                        "several stores in that city — ask for their PINCODE to pick one"}
     if not store.get("crm_owner_id"):
         return {"booked": False, "note": "this store has no assigned owner yet — can't put the "
                                          "visit on a calendar; capture the enquiry and let a human book it"}

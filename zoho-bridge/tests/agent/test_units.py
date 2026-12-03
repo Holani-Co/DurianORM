@@ -6642,3 +6642,119 @@ def test_business_leads_prompt_and_skill_say_no_store():
     assert "lead=dealer" in p and "never name or" in p
     spec = sa.SKILLS["register_enquiry"]
     assert spec["params"]["lead"]["enum"] == ["customer", "dealer", "bulk"]
+
+
+# --- ISS-739: Borivali 400092 routed to Worli. The geocoder puts 55 Mumbai
+# pincodes on ONE point near Mumbai Central, so "nearest store" from it is a
+# guess; the client's pincode sheet decides, else the customer is asked.
+
+_WIDE_STORES = [
+    {"id": "near-known", "name": "Durian Furniture - Near", "card_name": "Furniture - Near",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400001", "lat": 19.00, "lon": 72.84},
+    {"id": "far-tagged", "name": "Durian Furniture - Far", "card_name": "Furniture - Far",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400002", "lat": 19.17, "lon": 72.85},
+    {"id": "newer", "name": "Durian Furniture - Newer", "card_name": "Furniture - Newer",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400003", "lat": 19.05, "lon": 72.84},
+    {"id": "studio-a", "name": "FHC A", "card_name": "FHC A", "verticals": ["fhc"],
+     "primary_vertical": "fhc", "city": "Metro", "pincode": "400004", "lat": 19.00, "lon": 72.84},
+    {"id": "studio-b", "name": "FHC B", "card_name": "FHC B", "verticals": ["fhc"],
+     "primary_vertical": "fhc", "city": "Metro", "pincode": "400005", "lat": 19.17, "lon": 72.85}]
+
+
+def _wide(monkeypatch, stores, approximate=True, tag="Far"):
+    import store_locator as sl
+    monkeypatch.setattr(sl, "_floor", lambda: [dict(s) for s in stores])
+    monkeypatch.setattr(sl, "_override_doc", lambda: {})
+    monkeypatch.setattr(sl.store_maps, "link_for", lambda s: "")
+    monkeypatch.setattr(sl, "_TAG_STORES", {"far": ["far-tagged"], "near": ["near-known"],
+                                            "metro": ["near-known", "far-tagged"]})
+    monkeypatch.setattr(sl, "_SHEET_STORES", {"near-known", "far-tagged"})
+    monkeypatch.setattr(sl.pincode_resolver, "coords", lambda p: (18.98, 72.83))
+    monkeypatch.setattr(sl.pincode_resolver, "is_approximate", lambda p: approximate)
+    monkeypatch.setattr(sl.pincode_resolver, "furniture_tag", lambda p: tag)
+    return sl
+
+
+def test_wide_pincode_follows_the_client_sheet(monkeypatch):
+    two = [s for s in _WIDE_STORES if s["id"] in ("near-known", "far-tagged")]
+    sl = _wide(monkeypatch, two)
+    assert sl.resolve("furniture", pincode="400092")["id"] == "far-tagged"   # not the nearer guess
+    # a precisely placed pincode keeps "nearest store"; the sheet is not consulted
+    sl = _wide(monkeypatch, two, approximate=False)
+    assert sl.resolve("furniture", pincode="400092")["id"] == "near-known"
+    # only ONE store in range → no doubt, no question
+    sl = _wide(monkeypatch, two[:1])
+    assert sl.resolve("furniture", pincode="400092")["id"] == "near-known"
+
+
+def test_wide_pincode_asks_when_the_sheet_cannot_settle_it(monkeypatch):
+    two = [s for s in _WIDE_STORES if s["id"] in ("near-known", "far-tagged")]
+    for tag in (None, "Somewhere Else"):             # untagged / a label we can't map
+        r = _wide(monkeypatch, two, tag=tag).resolve("furniture", pincode="400092")
+        assert r["ambiguous"] and r["reason"] == "approximate_pincode"
+        assert r["options"] == ["Furniture - Near", "Furniture - Far"] and r["city"] == "Metro"
+    # a city-wide label → ask among ITS stores only
+    r = _wide(monkeypatch, _WIDE_STORES[:3], tag="Metro").resolve("furniture", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["Furniture - Near", "Furniture - Far"]
+    # a store opened after the sheet is nearer than the tagged one (Thane city is
+    # still tagged "Goregaon") → the tag may be stale → ask, newer store included
+    r = _wide(monkeypatch, _WIDE_STORES[:3]).resolve("furniture", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["Furniture - Near", "Furniture - Newer",
+                                               "Furniture - Far"]
+    # the sheet only covers furniture: several studios around a wide pincode → ask
+    r = _wide(monkeypatch, _WIDE_STORES[3:]).resolve("fhc", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["FHC A", "FHC B"]
+    # a place the customer names still wins over the pincode
+    assert _wide(monkeypatch, _WIDE_STORES[:3]).resolve(
+        "furniture", pincode="400092", city="Newer")["id"] == "newer"
+
+
+def test_iss739_borivali_goes_to_goregaon_on_real_data(monkeypatch):
+    import pincode_resolver as pr
+    import store_locator as sl
+    monkeypatch.setattr(sl, "_override_doc", lambda: {})
+    assert pr.is_approximate("400092") and pr.furniture_tag("400092") == "Goregaon"
+    assert not pr.is_approximate("400018")
+    for pin in ("400092", "400067", "400068"):          # Borivali, Kandivali, Dahisar
+        assert sl.resolve("furniture", pincode=pin)["id"] == "furniture-store-in-mumbai-goregaon"
+    thane = sl.resolve("furniture", pincode="400601")     # tagged Goregaon, Thane opened since
+    assert thane["ambiguous"] and "Thane" in thane["options"][0]
+
+
+def test_every_sheet_label_maps_to_a_real_store():
+    import json
+    import store_locator as sl
+    data = Path(sl.__file__).parent / "data"
+    ids = {s["id"] for s in json.loads((data / "store_registry.json").read_text())}
+    labels = json.loads((data / "pincode_tags.json").read_text())["tags"]
+    unmapped = {lb for lb in labels if sl._tag_key(lb) not in sl._TAG_STORES}
+    assert unmapped == {"Ghitorni - SR", "Faridabad - SR"}   # waiting on the client
+    assert {i for v in sl._TAG_STORES.values() for i in v} <= ids
+    assert sl._tag_key("Lucknow -Indiranagar") == "lucknow-indiranagar"
+    assert sl._tag_key(" bangalore-SN ") == "bangalore-sn"
+
+
+def test_wide_pincode_never_asks_for_the_pincode_again(monkeypatch):
+    import asyncio
+    wide = {"ambiguous": True, "vertical": "fhc", "reason": "approximate_pincode",
+            "city": "Mumbai", "options": ["FHC A", "FHC B"]}
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
+    r = sa._find_showrooms_locator("fhc", "400092", "")
+    assert r["options"] == ["FHC A", "FHC B"]
+    assert "do NOT ask for their pincode again" in r["note"] and "area pincode" not in r["note"]
+    city = {**wide, "reason": "city"}
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(city))
+    assert "area pincode" in sa._find_showrooms_locator("fhc", "", "Mumbai")["note"]
+    # FHC enquiry with a wide pincode typed in this chat → the customer picks the studio
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
+    monkeypatch.setattr(sa.store_locator, "match_store", lambda *a, **k: None)
+    ctx = {"conv_id": 1, "channel": "whatsapp", "vertical": "fhc",
+           "conv": {"custom_attributes": {}}, "profile": {},
+           "incoming_all": ["400092"], "all_messages": [{"message_type": 0, "content": "400092"}]}
+    r = asyncio.run(sa._sk_register_enquiry(ctx, category="fhc", city="Mumbai",
+                                            pincode="400092", confirm=True))
+    assert r["registered"] is False and r["choose_showroom"] and r["options"] == ["FHC A", "FHC B"]
+    assert "do NOT ask for their pincode" in r["note"]

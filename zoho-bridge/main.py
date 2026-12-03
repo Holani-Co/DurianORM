@@ -8818,13 +8818,17 @@ async def _resolve_fhc_owner(custom: dict, body_text: str, subject: str,
          client's FHC radius (store_locator, the same studio the card shows);
       2. a location that resolves to NO studio → the FHC fallback owner;
       3. no usable location (or a city matching several studios) → AI match on
-         the studio list, and the FHC fallback owner when that finds nothing."""
+         the studio list, and the FHC fallback owner when that finds nothing;
+      4. a pincode placed only approximately with several studios around it
+         (ISS-739) → the AI match, else the nearest of those studios — the
+         customer is within reach of them, so never the fallback owner."""
     details = custom.get("deal_customer_details") or {}
     city = str(details.get("city") or "").strip()
     pincode = (pincode_resolver.normalize_pincode(details.get("pincode"))
                or pincode_resolver.extract_pincode(city)
                or pincode_resolver.extract_pincode(body_text) or "")
     place = re.sub(r"\b\d{6}\b", " ", city).strip(" ,")
+    nearest = None
     if config.STORE_LOCATOR_ENABLED and (pincode or place):
         try:
             store = store_locator.resolve("fhc", pincode=pincode, city=place,
@@ -8838,9 +8842,15 @@ async def _resolve_fhc_owner(custom: dict, body_text: str, subject: str,
                     "owner_email": store.get("email") or "", "vertical": "FHC"}
         if store is None and (not pincode or pincode_resolver.coords(pincode)):
             return fhc_fallback_owner()     # placed, and no FHC studio in range
+        if (store or {}).get("reason") == "approximate_pincode":
+            nearest = store_locator.match_store("fhc", store["options"][0])
     owner = await _resolve_named_owner(
         (classifier._ROUTING_RULES or {}).get("crm_owner_routing_homestudio") or {},
         body_text, subject, sender_email, "homestudio", "FHC")
+    if owner.get("location") == "central" and (nearest or {}).get("crm_owner_id"):
+        return {"configured": True, "location": f"homestudio:{nearest['name']}",
+                "owner_id": str(nearest["crm_owner_id"]),
+                "owner_email": nearest.get("email") or "", "vertical": "FHC"}
     return fhc_fallback_owner() if owner.get("location") == "central" else owner
 
 
