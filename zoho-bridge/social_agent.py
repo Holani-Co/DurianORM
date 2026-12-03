@@ -611,11 +611,17 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
     "separately unless the customer asks or you are comparing. EMI exists on "
     "everything: a one-line 'EMI options available' needs no fetch, but any "
     "EMI figure requires get_emi_plans first. Empty products[] = not found: "
-    "rephrase and retry ONCE. A product the customer NAMED is never 'not "
-    "available' or 'not in our catalogue' — say the team will confirm its "
-    "availability and price, and ask for their name, contact number and city "
-    "or pincode. For an unnamed ask, say honestly what the range is. Never "
-    "invent. Follow the returned note when one is set.",
+    "rephrase and retry ONCE. A Durian product NAME the customer used (Quinn, "
+    "Matilda) is never 'not available' or 'not in our catalogue' — say the "
+    "team will confirm its availability and price, and ask for their name, "
+    "contact number and city or pincode. A product TYPE Durian doesn't make "
+    "comes back with not_sold set: say plainly that we don't offer it (never "
+    "that the team can source, confirm or check one) and offer the nearest "
+    "Durian range returned instead. For any other unnamed ask, say honestly "
+    "what the range is. category_pages = the durian.in page of each category "
+    "returned: when the customer asked for a TYPE of product, share that page "
+    "with the products so they can browse the whole range. Never invent. "
+    "Follow the returned note when one is set.",
     {"query": {"type": "string",
                "description": "the product name the customer used, if any "
                               "('Quinn recliner'), plus product nouns — no "
@@ -631,6 +637,10 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
                  "prices pre-formatted in Indian notation, quote them "
                  "verbatim; mrp present only when the price is a discount "
                  "off it",
+     "category_pages": "list of {category, link} — the category's own "
+                       "durian.in page",
+     "not_sold": "str — set when Durian doesn't make what was searched; the "
+                 "products are then the nearest Durian range",
      "note": "str — set when there is something to relay honestly"},
     ({"query": "centre table", "sort": "price_desc"},
      {"products": [{"title": "Marissa", "category": "Coffee & Center Tables",
@@ -640,6 +650,13 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
 )
 async def _sk_search_products(ctx, query: str = "", sort: str = "",
                               min_price=None, max_price=None, **_) -> dict:
+    # A product type Durian doesn't make (a diwan): search our nearest range
+    # instead and say so (ISS-768) — the model used to promise "our team can
+    # confirm suitable options" for it.
+    gap = not_sold(query)
+    asked = query
+    if gap:
+        query = gap["nearest_query"]
     try:
         found = await website_search.search(
             query or "", rows=6, sort=sort if sort in ("price_desc", "price_asc")
@@ -651,7 +668,7 @@ async def _sk_search_products(ctx, query: str = "", sort: str = "",
     # Off-category rows are misses, not suggestions: drop them in code, and when
     # nothing of the asked kind is left, look once more on the plain noun
     # ("recliner" for "fabric recliner chair" finds Avery, conv 12162).
-    kind = _query_kind(query)
+    kind = _query_kind(website_search.customer_query(query))
     if kind:
         noun, words = kind
         had_rows = bool(found)
@@ -690,12 +707,76 @@ async def _sk_search_products(ctx, query: str = "", sort: str = "",
         links = {r["link"] for r in rows}
         out = rows + [r for r in out if r["link"] not in links]
         notes += [note] if note else []
+    mapped = website_search.customer_query(asked)
+    if gap:
+        offer = ("by name and invite them to DM us (public comment: no links)"
+                 if ctx.get("surface") == "comment"
+                 else "with its page link and up to 3 of these products")
+        notes.insert(0, (
+            f"Durian doesn't make {gap['label']}s — tell the customer that plainly "
+            f"in one line (never that the team can source, confirm or check one), "
+            f"then offer our nearest range, {gap['nearest']}, {offer}; keep "
+            f"helping with the rest of their request"))
+    elif mapped.lower() != (asked or "").strip().lower() and out:
+        notes.insert(0, f"durian.in sells what the customer called "
+                        f"\u201c{asked.strip()}\u201d as {mapped}s — offer these as "
+                        f"the match (not 'no exact match'), with the category page")
     if not out and not notes:
         notes.append("no match — try different words once")
     res = {"products": out[:8]}
+    pages = _category_pages(found)
+    if pages and out:
+        res["category_pages"] = pages
+    if gap:
+        res["not_sold"] = gap["label"]
     if notes:
         res["note"] = "; ".join(notes)
     return res
+
+
+def _category_pages(rows, limit: int = 2) -> list[dict]:
+    """The durian.in listing page of each category among the search rows, in
+    result order — "all our Lounge Chairs" as one link (ISS-768)."""
+    pages, seen = [], set()
+    for r in rows or []:
+        cat, link = (r.get("category") or "").strip(), r.get("category_url") or ""
+        if cat and link and cat not in seen:
+            seen.add(cat)
+            pages.append({"category": cat, "link": link})
+    return pages[:limit]
+
+
+# Product types Durian doesn't make → the nearest Durian range to offer instead
+# (ISS-768, conv 15067: "grand father chair and one diwan set" was told "our
+# team can confirm suitable options" for the diwan). The client's rule: say we
+# don't sell it, and offer the nearest range we do sell. Add a row per item the
+# client names; "Diwan" alone is also a surname, so the transcript hint is
+# worded "if they want one".
+_NOT_SOLD = (
+    (re.compile(r"\b(?:diwans?|divans?|deewans?)\b|दीवान", re.I),
+     "diwan", "sofa cum bed", "Sofa Cum Beds"),
+)
+
+
+def not_sold(text: str) -> dict | None:
+    for pat, label, nearest_query, nearest in _NOT_SOLD:
+        if pat.search(text or ""):
+            return {"label": label, "nearest_query": nearest_query, "nearest": nearest}
+    return None
+
+
+def _not_sold_hint(texts) -> str:
+    """For the transcript: the customer's new message(s) name a product type
+    Durian doesn't make."""
+    gap = not_sold(" ".join(texts or []))
+    if not gap:
+        return ""
+    return (f"\n[for you only: the customer mentioned a {gap['label']} — Durian "
+            f"doesn't make {gap['label']}s. If they want one, say so plainly in one "
+            f"line (never that the team can source, confirm or check one) and offer "
+            f"our nearest range, {gap['nearest']}: call search_products with "
+            f"\"{gap['label']}\" and share the page link it returns. Keep helping "
+            f"with the rest of their request.]")
 
 
 @_skill(
@@ -5365,6 +5446,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
         # conv 12162: "Recliner / Assembly / Video … how to fix mobile holder"
         # got a lounge-chair pitch and three registration asks.
         transcript += _AFTER_SALES_HINT
+    if transcript and surface != "comment":
+        transcript += _not_sold_hint(_gate_split(all_messages)[0] or [latest or ""])
     if not transcript:
         return {"ignored": True, "reason": "no_customer_message"}
     n_customer = _engagement_incoming_count(all_messages)

@@ -6846,3 +6846,130 @@ def test_unclear_ask_pending_rules():
     assert not pending({}, True, now) and not pending({"unclear_ask_at": "x"}, True, now)
     assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", True) == sa._UNCLEAR_AGAIN
     assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", False) == ""
+
+
+# --- ISS-768: grandfather chair → Lounge Chairs (with the category page);
+#     a product Durian doesn't make (diwan) → say so + offer the nearest range
+
+def test_customer_chair_words_search_as_lounge_chairs():
+    import website_search as ws
+    for asked in ("grandfather chair", "Grand father chair", "grand-father armchair",
+                  "wing chair", "accent chairs", "arm chair", "armchair", "easy chair",
+                  "living room chair", "leather grandfather chair"):
+        assert "lounge chair" in ws.customer_query(asked), asked
+    assert ws.customer_query("settee") == "sofa"
+    for kept in ("wingback chair", "wing back chair", "office arm chair",
+                 "dining arm chair", "study chair", "lounge chair", "recliner chair"):
+        assert ws.customer_query(kept) == kept, kept
+
+
+def test_category_page_from_the_feed_slug():
+    import website_search as ws
+    assert ws.category_page("lounge-chairs") == "https://www.durian.in/buy-furniture/lounge-chairs"
+    assert ws.category_page(["sofa-cum-bed"]) == "https://www.durian.in/buy-furniture/sofa-cum-bed"
+    assert ws.category_page("tvunit22").endswith("/tvunit22")
+    for bad in ("", None, "../x", "lounge chairs", "a/b"):
+        assert ws.category_page(bad) == "", bad
+    assert "categorySlug" in ws._FIELDS.split(",")
+    body = {"response": {"products": [
+        {"_root_": "1", "title": "Nayla", "category": ["Lounge Chairs"],
+         "categorySlug": "lounge-chairs", "sellingPrice": 24990, "availability": "true",
+         "vertical": "Furniture", "productURL": "https://www.durian.in/product/nayla"}]}}
+    assert ws.normalize(body, 4)[0]["category_url"] == \
+        "https://www.durian.in/buy-furniture/lounge-chairs"
+
+
+def test_storefront_search_sends_grandfather_chair_as_lounge_chair(monkeypatch):
+    import asyncio
+    import website_search as ws
+    asked = []
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"response": {"products": []}}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None):
+            asked.append(params["q"])
+            return _Resp()
+
+    monkeypatch.setattr(ws.httpx, "AsyncClient", _Client)
+    asyncio.run(ws.search("grandfather chair", rows=6))
+    assert asked == ["lounge chair"]
+
+
+_LOUNGE = [{"title": "Beverly", "category": "Lounge Chairs", "selling_price": 31990,
+            "url": "https://www.durian.in/product/beverly",
+            "category_url": "https://www.durian.in/buy-furniture/lounge-chairs"},
+           {"title": "Nayla", "category": "Lounge Chairs", "selling_price": 24990,
+            "url": "https://www.durian.in/product/nayla",
+            "category_url": "https://www.durian.in/buy-furniture/lounge-chairs"}]
+_SOFA_BEDS = [{"title": "Griffon", "category": "Sofa Cum Beds", "selling_price": 45990,
+               "url": "https://www.durian.in/product/griffon",
+               "category_url": "https://www.durian.in/buy-furniture/sofa-cum-bed"}]
+
+
+def _fake_storefront(monkeypatch, by_query):
+    import website_search as ws
+    calls = []
+
+    async def fake(query, rows=4, sort="", min_price=None, max_price=None):
+        calls.append(query)
+        return list(by_query.get(ws.customer_query(query), []))
+    monkeypatch.setattr(ws, "search", fake)
+    return calls
+
+
+def test_search_products_offers_lounge_chairs_page_for_grandfather_chair(monkeypatch):
+    import asyncio
+    _fake_storefront(monkeypatch, {"lounge chair": _LOUNGE})
+    out = asyncio.run(sa.SKILLS["search_products"]["handler"]({}, query="grandfather chair"))
+    assert [p["title"] for p in out["products"]] == ["Beverly", "Nayla"]
+    assert out["category_pages"] == [{"category": "Lounge Chairs",
+                                      "link": "https://www.durian.in/buy-furniture/lounge-chairs"}]
+    assert "lounge chairs" in out["note"] and "not 'no exact match'" in out["note"]
+    assert "not_sold" not in out
+    # the page link is grounded for the send check (it is in the skill result)
+    reply = "Our Lounge Chairs: https://www.durian.in/buy-furniture/lounge-chairs"
+    assert sa.ungrounded_facts(reply, __import__("json").dumps(out)) == []
+
+
+def test_search_products_declines_diwan_and_offers_sofa_cum_beds(monkeypatch):
+    import asyncio
+    calls = _fake_storefront(monkeypatch, {"sofa cum bed": _SOFA_BEDS})
+    handler = sa.SKILLS["search_products"]["handler"]
+    out = asyncio.run(handler({}, query="diwan set"))
+    assert calls == ["sofa cum bed"]
+    assert out["not_sold"] == "diwan" and [p["title"] for p in out["products"]] == ["Griffon"]
+    assert out["category_pages"][0]["link"].endswith("/sofa-cum-bed")
+    assert "doesn't make diwans" in out["note"] and "Sofa Cum Beds" in out["note"]
+    assert "never that the team can source" in out["note"] and "page link" in out["note"]
+    for asked in ("divan", "Deewan", "दीवान"):
+        assert asyncio.run(handler({}, query=asked))["not_sold"] == "diwan", asked
+    # a public comment gets the range by name and a DM invite, no link
+    out = asyncio.run(handler({"surface": "comment"}, query="diwan"))
+    assert "no links" in out["note"] and "page link" not in out["note"]
+
+
+def test_not_sold_hint_and_narrowed_named_product_rule():
+    hint = sa._not_sold_hint(["We have 20 x20fit hall we want to replace old sofa with "
+                              "grand father chair and one diwan set thank you"])
+    assert "doesn't make diwans" in hint and "Sofa Cum Beds" in hint
+    assert hint.startswith("\n[for you only")
+    assert sa._not_sold_hint(["sofa cum bed price?"]) == ""
+    assert sa._not_sold_hint([]) == ""
+    desc = sa.SKILLS["search_products"]["description"]
+    assert "A Durian product NAME the customer used" in desc
+    assert "product TYPE Durian doesn't make" in desc and "category_pages" in desc

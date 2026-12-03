@@ -20,7 +20,20 @@ import config
 _FIELDS = ",".join((
     "title", "category", "mrp", "sellingPrice", "productURL", "imageURL",
     "availability", "onlineStock", "exclusive", "discontinuedProducts",
-    "productId", "_root_", "vertical"))
+    "productId", "_root_", "vertical", "categorySlug"))
+
+# A category's own listing page on durian.in, built from the feed's
+# categorySlug — the site's real slug, odd ones included ("sofa-cum-bed",
+# "ottoman-stools", "tvunit22"; all checked live, 3 Dec 2026). Lets the agent
+# send "all our Lounge Chairs" as one link (ISS-768: the team sent
+# /buy-furniture/lounge-chairs by hand).
+_CATEGORY_PAGE = "https://www.durian.in/buy-furniture/"
+_SLUG_OK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def category_page(slug) -> str:
+    slug = str(_first(slug) or "").strip().lower()
+    return _CATEGORY_PAGE + slug if _SLUG_OK.fullmatch(slug) else ""
 
 # The same feed also carries rows that are NOT on the public storefront: the
 # B2B catalogue, private-label items and Full Home Customisation modules. Their
@@ -79,6 +92,7 @@ def normalize(body: dict, rows: int) -> list[dict]:
             "url": url,
             "image": (p.get("imageURL") or "").strip(),
             "in_store_exclusive": (p.get("exclusive") or "") == "In-store Exclusive",
+            "category_url": category_page(p.get("categorySlug")),
         })
         if len(out) >= rows:
             break
@@ -126,6 +140,34 @@ def storefront_query(query: str) -> str:
     return q
 
 
+# Customer names for a chair durian.in sells as a Lounge Chair (Living > Living
+# Chairs > Lounge Chairs). The site's search knows none of them: "grandfather
+# chair" just matches "chair" and returns an office chair, a dining chair and
+# ottomans; "wing chair", "accent chair" and "arm chair" find nothing or the
+# same noise (ISS-768, conv 15067). They are swapped BEFORE the search (not as
+# an empty-result retry) because the noise is not empty. "wingback chair" is
+# left alone — the site finds Beverly for it. Office / dining / study chairs
+# keep their own words.
+_CUSTOMER_WORDS = (
+    (re.compile(r"\b(?:grand\s*-?\s*father|wing(?!\s*-?\s*back)|accent|easy|arm|"
+                r"living\s*room)\s*-?\s*(?:arm\s*-?\s*)?chairs?\b", re.I),
+     "lounge chair"),
+    (re.compile(r"\bsettees?\b", re.I), "sofa"),
+)
+_KEEP_CHAIR_WORDS = re.compile(
+    r"\b(?:office|dining|study|gaming|ergonomic|computer|desk|bar|kids?)\b", re.I)
+
+
+def customer_query(query: str) -> str:
+    """The customer's words in the storefront's vocabulary (see above)."""
+    q = query or ""
+    if _KEEP_CHAIR_WORDS.search(q):
+        return q
+    for pat, repl in _CUSTOMER_WORDS:
+        q = pat.sub(repl, q)
+    return q
+
+
 async def search(query: str, rows: int = 4, sort: str = "",
                  min_price=None, max_price=None) -> list[dict]:
     """Top live products for a customer query. Raises on network/API failure —
@@ -139,6 +181,7 @@ async def search(query: str, rows: int = 4, sort: str = "",
             r.raise_for_status()
             return normalize(r.json(), rows)
 
+        query = customer_query(query)
         found = await run(query)
         retry = storefront_query(query)
         if not found and retry != query:
