@@ -4794,7 +4794,7 @@ async def _resolve_spam_photos(conv: dict, conv_id: int, owner: str = "") -> boo
 
 _UNDERSTAND_KINDS = ("durian_enquiry", "order_or_complaint", "job", "partnership",
                      "vendor_offer", "greeting_only", "spam_or_scam", "abuse",
-                     "political_or_religious", "unrelated", "unclear")
+                     "political_or_religious", "unrelated", "gibberish", "unclear")
 
 # Kinds left unanswered, with the phrase used in the private note.
 _OUT_OF_SCOPE = {
@@ -4803,8 +4803,14 @@ _OUT_OF_SCOPE = {
     "abuse": "abuse with nothing about Durian",
     "political_or_religious": "a political or religious remark unrelated to Durian",
     "unrelated": "a message unrelated to Durian's business",
+    "gibberish": "random letters / accidental typing with no real words",
 }
 _GREETING_MID_CHAT = "a greeting or acknowledgement in an ongoing chat"
+# A chat message we can't make sense of gets ONE "what do you need?" from the
+# agent; more of them right after that ask get no reply (ISS-762, conv 16688:
+# seven identical "please share your name, number…" replies to keyboard mash).
+_UNCLEAR_AGAIN = ("another message we can't make sense of, right after we "
+                  "asked what they need")
 
 _UNDERSTAND_PROMPT = """You read messages sent to Durian, an Indian brand for \
 ready-made furniture, doors and full home customisation (modular kitchens, \
@@ -4851,6 +4857,12 @@ service.
 nothing about Durian.
 - unrelated: clearly about something other than Durian's business (personal \
 matters, renting out a house, goods Durian doesn't deal in).
+- gibberish: ONLY random letters, keyboard mashing or accidental typing that \
+are not words in ANY language, Hinglish included ("Mll5 llllpl..l", "Kml8", \
+".mm.", "asdfgh", "RRADDCFGHRY EASDCFHG"). Short real words ("ok", "hi", "haan", \
+"ji", "pp", "rs", "emi"), typos of real words, names, cities, numbers, sizes, a \
+pincode or phone, emojis and any reply to a question Durian asked are NEVER \
+gibberish — if in doubt it is "unclear".
 - unclear: you cannot tell what they want.
 
 Leaving a real customer unanswered is the worst mistake. If a message could be \
@@ -4929,15 +4941,61 @@ def _replied_recently(all_messages, replied_before: bool) -> bool:
     return hours is None or hours <= config.GREETING_SILENT_WINDOW_HOURS
 
 
+def _could_be_real(text: str) -> bool:
+    """A message the model called gibberish that code won't treat as such: it
+    carries a pincode / phone, an email or link, a size, a price shorthand, a
+    short ask or greeting, or letters outside the Latin script (Hindi and other
+    scripts go to the model's "unclear" path, never silence)."""
+    t = _EMOJI_RE.sub("", text or "").strip()
+    if not t:
+        return False
+    if len(re.sub(r"\D", "", t)) >= 6 or "@" in t or re.search(r"https?:|www\.", t, re.I):
+        return True
+    if _SIZE_RE.search(t) or is_price_shorthand(t):
+        return True
+    words = [w.lower() for w in _comment_words(t)]
+    if any(w in _SHORT_ASKS or w in _LOW_VALUE for w in words):
+        return True
+    return any(not ("a" <= ch.lower() <= "z") for w in words for ch in w)
+
+
+def _gate_new_media(all_messages) -> bool:
+    """Whether the customer's messages since our last public reply include a
+    photo / file / shared post — those always reach the agent."""
+    for m in reversed(all_messages or []):
+        mt = m.get("message_type")
+        if m.get("private") or mt in _NOT_A_REPLY:
+            continue
+        if mt not in (0, "incoming"):
+            return False
+        if m.get("attachments") or profile_mod.msg_attrs(m).get("shared_post_caption"):
+            return True
+    return False
+
+
+def _unclear_ask_pending(ca: dict, replied_recently: bool, now_ts: float) -> bool:
+    """We answered an unclear chat message (stamped unclear_ask_at) within the
+    greeting window and have replied since — so another unclear one is noise."""
+    try:
+        ts = float((ca or {}).get("unclear_ask_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    window = config.GREETING_SILENT_WINDOW_HOURS * 3600
+    return bool(ts) and replied_recently and 0 <= now_ts - ts <= window
+
+
 def _out_of_scope_reason(understood: dict, raw_text: str, replied_before: bool,
-                         surface: str = "") -> str:
+                         surface: str = "", unclear_asked: bool = False) -> str:
     """The note phrase when this message should get no reply, else "". Pure
     abuse / political remarks that still mention a real issue go to the agent.
     A PUBLIC comment we cannot make sense of gets no reply either (ISS-638) —
-    in a DM the agent asks what they need instead."""
+    in a DM the agent asks what they need ONCE (unclear_asked: that ask is
+    already out, so a further unclear message gets no reply; ISS-762)."""
     kind = understood.get("kind")
     if surface == "comment" and kind == "unclear":
         return "a comment that isn't about Durian or doesn't say anything we can answer"
+    if kind == "unclear" and unclear_asked:
+        return _UNCLEAR_AGAIN
     if kind == "greeting_only":
         return _GREETING_MID_CHAT if replied_before else ""
     if kind in ("abuse", "political_or_religious") and (
@@ -5185,16 +5243,37 @@ async def _handle_locked(conv, conv_id, channel, surface,
             understood = await _understand(new_texts, earlier)
         if understood:
             understood["language"] = _reply_language(new_texts, earlier)
+            raw = " ".join(new_texts)
+            new_media = _gate_new_media(all_messages)
+            # Gibberish is the model's call, but code keeps anything that might
+            # be real (a pincode, a phone, a short ask, a photo) on the
+            # "unclear" path so a customer is never silenced by a misread.
+            if understood.get("kind") == "gibberish" and (new_media or _could_be_real(raw)):
+                understood["kind"] = "unclear"
             print(f"[agent] conv {conv_id} understood as {understood.get('kind')} "
                   f"({understood.get('language')})")
-            why = _out_of_scope_reason(understood, " ".join(new_texts),
-                                       _replied_recently(all_messages, replied_before),
-                                       surface)
+            recent = _replied_recently(all_messages, replied_before)
+            unclear_asked = (surface != "comment" and not new_media
+                             and _unclear_ask_pending(ca, recent,
+                                                      datetime.now(timezone.utc).timestamp()))
+            why = _out_of_scope_reason(understood, raw, recent, surface, unclear_asked)
             if why:
                 if latest_msg_id is not None:
                     _last_handled_msgid[conv_id] = latest_msg_id
                 await _leave_unanswered(conv, conv_id, understood, why)
                 return {"handled": "out_of_scope_silent", "kind": understood.get("kind")}
+            # The agent is about to answer: remember an unclear-message ask so
+            # the next unclear message isn't asked again; anything clear resets.
+            if surface != "comment":
+                stamp = (int(datetime.now(timezone.utc).timestamp())
+                         if understood.get("kind") == "unclear" else None)
+                if stamp or ca.get("unclear_ask_at"):
+                    try:
+                        await chatwoot.merge_custom_attributes(
+                            conv_id, {"unclear_ask_at": stamp})
+                        ca["unclear_ask_at"] = stamp
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[agent] unclear stamp failed for conv {conv_id}: {e}")
 
     # ── Profile: load or cold-start, ingest this conversation's new events ──
     prof = None
