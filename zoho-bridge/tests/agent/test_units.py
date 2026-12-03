@@ -5055,12 +5055,17 @@ class _GateFakeChatwoot(_SilentFakeChatwoot):
     def __init__(self, msgs):
         super().__init__(msgs)
         self.status = None
+        self.attrs = []
 
     async def toggle_status(self, conv_id, status, snoozed_until=None):
         self.status = status
 
+    async def merge_custom_attributes(self, conv_id, attrs):
+        self.attrs.append(attrs)
+        return {}
 
-def _run_gate(monkeypatch, understood, labels=None, msgs=None):
+
+def _run_gate(monkeypatch, understood, labels=None, msgs=None, ca=None):
     import asyncio
     fake = _GateFakeChatwoot(msgs or _gate_msgs())
     monkeypatch.setattr(sa, "chatwoot", fake)
@@ -5078,7 +5083,7 @@ def _run_gate(monkeypatch, understood, labels=None, msgs=None):
     monkeypatch.setattr(sa.profile_mod, "load", reached)
     sa._last_handled_msgid.pop(99, None)
     conv = {"id": 99, "meta": {"sender": {"id": 5, "name": "S"}},
-            "custom_attributes": {}, "labels": labels or []}
+            "custom_attributes": dict(ca or {}), "labels": labels or []}
     try:
         res = asyncio.run(sa._handle_locked(conv, 99, "whatsapp", "", "to bolo", 7))
     except _ReachedAgent:
@@ -6758,3 +6763,86 @@ def test_wide_pincode_never_asks_for_the_pincode_again(monkeypatch):
                                             pincode="400092", confirm=True))
     assert r["registered"] is False and r["choose_showroom"] and r["options"] == ["FHC A", "FHC B"]
     assert "do NOT ask for their pincode" in r["note"]
+
+
+# --- ISS-762: no reply to keyboard mash; an unclear chat message is asked about once
+
+_MASH = ["Mll5 llllpl..l Ml L m. Ll", "Kml8", ". Lk", "LLasa", ".k M L", ".mm.",
+         "L..l Lloo", "Popl", "RRADDCFGHRYzyUI EASDCFHGERTYU", "ASDCFGERTYUIO", "Ghfj"]
+
+
+def test_gibberish_gets_no_reply_on_any_channel():
+    for junk in _MASH:
+        assert not sa._could_be_real(junk), junk
+        for surface in ("", "dm", "comment"):
+            assert sa._out_of_scope_reason({"kind": "gibberish"}, junk, False, surface), junk
+    assert "gibberish" in sa._UNDERSTAND_KINDS and "Mll5 llllpl..l" in sa._UNDERSTAND_PROMPT
+
+
+def test_anything_possibly_real_is_never_treated_as_gibberish():
+    for real in ("400092", "98765 43210", "a.b@gmail.com", "www.durian.in", "6x4", "7*8",
+                 "pp", "Rs?", "emi", "ok", "hii", "हाँ जी", "सोफा", "Ok 👍"):
+        assert sa._could_be_real(real), real
+
+
+def _mash_msgs(minutes_ago=2, media=False):
+    import time
+    t = int(time.time() - minutes_ago * 60)
+    last = {"message_type": 0, "content": "Popl", "created_at": t + 30}
+    if media:
+        last["attachments"] = [{"data_url": "https://x/photo.jpg", "file_type": "image"}]
+    return [{"message_type": 0, "content": "Kml8", "created_at": t - 30},
+            {"message_type": 1, "content": "Please tell us what you're looking for.",
+             "created_at": t},
+            last]
+
+
+def test_gibberish_burst_is_left_unanswered(monkeypatch):
+    res, fake, _ = _run_gate(monkeypatch, {"language": "english", "kind": "gibberish",
+                                           "meaning": "Random letters."}, msgs=_mash_msgs())
+    assert res == {"handled": "out_of_scope_silent", "kind": "gibberish"}
+    assert "random letters" in fake.notes[0] and fake.status == "resolved"
+
+
+def test_gibberish_with_a_photo_or_a_pincode_still_reaches_the_agent(monkeypatch):
+    mash = {"language": "english", "kind": "gibberish", "meaning": "Random letters."}
+    res, fake, _ = _run_gate(monkeypatch, dict(mash), msgs=_mash_msgs(media=True))
+    assert res == "agent" and not fake.notes
+    msgs = _mash_msgs()
+    msgs[-1]["content"] = "kml 400092"
+    res, fake, _ = _run_gate(monkeypatch, dict(mash), msgs=msgs)
+    assert res == "agent" and not fake.notes
+
+
+def test_unclear_chat_message_is_asked_about_once(monkeypatch):
+    import time
+    unclear = {"language": "english", "kind": "unclear", "meaning": "Not clear."}
+    # first unclear message: the agent asks, and the ask is remembered
+    res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs())
+    assert res == "agent" and not fake.notes and fake.attrs[0]["unclear_ask_at"] > 0
+    # another unclear one right after that ask: no reply
+    asked = {"unclear_ask_at": int(time.time()) - 60}
+    res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(), ca=asked)
+    assert res == {"handled": "out_of_scope_silent", "kind": "unclear"}
+    assert "asked what they need" in fake.notes[0]
+    # a clear message in between resets it
+    res, fake, _ = _run_gate(monkeypatch, {"language": "english", "kind": "durian_enquiry",
+                                           "meaning": "Sofa price."}, msgs=_mash_msgs(), ca=asked)
+    assert res == "agent" and fake.attrs == [{"unclear_ask_at": None}]
+    # an old ask (outside the window) or a photo gets the agent again
+    old = {"unclear_ask_at": int(time.time()) - 3 * 24 * 3600}
+    res, _, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(), ca=old)
+    assert res == "agent"
+    res, _, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(media=True), ca=asked)
+    assert res == "agent"
+
+
+def test_unclear_ask_pending_rules():
+    now = 1_800_000_000
+    pending = sa._unclear_ask_pending
+    assert pending({"unclear_ask_at": now - 60}, True, now)
+    assert not pending({"unclear_ask_at": now - 60}, False, now)      # we never replied
+    assert not pending({"unclear_ask_at": now - 7 * 3600}, True, now)  # outside 6h window
+    assert not pending({}, True, now) and not pending({"unclear_ask_at": "x"}, True, now)
+    assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", True) == sa._UNCLEAR_AGAIN
+    assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", False) == ""
