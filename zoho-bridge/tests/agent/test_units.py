@@ -5067,7 +5067,8 @@ class _GateFakeChatwoot(_SilentFakeChatwoot):
         return {}
 
 
-def _run_gate(monkeypatch, understood, labels=None, msgs=None, ca=None):
+def _run_gate(monkeypatch, understood, labels=None, msgs=None, ca=None, surface="",
+              latest="to bolo"):
     import asyncio
     fake = _GateFakeChatwoot(msgs or _gate_msgs())
     monkeypatch.setattr(sa, "chatwoot", fake)
@@ -5087,7 +5088,7 @@ def _run_gate(monkeypatch, understood, labels=None, msgs=None, ca=None):
     conv = {"id": 99, "meta": {"sender": {"id": 5, "name": "S"}},
             "custom_attributes": dict(ca or {}), "labels": labels or []}
     try:
-        res = asyncio.run(sa._handle_locked(conv, 99, "whatsapp", "", "to bolo", 7))
+        res = asyncio.run(sa._handle_locked(conv, 99, "whatsapp", surface, latest, 7))
     except _ReachedAgent:
         res = "agent"
     return res, fake, seen
@@ -7235,3 +7236,32 @@ def test_indore_doors_store_is_placed_in_indore():
     items = reg if isinstance(reg, list) else reg["stores"]
     ind = next(s for s in items if s["id"] == "indore")
     assert 22 < ind["lat"] < 23.5 and 75 < ind["lon"] < 76.5   # was a copy of Goregaon's
+
+
+# --- ISS-776 (chat 17084): "PP" on a post was read as "unclear" and silenced by
+#     the ISS-638 comment rule; short asks are asks, junk stays silent
+
+def test_short_asks_are_recognised_and_junk_is_not():
+    for ask in ("PP", "Pp??", "pp pls", "Prij", "price?", "Rate", "Address", "location?",
+                "Mumbai", "Kitne ka hai", "DM", "details pls", "store kaha hai"):
+        assert sa.is_short_ask(ask), ask
+    for junk in ("5", "Hjvbk", "Uber", "D.  F d d d d. .cb.hk", "Mll5 llllpl..l", "",
+                 "Chandansav77.5000k"):
+        assert not sa.is_short_ask(junk), junk
+    assert "\"PP\"" in sa._UNDERSTAND_PROMPT and "\"address\"" in sa._UNDERSTAND_PROMPT
+
+
+def test_pp_comment_reaches_the_agent_and_junk_stays_silent(monkeypatch):
+    unclear = {"language": "english", "kind": "unclear", "meaning": "No clear request."}
+    for ask in ("PP", "Pp??", "Address", "Mumbai"):
+        msgs = [{"message_type": 0, "content": ask}]
+        res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=msgs,
+                                 surface="comment", latest=ask)
+        assert res == "agent" and not fake.notes and fake.status is None, ask
+    for junk in ("5", "Hjvbk"):
+        msgs = [{"message_type": 0, "content": junk}]
+        res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=msgs,
+                                 surface="comment", latest=junk)
+        silent = res.get("handled") == "out_of_scope_silent" or \
+            res.get("reason") == "low_value_comment"          # "5" never reaches the gate
+        assert silent and res != "agent", junk
