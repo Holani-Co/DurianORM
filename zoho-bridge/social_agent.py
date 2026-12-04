@@ -845,17 +845,36 @@ _WIDE_PINCODE_ASK = ("their pincode covers a wide area with several of our store
 def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     """find_showrooms over the unified store_locator (STORE_LOCATOR_ENABLED).
     Vertical-scoped, so a doors/FHC enquiry can never surface a furniture store."""
+    label = {"doors": "Durian Doors",
+             "fhc": "Durian Full Home Customisation"}.get(vert, "a Durian")
+    # A small network (Durian Doors: 8 stores) is answered with the stores
+    # themselves, never with "share your pincode" (ISS-784, conv 17182).
+    net = store_locator.network(vert)
+    net_lines = [f"{n['card_name']} ({n.get('city') or ''})" for n in net]
+    net_note = (f"{label} has only these {len(net)} stores: " + "; ".join(net_lines)
+                + ". List them all, one short line each, and ask which one is nearest "
+                "to them — once they name one, call find_showrooms with that city / area "
+                "and paste its card. Do NOT ask for their pincode first.") if net else ""
+    if not (pincode or "").strip() and not (city or "").strip():
+        if net:
+            return {"resolved": True, "network": net_lines, "note": net_note}
+        return {"resolved": False, "need_location": True,
+                "note": "No location given yet — we DO have stores. Ask for their city "
+                        "or area pincode to find the nearest one. Never say there is "
+                        "no store near them."}
     r = store_locator.resolve(vert, pincode=pincode or None, city=city or None)
     if r is None and city and not pincode and not store_locator.knows_place(city):
         # A locality we cannot place ("Kandivali West") is not "no store nearby".
-        return {"resolved": False, "unknown_place": True,
-                "note": (f"We could not place '{city}' on our map — this does NOT mean there "
-                         "is no store. Call find_showrooms again with the CITY it is in "
-                         f"added (e.g. '{city}, Mumbai' for a Mumbai area), or ask for their "
-                         "area pincode. Never tell them there is no store near them.")}
+        out = {"resolved": False, "unknown_place": True,
+               "note": (f"We could not place '{city}' on our map — this does NOT mean there "
+                        "is no store. Call find_showrooms again with the CITY it is in "
+                        f"added (e.g. '{city}, Mumbai' for a Mumbai area), or ask for their "
+                        "area pincode. Never tell them there is no store near them.")}
+        if net:
+            out["network"] = net_lines
+            out["note"] += (" If it still can't be placed, don't ask again — " + net_note)
+        return out
     if r is None:
-        label = {"doors": "Durian Doors",
-                 "fhc": "Durian Full Home Customisation"}.get(vert, "a Durian")
         place = city or (f"pincode {pincode}" if pincode else "that location")
         # Client-flagged "opening soon" location → tell the customer it's coming
         # and pass their details to the team as a note. No enquiry/deal until the
@@ -879,12 +898,31 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
         register = (f" Once they share their phone, call register_enquiry (line "
                     f"'{vert}', city: {city or 'their city'}) so our team takes it "
                     "forward — that needs no store there." if vert in ("doors", "fhc") else "")
-        return {"resolved": False, "serviceable": False,
-                "note": (f"No {label} showroom near {place}. This is a normal answer "
-                         "— do NOT escalate. Tell the customer plainly there's none "
-                         "nearby yet, never name another product line's store or invent "
-                         "one, then keep helping: ask their requirement + a phone number "
-                         "for our team." + register + " action: send.")}
+        out = {"resolved": False, "serviceable": False,
+               "note": (f"No {label} showroom near {place}. This is a normal answer "
+                        "— do NOT escalate. Tell the customer plainly there's none "
+                        "nearby yet, never name another product line's store or invent "
+                        "one, then keep helping: ask their requirement + a phone number "
+                        "for our team." + register + " action: send.")}
+        if net:
+            out["network"] = net_lines
+            out["note"] += (f" Also tell them where our {len(net)} {label} stores are "
+                            "(network) in one short line, in case one is reachable.")
+        return out
+    if r.get("ambiguous") and r.get("reason") == "region" and net and len(r["options"]) <= 3:
+        # A few stores of a small network in the place they named ("NCR" → Delhi
+        # Kirti Nagar + Gurugram MG Road): share them all now instead of asking.
+        picks = [store_locator.match_store(vert, o) for o in r["options"]]
+        picks = [p for p in picks if p]
+        if picks:
+            return {"resolved": True, "showroom": " / ".join(p["card_name"] for p in picks),
+                    "city": city or "",
+                    "address_message": "\n\n".join(store_locator.format_card(p) for p in picks),
+                    "next": ("these are ALL our " + label + " stores there — paste EACH "
+                             "card's facts exactly (name, 📍 address, 🕒 timing, 👤 manager, "
+                             "📞 phone, 🗺️ map) in your own single message, then ask what "
+                             "they are looking for and for whichever of full name / contact "
+                             "number we do not hold yet.")}
     if r.get("ambiguous"):
         ask = (_WIDE_PINCODE_ASK if _wide_pincode(r) else
                "several showrooms/studios there — do NOT pick one. List ALL of these "
@@ -929,12 +967,17 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     "resolved=false → no store is near them: say so plainly (do NOT escalate) and "
     "offer to note their details. A city matching several returns `options` — list "
     "them ALL and ask which one is nearest to them. unknown_place → call again "
-    "with the city added, or ask their pincode; never say there is no store.",
+    "with the city added, or ask their pincode; never say there is no store. "
+    "A region (NCR) is a place too — pass it as `city`. No place given yet → "
+    "call it anyway: a line with few stores (Durian Doors) returns its whole "
+    "`network` to list.",
     {"line": {"type": "string", "enum": list(LINES),
               "description": "what the customer is looking for, from THEIR words"},
      "pincode": {"type": "string"}, "city": {"type": "string"}},
     {"resolved": "bool", "showroom": "str", "city": "str",
      "options": "list[str] when a city matches several — list them, ask which is nearest",
+     "network": "list[str] — every store of a small line (Durian Doors); list them all "
+                "and ask which is nearest",
      "address_message": "store facts to paste verbatim; the framing is yours",
      "store_extras": "optional facts (holiday/closed days, parking, store type, "
                      "area, floors, escalator) — mention one ONLY if the customer "

@@ -7153,3 +7153,85 @@ def test_ready_made_rule_on_every_channel_and_account():
     assert "SIZE and FABRIC" in rule and "cannot be changed" in rule
     assert "only selected products come in other colours" in rule
     assert "Full Home Customisation" in rule
+
+
+# --- ISS-784 (chat 17182): Durian Doors has few stores — a store ask with no
+#     usable location gets the list, and "NCR" names Delhi + Gurugram
+
+def _door(id_, city, area, pincode, lat, lon, primary="doors", verticals=("doors",)):
+    return {"id": id_, "name": f"Durian Doors - {city} - {area}",
+            "card_name": f"Doors - {city} - {area}", "verticals": list(verticals),
+            "primary_vertical": primary, "city": city, "location": area,
+            "pincode": pincode, "lat": lat, "lon": lon, "address": f"{area}, {city}",
+            "phone": "+91 98765 43210", "timing": "11 AM - 8 PM", "manager": "Store Manager"}
+
+
+_DOOR_STORES = [
+    _door("door-kirti", "Delhi", "Kirti Nagar", "110015", 28.64, 77.13),
+    _door("door-ggn", "Gurugram", "MG Road", "122002", 28.48, 77.10),
+    _door("door-gor", "Mumbai", "Goregaon", "400063", 19.17, 72.85),
+    _door("door-lko", "Lucknow", "Vibhuti Khand", "226010", 26.84, 81.01),
+    # a furniture showroom in Delhi that also services doors — never the doors answer
+    _door("furn-kirti", "Delhi", "Furniture Kirti Nagar", "110015", 28.64, 77.13,
+          primary="furniture", verticals=("furniture", "doors")),
+    _door("furn-jpr", "Jaipur", "Furniture Malviya Nagar", "302017", 26.85, 75.80,
+          primary="furniture", verticals=("furniture",)),
+]
+
+
+def _doors(monkeypatch):
+    sl = _wide(monkeypatch, _DOOR_STORES)
+    monkeypatch.setattr(sl, "upcoming", lambda *a, **k: None)
+    monkeypatch.setattr(sa.config, "STORE_LOCATOR_ENABLED", True)
+    return sl, sa.SKILLS["find_showrooms"]["handler"]
+
+
+def test_ncr_names_the_delhi_and_gurugram_doors_stores(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    for asked in ("NCR", "any location in NCR", "Delhi NCR", "delhi-ncr"):
+        r = find({"vertical": "doors"}, line="doors", city=asked)
+        assert r["resolved"] and "options" not in r, asked
+        assert "Doors - Delhi - Kirti Nagar" in r["address_message"], asked
+        assert "Doors - Gurugram - MG Road" in r["address_message"], asked
+        assert "Furniture Kirti Nagar" not in r["address_message"]
+        assert "paste EACH" in r["next"]
+    assert sl.knows_place("NCR")
+    res = sl.resolve("doors", city="NCR")
+    assert res["ambiguous"] and res["reason"] == "region"
+    assert res["options"] == ["Doors - Delhi - Kirti Nagar", "Doors - Gurugram - MG Road"]
+
+
+def test_doors_store_ask_without_a_location_lists_the_network(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    r = find({"vertical": "doors"}, line="doors")
+    assert r["resolved"] and len(r["network"]) == 4
+    assert "Doors - Delhi - Kirti Nagar (Delhi)" in r["network"]
+    assert "Do NOT ask for their pincode first" in r["note"]
+    assert "No Durian Doors showroom" not in r["note"]
+    # a city with no doors store: say so, and give the network too
+    r = find({"vertical": "doors"}, line="doors", city="Jaipur")
+    assert r["serviceable"] is False and len(r["network"]) == 4
+    # a place we cannot put on the map: retry with its city, else the network
+    r = find({"vertical": "doors"}, line="doors", city="Some Colony")
+    assert r["unknown_place"] and len(r["network"]) == 4 and "don't ask again" in r["note"]
+    # a large network (furniture here has 1 own store → small; make it large)
+    monkeypatch.setattr(sl, "SMALL_NETWORK_MAX", 0)
+    r = find({"vertical": "doors"}, line="doors")
+    assert r == {"resolved": False, "need_location": True, "note": r["note"]}
+    assert "Never say there is no store" in r["note"]
+
+
+def test_one_doors_store_in_a_city_is_still_shared_directly(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    r = find({"vertical": "doors"}, line="doors", city="Kirti Nagar")
+    assert r["resolved"] and r["showroom"] == "Doors - Delhi - Kirti Nagar"
+    assert "📍" in r["address_message"]
+
+
+def test_indore_doors_store_is_placed_in_indore():
+    import json
+    from pathlib import Path
+    reg = json.loads((Path(sa.__file__).parent / "data" / "store_registry.json").read_text())
+    items = reg if isinstance(reg, list) else reg["stores"]
+    ind = next(s for s in items if s["id"] == "indore")
+    assert 22 < ind["lat"] < 23.5 and 75 < ind["lon"] < 76.5   # was a copy of Goregaon's
