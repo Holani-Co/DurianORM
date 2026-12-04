@@ -3868,6 +3868,31 @@ _COMMENT_PRICE_LINE = ("Thank you for your interest! Please DM us and we'll shar
                        "the price and details with you.")
 
 
+# A short comment / message that is a real ask even though it reads as nothing:
+# "PP", "Pp??", "Prij" (price), "Address", "Location", a city name where we have
+# a store ("Mumbai"). The understand step called these "unclear" and, after
+# ISS-638, comments it can't read get no reply — so "PP" on a sofa post was
+# silenced (ISS-776, conv 17084; also 16113, 16372, 16010, 16534, 16671).
+_SHORT_ASK_RE = re.compile(
+    r"\b(p\s*\.?\s*p|pri[cjsz]e?s?|prijs|praice|rates?|costs?|mrp|kimat|keemat|qeemat|"
+    r"kitn[ae]\w*|address|addr|location|store|showroom|shop|branch|outlet|where|"
+    r"kaha\w*|dm|details?|info|catalog\w*|catalogue|contact|number)\b", re.I)
+
+
+def is_short_ask(text: str) -> bool:
+    """A few words that ask for a price, a store / address, contact or details,
+    or name a city we have a store in. Never left unanswered as "unclear"."""
+    t = _EMOJI_RE.sub("", text or "").strip()
+    if not t or len(t.split()) > 6:
+        return False
+    if is_price_shorthand(t) or _SHORT_ASK_RE.search(t):
+        return True
+    try:
+        return store_locator.knows_place(t)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def is_price_shorthand(text: str) -> bool:
     t = _EMOJI_RE.sub("", (text or "").strip()).strip(" ?!.\n\t")
     return bool(t) and bool(_PRICE_SHORTHAND_RE.match(t))
@@ -5000,7 +5025,10 @@ kind — exactly one of:
 products, prices, photos, EMI, offers, store locations, catalogues, \
 customisation, visits, delivery areas — AND every reply to a question Durian \
 asked in the chat (a name, number, pincode, city, yes/no, a product choice), \
-however short.
+however short. Very short asks count too, above all as comments on a post: \
+"PP", "pp pls", "Pp??", "rate?", "prij" (= price please), "address", "location" \
+(= where is your store), a bare city name like "Mumbai" (= your store there), \
+"details", "dm".
 - order_or_complaint: an existing order, delivery, installation, assembly \
 help or an assembly video, fitting or using a product they own, repair or \
 service, refund, warranty, or a complaint about Durian. A question about a \
@@ -5432,6 +5460,9 @@ async def _handle_locked(conv, conv_id, channel, surface,
             # "unclear" path so a customer is never silenced by a misread.
             if understood.get("kind") == "gibberish" and (new_media or _could_be_real(raw)):
                 understood["kind"] = "unclear"
+            # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776).
+            if understood.get("kind") in ("unclear", "gibberish") and is_short_ask(raw):
+                understood["kind"] = "durian_enquiry"
             print(f"[agent] conv {conv_id} understood as {understood.get('kind')} "
                   f"({understood.get('language')})")
             recent = _replied_recently(all_messages, replied_before)
