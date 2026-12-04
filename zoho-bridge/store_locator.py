@@ -89,11 +89,60 @@ def _match_place(candidates: list, place: str, vert: str) -> list:
     return [s for s in hits if s.get("primary_vertical") == vert] or hits
 
 
+# Regions customers name that span several cities (ISS-784, conv 17182:
+# "Kindly share your any location in NCR" could not be placed, so the agent
+# asked for a city again instead of naming the Delhi and Gurugram doors stores).
+# Each region → the city words its stores carry (after _PLACE_ALIASES), main
+# city first — results are listed in this order (Delhi before Gurugram).
+_REGIONS = (
+    (re.compile(r"\b(?:delhi[\s-]*ncr|ncr|national\s+capital\s+region)\b", re.I),
+     ("delhi", "gurugram", "noida", "ghaziabad", "faridabad")),
+)
+
+
+def _region_words(place) -> tuple:
+    for pat, words in _REGIONS:
+        if pat.search(str(place or "")):
+            return words
+    return ()
+
+
+def _match_region(candidates: list, place: str, vert: str) -> list:
+    """Stores of this vertical in every city of the region `place` names
+    (dedicated-vertical stores preferred, main city first), [] when it names no
+    region."""
+    order = _region_words(place)
+    if not order:
+        return []
+
+    def rank(s):
+        words = _place_words(s.get("city"))
+        return min((i for i, w in enumerate(order) if w in words), default=len(order))
+    hits = sorted((s for s in candidates if _place_words(s.get("city")) & set(order)), key=rank)
+    return [s for s in hits if s.get("primary_vertical") == vert] or hits
+
+
 def knows_place(place: str) -> bool:
     """The place names at least one Durian store's city or area, of ANY line —
     so "no store of this line there" is a real answer. False for a locality we
     cannot place at all ("Kandivali West")."""
-    return bool(_match_place(_stores(), place, ""))
+    return bool(_region_words(place)) or bool(_match_place(_stores(), place, ""))
+
+
+# A product line with this few stores of its own is answered with its whole
+# network when the customer gives no usable location (ISS-784: Durian Doors has
+# 8 stores — "where is your location?" deserves the list, not a pincode ask).
+SMALL_NETWORK_MAX = 10
+
+
+def network(vertical: str) -> list:
+    """The line's own stores (primary vertical), as results, when it is a small
+    network (≤ SMALL_NETWORK_MAX); [] for a large one."""
+    vert = (vertical or "").strip().lower()
+    own = [s for s in _stores() if s.get("primary_vertical") == vert]
+    if not own or len(own) > SMALL_NETWORK_MAX:
+        return []
+    return [_result(s, None) for s in sorted(own, key=lambda s: (s.get("city") or "", s["name"]))]
 
 
 def match_store(vertical: str, text: str) -> dict | None:
@@ -431,7 +480,9 @@ def resolve(vertical: str, pincode=None, city: str = None,
     # A place the customer NAMED — a locality ("Goregaon") or a city. When it pins
     # exactly ONE store it is their explicit ask this turn, so it wins even over a
     # pincode (which may be a stale one carried in their profile).
-    place_hits = _match_place(candidates, city, vert) if city.strip() else []
+    region = bool(_region_words(city))
+    place_hits = ((_match_region(candidates, city, vert) if region
+                   else _match_place(candidates, city, vert)) if city.strip() else [])
     if len(place_hits) == 1:
         return _result(place_hits[0], None)
 
@@ -456,7 +507,8 @@ def resolve(vertical: str, pincode=None, city: str = None,
         # to the place they named, so a stale pincode never masks it.
 
     if len(place_hits) > 1:                   # e.g. "Mumbai" → ask for a pincode
-        return {"ambiguous": True, "vertical": vert, "reason": "city",
+        return {"ambiguous": True, "vertical": vert,
+                "reason": "region" if region else "city",
                 "options": [m.get("card_name") or m["name"] for m in place_hits]}
     return None
 
