@@ -1,10 +1,19 @@
 class Api::V1::Accounts::WhatsappConsentsController < Api::V1::Accounts::BaseController
   before_action :check_authorization
 
+  PER_PAGE = 25
+
+  # One contact's history (the bridge's consent check) stays a plain array. The
+  # dashboard list is paged: the account holds 70k+ consents, and rendering all of
+  # them timed out (rack-timeout 15s → "Internal Server Error" on the campaigns page).
   def index
-    @whatsapp_consents = Current.account.whatsapp_consents.includes(:contact, :inbox).latest_first
-    @whatsapp_consents = @whatsapp_consents.where(inbox_id: params[:inbox_id]) if params[:inbox_id].present?
-    @whatsapp_consents = @whatsapp_consents.where(contact_id: params[:contact_id]) if params[:contact_id].present?
+    @whatsapp_consents = consents_scope
+    return @whatsapp_consents = @whatsapp_consents.where(contact_id: params[:contact_id]) if params[:contact_id].present?
+
+    @consents_count = @whatsapp_consents.count
+    @current_page = [params[:page].to_i, 1].max
+    @whatsapp_consents = @whatsapp_consents.offset((@current_page - 1) * PER_PAGE).limit(PER_PAGE)
+    render :paged
   end
 
   def create
@@ -35,6 +44,11 @@ class Api::V1::Accounts::WhatsappConsentsController < Api::V1::Accounts::BaseCon
   end
 
   private
+
+  def consents_scope
+    scope = Current.account.whatsapp_consents.includes(:contact, :inbox).latest_first
+    params[:inbox_id].present? ? scope.where(inbox_id: params[:inbox_id]) : scope
+  end
 
   def import_validation_error(inbox)
     return 'Select a WhatsApp inbox' unless inbox.channel_type == 'Channel::Whatsapp'
