@@ -37,7 +37,7 @@ const [showWhatsAppConsentDialog, toggleWhatsAppConsentDialog] = useToggle();
 const uiFlags = useMapGetter('campaigns/getUIFlags');
 const templateUIFlags = useMapGetter('whatsappTemplates/getUIFlags');
 const whatsappTemplates = useMapGetter('whatsappTemplates/getTemplates');
-const whatsappConsents = useMapGetter('whatsappConsents/getConsents');
+const whatsappConsentsMeta = useMapGetter('whatsappConsents/getMeta');
 const isFetchingCampaigns = computed(() => uiFlags.value.isFetching);
 
 const confirmDeleteCampaignDialogRef = ref(null);
@@ -65,7 +65,7 @@ const tabs = computed(() => [
   {
     key: 'consents',
     label: t('CAMPAIGN.WHATSAPP.TABS.CONSENTS'),
-    count: whatsappConsents.value.length,
+    count: whatsappConsentsMeta.value.count,
   },
 ]);
 
