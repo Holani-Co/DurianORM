@@ -1327,6 +1327,18 @@ _DEALERSHIP_RE = re.compile(
 _WHOLESALE_RE = re.compile(
     r"\b(?:wholesal\w*|b2b|bulk\s+(?:order|supply|requirement|purchase|quantit|buy)\w*)",
     re.I)
+# Someone who wants Durian products to SELL in their own shop / showroom is a
+# dealer, even when they say "wholesale" (ISS-172, conv 17092: "planning to start
+# a furniture showroom… do you supply wholesale to retailer showrooms" was read
+# as a bulk order and its deal went to the nearest showroom). Bulk = buying for
+# their own project (hotel, office, builder, institution).
+_SUPPLY_RE = re.compile(r"\b(?:wholesal\w*|suppl(?:y|ies|ier)\w*|stock\w*|resell\w*|"
+                        r"distribut\w*|b2b)\b", re.I)
+_RETAIL_CONTEXT_RE = re.compile(
+    r"\b(?:retailers?|retail\s+(?:shop|store|showroom|outlet)s?|"
+    r"(?:open|opening|start|starting|launch\w*|set\s*up|setting\s*up|planning)\s+(?:to\s+(?:open|start)\s+)?"
+    r"(?:a\s+|an\s+|my\s+|our\s+|new\s+)?(?:furniture\s+|door\s+)?(?:showroom|store|shop|outlet)s?|"
+    r"(?:my|our)\s+(?:own\s+)?(?:furniture\s+)?(?:showroom|shop|store|outlet)s?)\b", re.I)
 _BUSINESS_LEADS = ("dealer", "bulk")
 _BUSINESS_LABEL = {"dealer": "dealership / franchise", "bulk": "wholesale / bulk"}
 
@@ -1337,15 +1349,31 @@ def _business_lead(ctx, lead: str = "") -> str:
     this engagement — else "". Only explicit asks count: "who is your dealer in
     Surat?" is a buyer looking for a store."""
     lead = str(lead or "").strip().lower()
-    if lead in _BUSINESS_LEADS:
-        return lead
     blob = "\n".join(m.get("content") or ""
                      for m in _engagement_incoming(ctx.get("all_messages") or []))
-    if _DEALERSHIP_RE.search(blob):
+    if lead == "dealer" or _DEALERSHIP_RE.search(blob) or _sells_on(blob):
         return "dealer"
+    if lead in _BUSINESS_LEADS:
+        return lead
     if _WHOLESALE_RE.search(blob):
         return "bulk"
     return ""
+
+
+def _sells_on(text: str) -> bool:
+    """A retailer (or someone opening their own showroom) asking for supply —
+    they want to resell Durian products: a dealership lead."""
+    return bool(_SUPPLY_RE.search(text or "") and _RETAIL_CONTEXT_RE.search(text or ""))
+
+
+def _franchise_desk() -> dict:
+    """The franchise / dealership desk (routing rules crm_owner_routing_franchise):
+    owner of every dealership deal except doors."""
+    try:
+        import classifier
+        return dict((classifier._ROUTING_RULES or {}).get("crm_owner_routing_franchise") or {})
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _business_next(lead: str) -> str:
@@ -1354,6 +1382,37 @@ def _business_next(lead: str) -> str:
             "list or share any store, showroom, studio, address, timing or store "
             f"manager. Now call escalate_to_human with category {lead} — it hands the "
             "chat to that team and writes the customer's message for you.")
+
+
+async def _register_franchise(ctx, line: str, deals: dict, phone: str, city: str,
+                              pincode: str, showroom: str) -> dict:
+    """Register a furniture / FHC dealership enquiry as a franchise_dealership
+    deal: the deal core gives it to the franchise desk (Ram Sai Doli), never the
+    nearest showroom (ISS-172: D-550224 → Worli, D-566421 → Kanpur showroom)."""
+    conv_id, ca = ctx["conv_id"], ctx["conv"].setdefault("custom_attributes", {})
+    if line in deals:
+        return {"registered": True, "deal_created": False, "already_registered": True,
+                "business_lead": "dealer", "next": _business_next("dealer")}
+    phone = await _record_enquiry_phone(ctx, phone) or \
+        ((ctx["profile"].get("identity") or {}).get("phone") or {}).get("value") or \
+        ca.get("retail_customer_phone") or ""
+    place = city or (f"Pincode {pincode}" if pincode else showroom)
+    details = {"phone": phone, "city": place, "pincode": pincode or None,
+               "name": ca.get("enquiry_customer_name") or None,
+               "captured_at": profile_mod._iso(profile_mod.now())}
+    attrs = {"phase2_category": "franchise_dealership", "retail_customer_phone": phone,
+             "retail_deal_owner": None, "deal_customer_details": details}
+    ca.update({k: v for k, v in attrs.items() if v is not None})
+    ca.pop("retail_deal_owner", None)
+    await chatwoot.merge_custom_attributes(conv_id, attrs)
+    try:
+        await chatwoot.add_label(conv_id, "deal-ready")
+    except Exception:
+        pass
+    created = bool(config.SOCIAL_AGENT_AUTO_DEAL and _deal_creator) and \
+        await _create_deal_or_defer(ctx, line)
+    return {"registered": True, "category": "franchise_dealership", "deal_created": created,
+            "business_lead": "dealer", "next": _business_next("dealer")}
 
 
 async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
@@ -1788,8 +1847,10 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
     "different location it asks you to have them choose one — the same way. "
     "A pincode or city we only know from their profile (an earlier chat) is "
     "proposed back to them first (the result says so), then call again with "
-    "confirm=true. A dealership / franchise / distributorship ask is lead=dealer "
-    "and a wholesale / B2B / bulk supply ask is lead=bulk: our business team "
+    "confirm=true. A dealership / franchise / distributorship ask — or a retailer "
+    "or someone opening their own showroom who wants our products to SELL, even "
+    "if they say 'wholesale' — is lead=dealer; buying in bulk for their own "
+    "project (hotel, office, builder) is lead=bulk: our business team "
     "handles those, never a store, so no store or studio is named. Never tell "
     "the customer an enquiry is registered until the result says deal_created "
     "or registered.",
@@ -1808,8 +1869,9 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
                      "description": "a few words on what they want, if they said"},
      "lead": {"type": "string", "enum": ["customer", *_BUSINESS_LEADS],
               "description": "dealer = they want a dealership / franchise / "
-                             "distributorship; bulk = wholesale / B2B / bulk "
-                             "supply; else customer"},
+                             "distributorship, or Durian products to resell in "
+                             "their own shop / showroom; bulk = buying in bulk "
+                             "for their own project; else customer"},
      "confirm": {"type": "boolean",
                  "description": "true ONLY after the customer confirmed a location "
                                 "(one of two showrooms, or a city we knew from records)"}},
@@ -1882,6 +1944,11 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
     except Exception:
         pass
     requirement = re.sub(r"\s+", " ", str(requirement or "")).strip()[:300]
+
+    if business == "dealer" and line != "doors":
+        # A dealership is the franchise desk's, never a store's (ISS-172). Door
+        # dealerships stay with the door team (ISS-688).
+        return await _register_franchise(ctx, line, deals, phone, city, pincode, showroom)
 
     if line == "furniture":
         res = await _sk_route_to_showroom(ctx, pincode=pincode, city=city, showroom=showroom,
@@ -4776,8 +4843,10 @@ project orders: a lead like any buyer, so CAPTURE it before any handoff. Ask \
 in ONE line for whichever of full name / contact number / city-or-pincode we \
 don't hold, then call register_enquiry with line={vertical} (this account's \
 line; another line only if that is what they ask for), lead=dealer for a \
-dealership / franchise or lead=bulk for wholesale / bulk supply, and \
-requirement = a few words ("wholesale supply for a new showroom in Kanpur"). \
+dealership / franchise or a retailer / new showroom wanting our products to \
+sell (even if they say "wholesale"), lead=bulk for buying in bulk for their \
+own project (hotel, office, builder), and requirement = a few words \
+("supply for a new furniture showroom in Kanpur"). \
 Only once it is registered, escalate_to_human (category bulk, or dealer for a \
 dealership / franchise). Never say it is being forwarded before it is \
 registered. Our business team handles these, never a store: never name or \
@@ -5930,8 +5999,11 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "label": "Routed", "detail": f"{category} → team '{team}'"})
         routed = bool(team) or bool(ctx.get("keep_team")) or bool(fwd.get("forwarded"))
         lang = reply_language(understood) if surface != "comment" else "english"
+        desk_email = (_franchise_desk().get("owner_email") or "") \
+            if category == "dealer" and route_vertical != "doors" else ""
         line = (esc.get("customer_message") or "") if ctx.get("keep_team") else \
             _job_hr_line(hr.get("recipient"), lang) if hr.get("forwarded") else \
+            _franchise_line(desk_email, lang) if desk_email and surface != "comment" else \
             localize_line(_handoff_line(category, surface, routed,
                                         esc.get("customer_message") or ""), lang)
         if line and tk.get("number"):
@@ -6357,6 +6429,22 @@ async def _route_handoff(conv_id, category: str, vertical: str) -> str:
     except Exception as e:
         print(f"[agent] handoff routing to {name!r} failed for conv {conv_id}: {e}")
     return ""
+
+
+def _franchise_line(email: str, lang: str = "english") -> str:
+    """A dealership / franchise lead's line: registered with the franchise team,
+    and the address to write to (ISS-172: the client asked for the franchise
+    desk's email in the acknowledgement)."""
+    if lang == "hinglish":
+        return ("Dhanyavaad — aapki dealership / franchise enquiry hamari franchise team ke "
+                f"paas register ho gayi hai, aur woh jaldi hi aapse sampark karenge. Aap {email} "
+                "par bhi email kar sakte hain.")
+    if lang == "hindi":
+        return ("धन्यवाद — आपकी डीलरशिप / फ्रैंचाइज़ी पूछताछ हमारी फ्रैंचाइज़ी टीम के पास दर्ज हो गई "
+                f"है, और वे जल्द ही आपसे संपर्क करेंगे। आप {email} पर ईमेल भी कर सकते हैं।")
+    return ("Thank you — your dealership / franchise enquiry is registered with our "
+            f"franchise team, and they'll be in touch with you shortly. You can also "
+            f"email them at {email}.")
 
 
 def _job_hr_line(hr_email: str, lang: str = "english") -> str:
