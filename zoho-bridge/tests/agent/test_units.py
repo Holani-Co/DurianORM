@@ -7265,3 +7265,90 @@ def test_pp_comment_reaches_the_agent_and_junk_stays_silent(monkeypatch):
         silent = res.get("handled") == "out_of_scope_silent" or \
             res.get("reason") == "low_value_comment"          # "5" never reaches the gate
         assert silent and res != "agent", junk
+
+
+# --- ISS-172 came back (chat 17092, D-566421): a retailer opening a showroom
+#     asked for wholesale supply → read as bulk, deal on the nearest showroom.
+#     Dealerships (furniture / FHC) belong to the franchise desk (Ram Sai Doli).
+
+_SHOWROOM_SUPPLY = ["Hello, I have a 5000 sq ft space in the main furniture market and I am "
+                    "planning to start a furniture showroom. Do you deal in wholesale furniture "
+                    "and supply products to retailer showrooms in Pune?", "Ravi Kumar 9876543210"]
+
+
+def test_a_retailer_asking_for_supply_is_a_dealership():
+    assert sa._business_lead(_lead_ctx(_SHOWROOM_SUPPLY)) == "dealer"
+    assert sa._business_lead(_lead_ctx(_SHOWROOM_SUPPLY), "bulk") == "dealer"   # model said bulk
+    assert sa._business_lead(_lead_ctx(["we want to stock your sofas in our shop"])) == "dealer"
+    # buying in bulk for their own project stays bulk
+    assert sa._business_lead(_lead_ctx(["need 200 chairs wholesale for our hotel project"])) == "bulk"
+    assert sa._business_lead(_lead_ctx(["need wholesale supply of doors"])) == "bulk"
+    # a buyer furnishing their own shop is not a business lead
+    assert sa._business_lead(_lead_ctx(["I need a sofa for my shop"])) == ""
+
+
+def _franchise_deal_attrs(fake):
+    merged = {}
+    for m in fake.merged:
+        merged.update(m)
+    return merged
+
+
+def test_furniture_dealership_deal_goes_to_the_franchise_desk(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = _front_ctx(_SHOWROOM_SUPPLY, contact="Ravi Kumar")
+    r = asyncio.run(reg(ctx, line="furniture", name="Ravi Kumar", name_confirmed=True,
+                        phone="9876543210", city="Pune", lead="bulk"))
+    assert r["deal_created"] is True and r["business_lead"] == "dealer"
+    assert r["category"] == "franchise_dealership" and len(deals) == 1
+    attrs = _franchise_deal_attrs(fake)
+    assert attrs["phase2_category"] == "franchise_dealership"
+    assert attrs.get("retail_deal_owner") is None          # never a showroom owner
+    assert attrs["deal_customer_details"]["city"] == "Pune"
+    assert "showroom" not in r and "store_card" not in r
+
+
+def test_fhc_dealership_goes_to_the_franchise_desk_but_doors_stay_with_the_door_team(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(["I want a Durian interiors franchise in Pune", "Ravi Kumar 9876543210"],
+                          contact="Ravi Kumar"), vertical="fhc")
+    r = asyncio.run(reg(ctx, line="fhc", name="Ravi Kumar", name_confirmed=True,
+                        phone="9876543210", city="Pune"))
+    assert r["category"] == "franchise_dealership" and r["deal_created"] is True
+    fake, deals, _ = _front_setup(monkeypatch)
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        city="Surat", pincode="395009"))
+    assert _franchise_deal_attrs(fake)["phase2_category"] == "doors_veneer_plywood"
+
+
+def test_franchise_desk_is_ram_sai_and_the_reply_names_its_email():
+    import yaml
+    from pathlib import Path
+    rules = yaml.safe_load((Path(sa.__file__).parent / "routing_rules.yaml").read_text())
+    desk = rules["crm_owner_routing_franchise"]
+    assert desk["owner_email"] == "ram.sai@durian.in" and desk["owner_id"] == "3608871000604984039"
+    line = sa._franchise_line("ram.sai@durian.in")
+    assert "franchise team" in line and "ram.sai@durian.in" in line
+    assert "ram.sai@durian.in" in sa._franchise_line("ram.sai@durian.in", "hinglish")
+    assert "ram.sai@durian.in" in sa._franchise_line("ram.sai@durian.in", "hindi")
+
+
+def test_dealership_handover_line_names_the_franchise_email(monkeypatch):
+    monkeypatch.setattr(sa, "_franchise_desk", lambda: {"owner_email": "franchise.desk@example.com"})
+    res, cw = _scripted_turn(
+        monkeypatch, [("escalate_to_human", {"category": "dealer", "reason": "franchise"})],
+        surface="", latest="I want a Durian furniture franchise",
+        conv_extra={"custom_attributes": {"crm_deal_id": "D1", "enquiry_line": "furniture"}})
+    assert any("franchise.desk@example.com" in m["content"] and "franchise team" in m["content"]
+               for m in cw.public), cw.public
+    # a door dealership keeps the door team's generic line
+    res, cw = _scripted_turn(
+        monkeypatch, [("escalate_to_human", {"category": "dealer", "reason": "door dealer"})],
+        surface="", latest="I want a door dealership", inbox_name="duriandoor",
+        conv_extra={"custom_attributes": {"crm_deal_id": "D1", "enquiry_line": "doors"}})
+    assert not any("franchise.desk@example.com" in m["content"] for m in cw.public)
