@@ -1,16 +1,19 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useMapGetter } from 'dashboard/composables/store';
+import { useMapGetter, useStore } from 'dashboard/composables/store';
 
 import Select from 'dashboard/components-next/select/Select.vue';
 import Spinner from 'dashboard/components-next/spinner/Spinner.vue';
+import PaginationFooter from 'dashboard/components-next/pagination/PaginationFooter.vue';
 
 const { t } = useI18n();
+const store = useStore();
 const consents = useMapGetter('whatsappConsents/getConsents');
 const uiFlags = useMapGetter('whatsappConsents/getUIFlags');
+const meta = useMapGetter('whatsappConsents/getMeta');
 const inboxes = useMapGetter('inboxes/getWhatsAppInboxes');
-const selectedInboxId = ref('');
+const selectedInboxId = ref(meta.value.inboxId || '');
 
 const inboxOptions = computed(() => [
   { value: '', label: t('CAMPAIGN.WHATSAPP.CONSENTS.ALL_INBOXES') },
@@ -18,12 +21,16 @@ const inboxOptions = computed(() => [
     .filter(inbox => inbox.provider === 'whatsapp_cloud')
     .map(inbox => ({ value: inbox.id, label: inbox.name })),
 ]);
-const visibleConsents = computed(() => {
-  if (!selectedInboxId.value) return consents.value;
-  return consents.value.filter(
-    consent => consent.inbox_id === Number(selectedInboxId.value)
-  );
-});
+// Filtering and paging happen on the server (70k+ consents).
+const visibleConsents = computed(() => consents.value);
+watch(selectedInboxId, inboxId =>
+  store.dispatch('whatsappConsents/get', { page: 1, inboxId })
+);
+const changePage = page =>
+  store.dispatch('whatsappConsents/get', {
+    page,
+    inboxId: selectedInboxId.value,
+  });
 
 const statusLabel = status =>
   status === 'OPTED_IN'
@@ -83,5 +90,12 @@ const statusLabel = status =>
         </span>
       </div>
     </div>
+    <PaginationFooter
+      v-if="meta.count > meta.perPage"
+      :current-page="meta.currentPage"
+      :total-items="meta.count"
+      :items-per-page="meta.perPage"
+      @update:current-page="changePage"
+    />
   </div>
 </template>

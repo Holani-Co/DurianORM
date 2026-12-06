@@ -2,6 +2,14 @@ class Whatsapp::CampaignMediaService
   class Error < StandardError; end
 
   MAX_FILE_SIZE = 16.megabytes
+  # Meta's own per-type limits for WhatsApp Cloud API media. A file over them is
+  # refused at upload ("File too large") — check first and say it plainly
+  # (a 6.4 MB PNG invite surfaced as "Internal Server Error", 5 Dec 2026).
+  MAX_SIZES = {
+    'image' => 5.megabytes,
+    'video' => 16.megabytes,
+    'document' => 100.megabytes
+  }.freeze
   CONTENT_TYPES = {
     'image' => %w[image/jpeg image/png],
     'video' => %w[video/mp4],
@@ -19,6 +27,10 @@ class Whatsapp::CampaignMediaService
   def upload_to!(channel)
     validate!
     @media_id = channel.upload_media(@blob)
+  rescue Error
+    raise
+  rescue StandardError => e
+    raise Error, meta_upload_message(e.message)
   end
 
   def apply(template_params)
@@ -53,10 +65,40 @@ class Whatsapp::CampaignMediaService
     return if @blob.nil?
 
     raise Error, media_mismatch_message unless valid_content_type?
-    raise Error, 'Campaign media must be smaller than 16 MB' if @blob.byte_size > MAX_FILE_SIZE
+    raise Error, too_large_message if @blob.byte_size > max_size
+  end
+
+  def self.human_size(bytes)
+    "#{(bytes.to_f / 1.megabyte).round(1)} MB"
   end
 
   private
+
+  def max_size
+    MAX_SIZES.fetch(media_format, MAX_FILE_SIZE)
+  end
+
+  def too_large_message
+    hint = media_format == 'image' ? ' Save it as a JPG or compress it, then upload it again.' : ' Compress it, then upload it again.'
+    "WhatsApp only accepts #{media_format}s up to #{self.class.human_size(max_size)} — this one is " \
+      "#{self.class.human_size(@blob.byte_size)}.#{hint}"
+  end
+
+  # Meta's reason, not a raw JSON dump: "File too large: …" → a plain sentence.
+  def meta_upload_message(raw)
+    error = meta_error(raw)
+    reason = error.dig('error_data', 'details').presence || error['message'].presence || raw.to_s
+    return too_large_message if reason.to_s.match?(/too large/i) && @blob.present?
+
+    "WhatsApp did not accept this file: #{reason}"
+  end
+
+  def meta_error(raw)
+    json = raw.to_s[raw.to_s.index('{').to_i..]
+    JSON.parse(json.to_s)['error'] || {}
+  rescue JSON::ParserError, TypeError
+    {}
+  end
 
   # A WhatsApp template's header type (IMAGE/VIDEO/DOCUMENT) is fixed at approval,
   # so an image template can't carry a video and vice-versa. Reject up front with a

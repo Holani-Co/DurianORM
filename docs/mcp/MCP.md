@@ -606,7 +606,7 @@ account.
 | `preview_campaign_audience` | Preview a campaign's audience | POST `{v1}/campaigns/preview_audience` | Admin | How many contacts a WhatsApp campaign audience would reach and how many would be skipped, without creating anything. |
 | `list_whatsapp_templates` | List WhatsApp templates | GET `{v1}/whatsapp_templates` | Admin | The WhatsApp message templates, optionally for one inbox: name, language, category, body and approval status. |
 | `get_whatsapp_template` | Show a WhatsApp template | GET `{v1}/whatsapp_templates/:id` | Admin | One WhatsApp message template. |
-| `list_whatsapp_consents` | List WhatsApp consents | GET `{v1}/whatsapp_consents` | Admin | The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox. |
+| `list_whatsapp_consents` | List WhatsApp consents | GET `{v1}/whatsapp_consents` | Admin | The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox, 25 per page (`page`, `inbox_id`; `contact_id` gives one contact's full history). |
 
 #### Zoho, the bridge and its settings
 

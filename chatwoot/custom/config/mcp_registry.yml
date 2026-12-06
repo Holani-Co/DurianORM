@@ -714,8 +714,12 @@ read:
     action: api/v1/accounts/whatsapp_consents#index
     route: GET /api/v1/accounts/:account_id/whatsapp_consents
     title: "List WhatsApp consents"
-    description: "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox. Administrators only."
+    description: "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox, newest first, 25 per page (meta.count is the total); with contact_id, that contact's full history. Administrators only."
     who: admin
+    args:
+      - {name: page, in: query, type: "integer", description: "Page number, from 1."}
+      - {name: inbox_id, in: query, type: "integer", description: "Only this WhatsApp inbox."}
+      - {name: contact_id, in: query, type: "integer", description: "Only this contact (returns their whole history, not paged)."}
   - name: list_contact_crm_deals
     action: api/v1/accounts/integrations/zoho_bridge#contact_deals
     route: POST /api/v1/accounts/:account_id/integrations/zoho_bridge/contact_deals
