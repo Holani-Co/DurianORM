@@ -7352,3 +7352,93 @@ def test_dealership_handover_line_names_the_franchise_email(monkeypatch):
         surface="", latest="I want a door dealership", inbox_name="duriandoor",
         conv_extra={"custom_attributes": {"crm_deal_id": "D1", "enquiry_line": "doors"}})
     assert not any("franchise.desk@example.com" in m["content"] for m in cw.public)
+
+
+# --- ISS-816: the WOFX franchise expo invite's "I'll Visit the Expo" button gets
+#     Durian's own reply — no AI answer, and no automatic deal for that chat.
+
+def test_expo_button_is_matched_by_its_label():
+    import campaign_buttons as cb
+    for tap in ("I'll Visit the Expo", "I’ll visit the expo", "  i'll  visit the expo. "):
+        spec = cb.match(tap)
+        assert spec and spec["reply"].startswith("Great! We look forward to meeting you at WOFX."), tap
+        assert spec["reply"].endswith("See you there!") and spec["label"] == "franchise-expo-visit"
+    for other in ("I'll visit the store", "expo", "", None, "Connect with Durian"):
+        assert cb.match(other) is None, other
+
+
+def test_extra_buttons_come_from_the_environment(monkeypatch):
+    import campaign_buttons as cb
+    monkeypatch.setenv("CAMPAIGN_BUTTON_REPLIES",
+                       '{"Not exploring this anymore": {"reply": "Thank you for letting us know."}}')
+    assert cb.match("Not exploring this anymore")["reply"] == "Thank you for letting us know."
+    assert cb.match("I'll Visit the Expo")                         # defaults kept
+    monkeypatch.setenv("CAMPAIGN_BUTTON_REPLIES", "not json")
+    assert cb.match("I'll Visit the Expo") and cb.match("Not exploring this anymore") is None
+
+
+def test_answered_button_blocks_automatic_deals_for_a_while():
+    from datetime import date
+    import campaign_buttons as cb
+    until = cb.no_deal_until({"no_deal_days": 30}, date(2026, 12, 7))
+    assert until == "2027-01-06"
+    assert cb.deals_blocked({"no_new_deal_until": until}, date(2026, 12, 20))
+    assert not cb.deals_blocked({"no_new_deal_until": until}, date(2027, 1, 7))
+    assert not cb.deals_blocked({}, date(2026, 12, 20))
+
+
+def test_agent_never_opens_a_deal_for_a_campaign_button_chat(monkeypatch):
+    import asyncio
+    called = []
+
+    async def creator(*a, **k):
+        called.append(1)
+        return {"deal_id": "D1", "created": True}
+    monkeypatch.setattr(sa, "_deal_creator", creator)
+    ctx = {"conv_id": 5, "conv": {"custom_attributes": {"no_new_deal_until": "2999-01-01"}}}
+    assert asyncio.run(sa._create_deal_or_defer(ctx, "fhc")) is False and called == []
+
+
+def test_expo_button_tap_gets_the_fixed_reply_not_the_agent(monkeypatch):
+    import asyncio
+    import main
+
+    class _CW:
+        def __init__(self):
+            self.sent, self.attrs, self.labels, self.notes = [], [], [], []
+
+        async def send_outgoing_message(self, conv_id, content, **kw):
+            self.sent.append(content)
+            return {"id": 1}
+
+        async def merge_custom_attributes(self, conv_id, attrs):
+            self.attrs.append(attrs)
+
+        async def add_label(self, conv_id, label):
+            self.labels.append(label)
+
+        async def post_private_note(self, conv_id, content):
+            self.notes.append(content)
+
+    fake = _CW()
+    monkeypatch.setattr(main, "chatwoot", fake)
+
+    async def no(*a, **k):
+        return None
+
+    async def agent(*a, **k):
+        raise AssertionError("the AI must not answer a configured button")
+    monkeypatch.setattr(main, "_maybe_tag_whatsapp_campaign", no)
+    monkeypatch.setattr(main, "_maybe_post_ad_note", no)
+    monkeypatch.setattr(main, "_social_channel_for", lambda *a: "whatsapp")
+    monkeypatch.setattr(main, "_is_info_routing_inbox", lambda inbox: False)
+    monkeypatch.setattr(main, "_is_silent_inbox", lambda inbox: False)
+    monkeypatch.setattr(main.social_agent, "maybe_handle_debounced", agent)
+    data = {"event": "message_created", "message_type": "incoming", "id": 9,
+            "content": "I'll Visit the Expo", "sender": {"type": "contact"},
+            "inbox": {"id": 29, "channel_type": "Channel::Whatsapp"},
+            "conversation": {"id": 8425, "inbox_id": 29, "custom_attributes": {}}}
+    out = asyncio.run(main.handle_message_created(data))
+    assert out == {"handled": "campaign_button_reply", "button": "I'll Visit the Expo"}
+    assert fake.sent[0].startswith("Great! We look forward to meeting you at WOFX.")
+    assert fake.labels == ["franchise-expo-visit"] and fake.attrs[0]["no_new_deal_until"]

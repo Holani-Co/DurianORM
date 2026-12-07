@@ -46,6 +46,7 @@ import snapmint
 import social_store_templates
 import store_link_followup
 import store_locator
+import campaign_buttons
 import website_search
 import zoho_crm
 
@@ -3670,6 +3671,12 @@ async def _create_deal_or_defer(ctx, line: str = "") -> bool:
     FHC register_enquiry path (home-studio owner resolved by category + city)."""
     conv = ctx["conv"]
     ca = conv.setdefault("custom_attributes", {})
+    if campaign_buttons.deals_blocked(ca):
+        # A campaign lead who answered a franchise / expo button is already in
+        # Zoho — no automatic deal (ISS-816). The Create Deal button still works.
+        print(f"[agent] conv {ctx['conv_id']}: no deal — campaign lead "
+              f"(until {ca.get('no_new_deal_until')})")
+        return False
     deals = _deal_lines(ca)
     line = _norm_line(line) or _CATEGORY_LINE.get(str(ca.get("phase2_category") or ""),
                                                   "furniture")
