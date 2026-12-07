@@ -1002,6 +1002,10 @@ async def _surface_ticket_in_chatwoot(
     # Permanent marker so every ticket-raising conversation is filterable — the
     # ORM Overview report's "Tickets raised" tile drills into this label.
     await _label_conversation(conv_id, ZOHO_TICKET_LABEL)
+    # A ticket now exists: stop waiting for complaint details (the team raised
+    # it by hand, or via the dedup decision panel), so no second ticket later.
+    if conv_id:
+        await _end_complaint_wait(conv_id, f"ticket raised ({source})")
 
 
 # ── Ticket dedup: pause auto-create when contact has open ticket ──────────
@@ -1483,6 +1487,16 @@ async def _post_category_decision(conv_id: int, category_result: dict,
         ]
         if pending.get("sector_reason"):
             lines.append(f"_{pending['sector_reason']}_")
+    elif category_result.get("failed") or not suggested:
+        # The classifier itself failed (AI down / bad answer): there is no
+        # guess to confirm (ISS-796 showed "Best guess: **** (0% confident)").
+        lines = [
+            "⚠️ **The AI couldn't read this email — choose the category**",
+            "",
+            "The email classifier did not answer (AI service error), so nothing "
+            "has been sent or forwarded yet. Pick the category in the panel and "
+            "it will be routed as usual.",
+        ]
     else:
         lines = [
             "🤔 **Low-confidence classification — needs your confirmation**",
@@ -3546,6 +3560,50 @@ Regards,
 Team Durian"""
 
 
+_COMPLAINT_ASK_ITEMS = {
+    "order id": "Your order ID (online orders) or invoice/bill number (store purchases)",
+    "phone": "The phone number the order was registered with",
+    "reason": "A brief description of the issue",
+}
+
+
+def _complaint_fallback_ask(name: str, missing: list) -> str:
+    """The fixed ask (used when the AI is down), listing ONLY what is missing.
+    (ISS-796: it always asked for all three, including the description the
+    customer had already written.)"""
+    if len(missing) == len(_COMPLAINT_ASK_ITEMS):
+        return _COMPLAINT_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    items = "\n".join(f"{i}. {_COMPLAINT_ASK_ITEMS[m]}" for i, m in enumerate(missing, 1))
+    return (f"Dear {name},\n\nThank you for registering your complaint, and we're truly "
+            "sorry for the trouble.\n\nSo we can escalate this to the right team quickly, "
+            f"could you please share:\n{items}\n\nAs soon as we have "
+            f"{'these' if len(missing) > 1 else 'this'}, we'll raise it with our support "
+            "team right away.\n\nRegards,\nTeam Durian")
+
+
+def _complaint_text_reason(text: str) -> str:
+    """When the AI is down: the customer's own words as the complaint reason,
+    if they wrote more than a line ("mirror found broken in a sealed pack").
+    A bare greeting or "very bad service" stays empty and is asked for."""
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    return flat[:140] if len(re.findall(r"[A-Za-z]{2,}", flat)) >= 12 else ""
+
+
+async def _end_complaint_wait(conv_id: int, why: str) -> None:
+    """The team raised the ticket or forwarded the complaint themselves: stop
+    waiting for complaint details, so a later customer reply does not forward
+    it again and raise a SECOND ticket (ISS-796, conv 17375)."""
+    try:
+        attrs = (await chatwoot.get_conversation(conv_id)).get("custom_attributes") or {}
+        if not attrs.get("pending_complaint_details"):
+            return
+        await chatwoot.merge_custom_attributes(conv_id, {"pending_complaint_details": None})
+        await chatwoot.remove_label(conv_id, COMPLAINT_DETAILS_NEEDED_LABEL)
+        print(f"[complaint-gate] conv {conv_id}: wait ended ({why})")
+    except Exception as e:
+        print(f"[complaint-gate] conv {conv_id}: could not end the wait ({why}): {e}")
+
+
 async def _complaint_gate_llm(customer_name: str, text: str,
                               have_phone: bool) -> dict:
     """One LLM call for the complaint gate: judge whether the message states a
@@ -3608,7 +3666,7 @@ async def _complaint_gate_llm(customer_name: str, text: str,
                 "ask_reply": (parsed.get("ask_reply") or "").strip()}
     except Exception as e:
         print(f"[complaint-gate] LLM gate failed: {e}")
-        return {"reason": "", "order_ref": "", "ask_reply": ""}
+        return {"reason": "", "order_ref": "", "ask_reply": "", "failed": True}
 
 
 async def _run_complaint_details_gate(conv_id: int, sender_name: str,
@@ -3628,7 +3686,10 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
     name = _resolve_customer_name(sender_name, sender_email)
 
     gate = await _complaint_gate_llm(name, text, have_phone)
-    reason = gate.get("reason") or ""
+    ai_failed = bool(gate.get("failed"))
+    # AI down: the customer's own description is the reason (ISS-796 — a clear
+    # "mirror cracked in a sealed pack" email was treated as having none).
+    reason = gate.get("reason") or (_complaint_text_reason(body) if ai_failed else "")
     have_reason = bool(reason)
     # Order reference: prefer the keyword/D#-matched regex value; otherwise
     # accept the bare order id / invoice-bill number the LLM pulled from the
@@ -3653,9 +3714,10 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
         return ["🎫 Complaint details complete (order id + phone + reason) — "
                 "forwarding + ticketing."], True
 
-    missing = ", ".join(x for x in ("order id" if not have_order else "",
-                                    "phone" if not have_phone else "",
-                                    "reason" if not have_reason else "") if x)
+    missing_list = [x for x in ("order id" if not have_order else "",
+                                "phone" if not have_phone else "",
+                                "reason" if not have_reason else "") if x]
+    missing = ", ".join(missing_list)
     if attempt >= config.COMPLAINT_DETAILS_MAX_ASKS:
         # Never lose a complaint: proceed with whatever we have, flagged partial.
         await chatwoot.merge_custom_attributes(conv_id, {
@@ -3664,7 +3726,16 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
         return [f"🎫 Complaint details ({missing}) still missing after {attempt} "
                 f"ask(s) — forwarding + ticketing anyway."], True
 
-    ask = gate.get("ask_reply") or _COMPLAINT_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    if ai_failed:
+        # A person must look whenever the AI could not read the complaint.
+        await _flag_agent_needed(conv_id, "email")
+        if attempt >= 1:
+            # Repeating the fixed ask would only send the same email again;
+            # stay waiting (a later reply still goes through the gate).
+            print(f"[complaint-gate] conv {conv_id}: AI unavailable — not repeating the ask for {missing}")
+            return [f"🎫 Complaint details ({missing}) still missing and the AI could not read "
+                    f"the reply — the ask was NOT sent again; flagged for the team."], False
+    ask = gate.get("ask_reply") or _complaint_fallback_ask(name, missing_list)
     await chatwoot.merge_custom_attributes(conv_id, {
         "pending_complaint_details": {"attempts": attempt + 1, "asked_at": _now_iso()}})
     if sender_email:
@@ -9469,6 +9540,7 @@ async def chatwoot_forward_email(request: Request):
             + " — full trail included.")
     except Exception:
         pass
+    await _end_complaint_wait(int(conv_id), "forwarded by the team")
 
     return {"ok": True, "to": to_emails, "cc": cc_emails}
 
