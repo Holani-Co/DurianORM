@@ -8,16 +8,12 @@ class Reports::GoogleReviewsCsv
 
   # One full calendar month (the monthly email, and a month picked on the
   # Reviews page) keeps the client's agreed one-month layout. Any other range
-  # (e.g. Apr–Nov) is titled with its real dates and adds a Reviews column per
-  # month plus the period's average rating — it used to reuse the one-month
-  # layout and was headed "Month of April" for an April–November download.
+  # (e.g. Apr–Nov) uses the client's month-wise tracker layout: one row per
+  # store (COCO then FOFO) and, for every month, the store's Google rating and
+  # total number of reviews at the end of that month. (A range used to reuse
+  # the one-month layout, headed "Month of April" for an April–November file.)
   def generate
-    CSV.generate do |csv|
-      Reports::GoogleReviewStores::TYPES.each_with_index do |type, index|
-        csv << [] if index.positive?
-        single_month? ? month_block(csv, type) : range_block(csv, type)
-      end
-    end
+    single_month? ? month_report : month_wise_report
   end
 
   private
@@ -28,29 +24,75 @@ class Reports::GoogleReviewsCsv
     since == since.beginning_of_month && till == since.end_of_month
   end
 
-  def month_block(csv, type)
-    csv << ["#{type} - Google Reviews Month of #{since.strftime('%B - %Y')}"]
-    csv << ['Type', 'Showroom', 'Ratings', 'Reviews', 'Grand Total']
-    Reports::GoogleReviewStores.for_type(type).each do |store|
-      stat = stats[store[:label]]
-      csv << [type, store[:name], stat&.average_rating, counts[store[:label]], stat&.total_review_count]
+  def month_report
+    CSV.generate do |csv|
+      Reports::GoogleReviewStores::TYPES.each_with_index do |type, index|
+        csv << [] if index.positive?
+        csv << ["#{type} - Google Reviews Month of #{since.strftime('%B - %Y')}"]
+        csv << ['Type', 'Showroom', 'Ratings', 'Reviews', 'Grand Total']
+        Reports::GoogleReviewStores.for_type(type).each do |store|
+          stat = stats[store[:label]]
+          csv << [type, store[:name], stat&.average_rating, counts[store[:label]], stat&.total_review_count]
+        end
+      end
     end
   end
 
-  def range_block(csv, type)
-    csv << ["#{type} - Google Reviews #{since.strftime('%-d %b %Y')} to #{till.strftime('%-d %b %Y')}"]
-    csv << ['Type', 'Showroom', 'Google Rating (all-time)', 'Avg Rating (this period)',
-            *months.map { |m| m.strftime('%b %Y') }, 'Reviews (this period)', 'Google Total (all-time)']
-    Reports::GoogleReviewStores.for_type(type).each do |store|
-      label = store[:label]
-      stat = stats[label]
-      csv << [type, store[:name], stat&.average_rating, period_average(label),
-              *months.map { |m| by_month[[label, m]] }, counts[label], stat&.total_review_count]
+  def month_wise_report
+    CSV.generate do |csv|
+      csv << ['COCO/FOFO', 'Store', *month_ends.flat_map { |day| [day.strftime("%b'%y"), nil] }]
+      csv << [nil, nil, *month_ends.flat_map { ['Google Ratings', 'No. of reviews'] }]
+      Reports::GoogleReviewStores::TYPES.reverse_each do |type|
+        Reports::GoogleReviewStores.for_type(type).each do |store|
+          csv << [type, store[:name], *month_ends.flat_map { |day| standing(store[:label], day) }]
+        end
+      end
     end
   end
 
-  def months
-    @months ||= (since.beginning_of_month..till).map(&:beginning_of_month).uniq
+  # The last day of each month in the range; the current month ends today.
+  def month_ends
+    @month_ends ||= (since.beginning_of_month..till).map(&:end_of_month).uniq.map { |day| [day, Date.current].min }
+  end
+
+  # Google's rating and review total for a store as they stood at the end of a
+  # day. Google gives only today's figures (google_review_store_stats), so an
+  # earlier month is worked back from them by taking out the reviews posted
+  # after it — every review since May 2026 is held here.
+  def standing(label, day)
+    stat = stats[label]
+    return [nil, nil] if stat.nil? || stat.total_review_count.to_i.zero? || stat.average_rating.nil?
+
+    later = reviews_by_store[label].select { |review| review[:on] > day }
+    total = stat.total_review_count - later.size
+    return [nil, nil] unless total.positive?
+
+    [rating_before(stat, later, total), total]
+  end
+
+  def rating_before(stat, later_reviews, total)
+    star_sum = (stat.average_rating * stat.total_review_count) - later_reviews.sum { |review| review[:stars] }
+    (star_sum / total).round(1).clamp(1, 5)
+  end
+
+  # Every dated review, by store. Review dates come from Google; they are parsed
+  # in Ruby so one malformed legacy value cannot abort the whole report.
+  def reviews_by_store
+    @reviews_by_store ||= Hash.new { |hash, key| hash[key] = [] }.tap do |by_store|
+      conversations.find_each do |conversation|
+        attrs = conversation.additional_attributes || {}
+        posted_on = safe_time(attrs['review_created_at'])&.to_date
+        next if posted_on.nil?
+
+        by_store[store_label(attrs['location'])] << { on: posted_on, stars: attrs['stars'].to_i.clamp(0, 5) }
+      end
+    end
+  end
+
+  def counts
+    @counts ||= Hash.new(0).merge(
+      reviews_by_store.transform_values { |reviews| reviews.count { |review| review[:on].between?(since, till) } }
+    )
   end
 
   def conversations
@@ -60,44 +102,6 @@ class Reports::GoogleReviewsCsv
 
   def stats
     @stats ||= account.google_review_store_stats.index_by(&:store_label)
-  end
-
-  def counts
-    tally
-    @counts
-  end
-
-  def by_month
-    tally
-    @by_month
-  end
-
-  def period_average(label)
-    tally
-    stars = @stars[label]
-    stars.present? ? (stars.sum.to_f / stars.size).round(1) : nil
-  end
-
-  # Review dates come from Google. Parse in Ruby so one malformed legacy value
-  # cannot abort the whole report through a database cast.
-  def tally
-    return if defined?(@counts)
-
-    @counts = Hash.new(0)
-    @by_month = Hash.new(0)
-    @stars = Hash.new { |hash, key| hash[key] = [] }
-    conversations.find_each { |conversation| count_review(conversation.additional_attributes || {}) }
-  end
-
-  def count_review(attrs)
-    posted_on = safe_time(attrs['review_created_at'])&.to_date
-    return unless posted_on&.between?(since, till)
-
-    label = store_label(attrs['location'])
-    @counts[label] += 1
-    @by_month[[label, posted_on.beginning_of_month]] += 1
-    stars = attrs['stars'].to_i
-    @stars[label] << stars if stars.between?(1, 5)
   end
 
   def store_label(location)
