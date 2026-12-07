@@ -2905,6 +2905,29 @@ We'll take it forward as soon as we receive these.
 Regards,
 Team Durian"""
 
+# One detail missing: ask for that one only. (ISS-799: the fallback always asked
+# for both, so a customer whose phone was in his signature was asked for it.)
+_DEAL_DETAILS_FALLBACK_ASK_ONE = """Dear {customer_name},
+
+Thank you for your interest in Durian.
+
+To register your enquiry and connect you with the right team, could you please share {detail}?
+
+We'll take it forward as soon as we receive it.
+
+Regards,
+Team Durian"""
+
+
+def _deal_details_fallback_ask(name: str, have_phone: bool, have_city: bool) -> str:
+    if have_phone and not have_city:
+        return _DEAL_DETAILS_FALLBACK_ASK_ONE.format(
+            customer_name=name, detail="the city you are in")
+    if have_city and not have_phone:
+        return _DEAL_DETAILS_FALLBACK_ASK_ONE.format(
+            customer_name=name, detail="a phone number we can reach you on")
+    return _DEAL_DETAILS_FALLBACK_ASK.format(customer_name=name)
+
 # Sent (auto) once BOTH phone + city are in hand — the enquiry is registered and
 # the agent can create the deal. Kept simple/fixed (the "not template" rule was
 # for the ASK; this confirmation isn't asking for anything).
@@ -2957,7 +2980,8 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
     none), and — when phone and/or city is still missing — draft a warm reply
     asking for the missing detail(s) plus their requirement. Returns
     {"city": str, "ask_reply": str}; ask_reply is "" when nothing is missing.
-    Best-effort — returns empties on any failure so the flow never breaks."""
+    Best-effort — returns empties on any failure so the flow never breaks, with
+    "failed": True so the gate knows the AI did not read the message."""
     from llm_client import client
     schema = {
         "name": "deal_details_gate", "strict": True,
@@ -2972,8 +2996,10 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
         "/ door enquiry.\n"
         "Return two fields:\n"
         "1. city — the city or town the customer EXPLICITLY mentions as theirs "
-        "(delivery/location/where they are). Empty string if they did not "
-        "clearly state a city. Never guess from area codes or names.\n"
+        "(delivery/location/where they are). A city in their email signature "
+        "or postal address counts (\"MG Road, Gurgaon, Haryana\" → Gurgaon). "
+        "Empty string if they did not clearly state a city. Never guess from "
+        "area codes or names.\n"
         "2. ask_reply — to register the enquiry we REQUIRE the customer's phone "
         "number AND city. 'Already have phone' below tells you if the phone is "
         "present. If the phone is missing OR the city is empty, write a short, "
@@ -2998,7 +3024,7 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
                 "ask_reply": (parsed.get("ask_reply") or "").strip()}
     except Exception as e:
         print(f"[deal-gate] LLM gate failed: {e}")
-        return {"city": "", "ask_reply": ""}
+        return {"city": "", "ask_reply": "", "failed": True}
 
 
 async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: str,
@@ -3038,7 +3064,10 @@ async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: s
             # CUSTOMER is; owner-routing handles which store services it.
             resolved = pincode_resolver.resolve(pin, "furniture")
             city = (resolved or {}).get("store") or f"Pincode {pin}"
-    city = city or prior.get("city") or ""
+    # A plain lookup of our store cities (signature/address included), so the
+    # city is still found when the AI is down (ISS-799: "Gurgaon, Haryana" in
+    # the signature, asked for the city twice during the 4 Dec OpenAI outage).
+    city = city or store_locator.find_city(text) or prior.get("city") or ""
     have_city = bool(city)
 
     if have_phone and have_city:
@@ -3072,7 +3101,20 @@ async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: s
         await _flag_agent_needed(conv_id, channel)
         print(f"[deal-gate] conv {conv_id}: ask cap ({attempt}) — leaving to agent")
         return [f"📝 Deal details ({missing}) still missing after {attempt} ask(s) — left to the team."]
-    ask = gate.get("ask_reply") or _DEAL_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    if gate.get("failed") and attempt >= 1:
+        # The AI could not read the customer's reply, so the fixed ask would
+        # just repeat the one already sent (ISS-799). Hand the chat to the team;
+        # pending_deal_details stays so a later reply still goes through the gate.
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "pending_deal_details": {"attempts": attempt, "asked_at": prior.get("asked_at"),
+                                     "category": category, "channel": channel,
+                                     "phone": phone or None, "city": city or None,
+                                     "pincode": pincode or None}})
+        await _flag_agent_needed(conv_id, channel)
+        print(f"[deal-gate] conv {conv_id}: AI unavailable — not repeating the ask for {missing}")
+        return [f"📝 Deal details ({missing}) still missing and the AI could not read the "
+                f"reply — the ask was NOT sent again; left to the team."]
+    ask = gate.get("ask_reply") or _deal_details_fallback_ask(name, have_phone, have_city)
     # `channel` rides in pending_deal_details so the reply resumes on the same
     # channel (the reply webhook only knows the conversation, not how we reached
     # them). phone/city carry the detail(s) already gathered so the next reply
@@ -9653,6 +9695,7 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
                 r_city = (await _deal_details_gate_llm(name, recover_text, True)).get("city") or ""
             except Exception as e:
                 print(f"[crm] deal-details recover city failed for conv {conv_id}: {e}")
+            r_city = r_city or store_locator.find_city(recover_text)
         if r_phones and r_city:
             _captured = {"phone": r_phones[0], "city": r_city,
                          "captured_at": _now_iso(), "recovered": True}
@@ -9893,6 +9936,9 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
     deal_id = str(deal.get("id") or "")
     try:
         deal_attrs = {"crm_deal_id": deal_id, "crm_deal_url": zoho_crm.deal_url(deal_id),
+                      # A deal exists — the details gate stops asking (the agent
+                      # may create it while the bot is still waiting, ISS-799).
+                      "pending_deal_details": None,
                       # The stage the deal was created at, so it's visible on the
                       # conversation immediately; the daily sweep keeps it current.
                       "crm_deal_stage": deal_stage or config.ZOHO_CRM_DEAL_DEFAULT_STAGE}

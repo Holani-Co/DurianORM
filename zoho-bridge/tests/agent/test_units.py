@@ -2097,6 +2097,102 @@ def test_deal_gate_asks_when_city_still_missing_and_stores_phone(monkeypatch):
     assert not any(m.get("deal_customer_details") for m in merges)   # not captured yet
 
 
+# --- ISS-799: city from the signature, no repeat ask when the AI is down -----
+
+def _gate_env(monkeypatch, llm_result, phones):
+    import main
+    calls = {"merges": [], "sent": [], "flagged": 0}
+
+    class _CW:
+        async def merge_custom_attributes(self, cid, attrs):
+            calls["merges"].append(attrs)
+
+        async def remove_label(self, cid, label):
+            pass
+
+    async def _llm(name, text, have_phone):
+        return dict(llm_result)
+
+    async def _send(cid, channel, email, text):
+        calls["sent"].append(text)
+
+    async def _flag(cid, channel):
+        calls["flagged"] += 1
+
+    async def _noop(*a, **k):
+        pass
+    monkeypatch.setattr(main, "chatwoot", _CW())
+    monkeypatch.setattr(main, "_extract_phones", lambda text, cap=3: list(phones))
+    monkeypatch.setattr(main, "_deal_details_gate_llm", _llm)
+    monkeypatch.setattr(main, "_retail_send", _send)
+    monkeypatch.setattr(main, "_flag_agent_needed", _flag)
+    monkeypatch.setattr(main, "_label_conversation", _noop)
+    monkeypatch.setattr(main, "_maybe_auto_create_deal", _noop)
+    monkeypatch.setattr(main, "_EMAIL_CUSTOMER_ACK_ENABLED", True)
+    monkeypatch.setattr(main.config, "DEAL_DETAILS_MAX_ASKS", 5)
+    return calls
+
+
+_SIGNATURE = ("We need office furniture for a full building.\nRegards,\nRavi Kumar\n"
+              "Office 12, Tower B, MG Road, Gurgaon, Haryana\nMobile: +91 98765 43210")
+
+
+def test_find_city_reads_signature_address():
+    import store_locator
+    assert store_locator.find_city(_SIGNATURE) == "Gurugram"
+    assert store_locator.find_city("Based in Chhatrapati Sambhajinagar") == "Chhatrapati Sambhajinagar"
+    assert store_locator.find_city("Regards, Anand Sharma") == ""   # a name, not Anand (Gujarat)
+    assert store_locator.find_city("we need 40 chairs") == ""
+
+
+def test_deal_gate_finds_signature_city_when_ai_down(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, ["9876543210"])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Office furniture", _SIGNATURE,
+        "project_bulk_order", attempt=0, channel="email"))
+    captured = next((m["deal_customer_details"] for m in calls["merges"]
+                     if m.get("deal_customer_details")), None)
+    assert captured == {**captured, "phone": "9876543210", "city": "Gurugram"}
+    assert not any("could you please share" in t for t in calls["sent"])   # no ask, only the ack
+
+
+def test_deal_gate_fallback_asks_only_the_missing_detail(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, ["9876543210"])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Office furniture", "Please call me.",
+        "project_bulk_order", attempt=0, channel="email"))
+    assert len(calls["sent"]) == 1
+    assert "city" in calls["sent"][0] and "phone number" not in calls["sent"][0]
+
+
+def test_deal_gate_does_not_repeat_ask_when_ai_down(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, [])
+    audit = asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Re: Office furniture", "Call me at the earliest.",
+        "project_bulk_order", attempt=1, channel="email",
+        prior={"phone": "9876543210", "city": None, "asked_at": "2026-12-04T07:03:12+00:00"}))
+    assert calls["sent"] == [] and calls["flagged"] == 1
+    pending = next(m["pending_deal_details"] for m in calls["merges"] if "pending_deal_details" in m)
+    assert pending["attempts"] == 1 and pending["phone"] == "9876543210"   # still waiting, not re-counted
+    assert any("not sent again" in line.lower() for line in audit)
+
+
+def test_deal_gate_still_reasks_when_ai_works(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "Which city are you in?"}, [])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Re: Office furniture", "Thanks.",
+        "project_bulk_order", attempt=1, channel="email", prior={"phone": "9876543210"}))
+    assert calls["sent"] == ["Which city are you in?"] and calls["flagged"] == 0
+
+
 # --- Ticket-decision card only for ticket-worthy categories -------------------
 
 def test_ticket_card_only_for_ticket_worthy_category(monkeypatch):

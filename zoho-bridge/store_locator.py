@@ -129,6 +129,40 @@ def knows_place(place: str) -> bool:
     return bool(_region_words(place)) or bool(_match_place(_stores(), place, ""))
 
 
+# Store cities that are also everyday words or first names — a signature
+# "Anand Kumar" must not read as Anand (Gujarat). Ghitorni is a Delhi locality.
+_CITY_NOT_FROM_TEXT = {"anand", "ghitorni"}
+
+
+def _city_keys() -> dict:
+    """{(word, ...): display} for every store city, words after _PLACE_ALIASES
+    (Gurgaon and Gurugram are one city, shown as Gurugram)."""
+    out = {}
+    for s in _stores():
+        words = tuple(_PLACE_ALIASES.get(w, w)
+                      for w in re.findall(r"[a-z]+", str(s.get("city") or "").lower()))
+        if words and " ".join(words) not in _CITY_NOT_FROM_TEXT:
+            out[words] = " ".join(w.capitalize() for w in words)
+    return out
+
+
+def find_city(text: str) -> str:
+    """The first Durian store city named anywhere in `text` (a signature or
+    postal address included), "" when none. A plain lookup, no AI — so the
+    deal-details gate still has the customer's city when the AI is down
+    (ISS-799, conv 17335: a Gurgaon office address in the signature and
+    the customer was asked for their city twice)."""
+    words = [_PLACE_ALIASES.get(w, w) for w in re.findall(r"[a-z]+", str(text or "").lower())]
+    keys = _city_keys()
+    longest = max((len(k) for k in keys), default=0)
+    for i in range(len(words)):
+        for n in range(longest, 0, -1):
+            hit = keys.get(tuple(words[i:i + n]))
+            if hit:
+                return hit
+    return ""
+
+
 # A product line with this few stores of its own is answered with its whole
 # network when the customer gives no usable location (ISS-784: Durian Doors has
 # 8 stores — "where is your location?" deserves the list, not a pincode ask).
