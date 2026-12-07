@@ -792,14 +792,16 @@ async def classify_email_category(content: str, sender_email: str = "",
     except Exception as e:
         print(f"[classifier:category] ERROR ({type(e).__name__}): {e} — "
               f"falling back to fallback category")
-        return dict(_SAFE_CATEGORY_DEFAULT)
+        # `failed` lets the review card say the AI couldn't read the email,
+        # instead of "Best guess: **** (0% confident)" (ISS-796).
+        return {**_SAFE_CATEGORY_DEFAULT, "failed": True}
 
     try:
         parsed = json.loads(raw or "")
     except Exception as e:
         print(f"[classifier:category] unparseable response "
               f"({type(e).__name__}: {e}); content was {raw!r}")
-        return dict(_SAFE_CATEGORY_DEFAULT)
+        return {**_SAFE_CATEGORY_DEFAULT, "failed": True}
 
     cat        = parsed.get("category") or "fallback"
     confidence = float(parsed.get("confidence") or 0)
