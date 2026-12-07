@@ -58,6 +58,7 @@ import info_routing
 import deal_stage_sync
 import idle_followup
 import store_link_followup
+import campaign_buttons
 import owner_sync
 import review_reply
 import reviews_poller
@@ -168,6 +169,29 @@ async def _maybe_tag_whatsapp_campaign(conv: dict, conv_id: int, text: str,
     return True
 
 
+async def _send_campaign_button_reply(conv_id: int, button: dict) -> dict:
+    """The fixed reply to a campaign button tap (campaign_buttons). The chat is
+    stamped so no automatic deal is opened for it (these leads are already in
+    Zoho) and labelled so the team can see who answered."""
+    await chatwoot.send_outgoing_message(
+        conv_id, button["reply"],
+        content_attributes={"source": "campaign_button_reply", "button": button["button"]})
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "campaign_button": button["button"],
+            "no_new_deal_until": campaign_buttons.no_deal_until(button)})
+        if button.get("label"):
+            await chatwoot.add_label(conv_id, button["label"])
+        await chatwoot.post_private_note(
+            conv_id, f"📣 Campaign button “{button['button']}” — "
+                     f"{button.get('note') or 'fixed reply sent'}. Durian's reply was sent; "
+                     "the AI stays out and no deal is created from this chat.")
+    except Exception as e:  # noqa: BLE001
+        print(f"[campaign] conv {conv_id}: button reply bookkeeping failed ({e})")
+    print(f"[campaign] conv {conv_id}: button reply sent for {button['button']!r}")
+    return {"handled": "campaign_button_reply", "button": button["button"]}
+
+
 async def _capture_whatsapp_campaign_lead(conv: dict, conv_id: int, text: str) -> dict | None:
     """Every campaign lead on an agent-run FHC WhatsApp inbox becomes a CRM deal
     on its FIRST message — leads that never reply again are still captured. The
@@ -188,7 +212,8 @@ async def _capture_whatsapp_campaign_lead(conv: dict, conv_id: int, text: str) -
         print(f"[campaign] conv {conv_id}: could not read conversation ({e}) — no deal")
         return
     ca = full.get("custom_attributes") or {}
-    if ca.get("crm_deal_id") or (ca.get("crm_deals") or {}).get("fhc"):
+    if ca.get("crm_deal_id") or (ca.get("crm_deals") or {}).get("fhc") \
+            or campaign_buttons.deals_blocked(ca):
         return
     sender = (full.get("meta") or {}).get("sender") or {}
     phone = str(sender.get("phone_number") or "")
@@ -4695,6 +4720,11 @@ async def handle_message_created(data: dict) -> dict:
                 return {"handled": "campaign_deal_ack", "deal_id": campaign_deal["deal_id"]}
             except Exception as e:
                 print(f"[campaign] conv {conv_id}: ack failed ({e}) — the agent replies instead")
+        # A campaign template's quick-reply button with a reply Durian wrote
+        # (ISS-816: "I'll Visit the Expo"): send it, tag the chat, no AI, no deal.
+        button = campaign_buttons.match(data.get("content") or "")
+        if button:
+            return await _send_campaign_button_reply(conv_id, button)
 
     # WhatsApp Full Home Customisation flow: a deterministic button-menu bot on
     # the FHC WhatsApp inbox (greet → menu → collect details → deal / store card
