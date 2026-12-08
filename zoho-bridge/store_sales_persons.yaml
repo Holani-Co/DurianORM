@@ -1,0 +1,30 @@
+# Store → the Zoho "Sales Person" to set on its deals (Deals.Sales_Person, a
+# lookup to Zoho's Sales_User list). For stores whose deal OWNER is shared by
+# several stores — the UP dealer's "UP Dealer Showroom" owns Agra, Kanpur,
+# Gorakhpur, Prayagraj, Varanasi, Lucknow ×2 and Raipur — the owner alone does
+# not say who should call, so the salesperson is set here (ISS-654, conv 13813:
+# the Agra deal sat without one until support filled it in by hand).
+#
+# Key = the store's location as the showroom list names it (retail_showrooms.yaml
+# `location`, e.g. 'Agra - Sikandra'); a deal's store matches when its location
+# ends with the key ("Furniture - Agra - Sikandra" matches 'Agra - Sikandra').
+# id = the Sales_User record id; name is for people reading this file.
+#
+# NOT SET until Durian confirms: Varanasi (two Sales_User entries: Rahul Avasti,
+# Abhishek Mishra) and Lucknow - Arjunganj / Lucknow - Indira Nagar (Devesh
+# Tripathi or "Durian Dealer Lucknow").
+'Agra - Sikandra':
+  id: "3608871000001898422"
+  name: AGRA DEALER SHOWROOM - JAYESH TRIPATHI
+'Kanpur - Acharya Nagar':
+  id: "3608871000001898416"
+  name: KANPUR DEALER - MITRESH TRIPATHI
+'Gorakhpur':
+  id: "3608871000022288213"
+  name: GORAKHPUR DEALER - DHEERAJ
+'Prayagraj - Lal Bahadur Shastri Marg':
+  id: "3608871000005570009"
+  name: ALLAHABAD DEALER - DEVENDRA TRIPATHI
+'Raipur - Telibandha':
+  id: "3608871000001898428"
+  name: RAIPUR DEALER SHOWROOM - BHOOPESH TRIPATHI

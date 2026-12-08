@@ -140,6 +140,9 @@ ZOHO_CRM_BUSINESS_VERTICALS_FIELD = os.environ.get(
 # gate); email is the inbox sender's address.
 ZOHO_CRM_MOBILE_FIELD = os.environ.get("ZOHO_CRM_MOBILE_FIELD", "")
 ZOHO_CRM_CITY_FIELD   = os.environ.get("ZOHO_CRM_CITY_FIELD", "")
+# Deals "Sales Person" lookup (Sales_User), set from store_sales_persons.yaml
+# for stores that share one deal owner (ISS-654). Blank = never set.
+ZOHO_CRM_SALES_PERSON_FIELD = os.environ.get("ZOHO_CRM_SALES_PERSON_FIELD", "Sales_Person")
 ZOHO_CRM_EMAIL_FIELD  = os.environ.get("ZOHO_CRM_EMAIL_FIELD", "")
 
 # Blueprint selector for FHC Deals. Zoho does not let its API choose a

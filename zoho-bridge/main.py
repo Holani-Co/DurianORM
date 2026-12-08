@@ -28,9 +28,11 @@ import os
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import httpx
+import yaml
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from langfuse import get_client
 
@@ -9577,22 +9579,51 @@ def _enquiry_source_for(conv) -> str:
 
 async def _create_deal_keeping_campaign_optional(create, extra_fields: dict,
                                                 has_campaign_marker: bool, conv_id):
-    """Create the deal; the Integration Source marker we add (campaign or web
-    chat) must never cost it. If Zoho rejects that field, create the deal again
-    without it (logged)."""
+    """Create the deal; the optional fields we add — the Integration Source
+    marker (campaign or web chat) and the store's Sales Person — must never cost
+    it. If Zoho rejects one of them, create the deal again without it (logged)."""
+    optional = [f for f in ((config.ZOHO_CRM_INTEGRATION_SOURCE_FIELD
+                             if has_campaign_marker else ""),
+                            config.ZOHO_CRM_SALES_PERSON_FIELD)
+                if f and f in extra_fields]
     try:
         return await create(extra_fields)
     except Exception as e:
-        field = config.ZOHO_CRM_INTEGRATION_SOURCE_FIELD
-        if not (has_campaign_marker and field and field in str(e)):
+        rejected = [f for f in optional if f in str(e)]
+        if not rejected:
             raise HTTPException(500, f"CRM create_deal failed: {e}")
-        print(f"[crm] Integration Source marker rejected for conv {conv_id} "
-              f"({e}) — creating the deal without it")
-        extra_fields.pop(field, None)
+        print(f"[crm] optional field(s) {rejected} rejected for conv {conv_id} "
+              f"({e}) — creating the deal without them")
+        for f in rejected:
+            extra_fields.pop(f, None)
         try:
             return await create(extra_fields)
         except Exception as e2:
             raise HTTPException(500, f"CRM create_deal failed: {e2}")
+
+
+_SALES_PERSONS_PATH = Path(__file__).parent / "store_sales_persons.yaml"
+
+
+def _store_sales_person(location: str) -> dict:
+    """{id, name} of the Sales Person for this store (store_sales_persons.yaml),
+    {} when none is set. The store matches when its location ends with the key
+    ("Furniture - Agra - Sikandra" → 'Agra - Sikandra')."""
+    def norm(x):
+        return re.sub(r"[^a-z0-9]+", " ", str(x or "").lower()).strip()
+    loc = norm(location)
+    if not loc:
+        return {}
+    try:
+        table = yaml.safe_load(_SALES_PERSONS_PATH.read_text()) or {}
+    except Exception as e:
+        print(f"[crm] store_sales_persons.yaml unreadable: {e}")
+        return {}
+    for key, person in table.items():
+        k = norm(key)
+        if k and (loc == k or loc.endswith(" " + k)) and (person or {}).get("id"):
+            return {"id": str(person["id"]), "name": str(person.get("name") or "")}
+    return {}
 
 
 def _whatsapp_campaign(conv) -> dict:
@@ -9983,6 +10014,11 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
             deal_phone = _tp[0]
     if config.ZOHO_CRM_MOBILE_FIELD and deal_phone:
         extra_fields.setdefault(config.ZOHO_CRM_MOBILE_FIELD, str(deal_phone))
+    # Stores sharing one deal owner (the UP dealer's showrooms): the store's own
+    # salesperson goes on the deal (ISS-654).
+    sales_person = _store_sales_person(owner.get("location") or "")
+    if config.ZOHO_CRM_SALES_PERSON_FIELD and sales_person:
+        extra_fields.setdefault(config.ZOHO_CRM_SALES_PERSON_FIELD, {"id": sales_person["id"]})
     deal_city = _deal_city(custom, _captured)
     if config.ZOHO_CRM_CITY_FIELD and deal_city:
         extra_fields.setdefault(config.ZOHO_CRM_CITY_FIELD, deal_city)

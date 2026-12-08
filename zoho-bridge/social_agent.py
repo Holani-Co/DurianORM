@@ -3192,6 +3192,32 @@ _NEEDS_DETAILS = {
 _NEEDS_REGISTRATION = {"bulk", "dealer"}
 _DETAILS_ASKED_ATTR = "handoff_details_asked"
 
+# "No call from your store" on an enquiry that already has a deal is a CHASE-UP,
+# not a complaint (ISS-654, conv 13813: it was emailed to customer support and a
+# Zoho complaint ticket raised, while the showroom that owned the deal was never
+# told). It goes to the deal: a note on the Zoho deal + the ORM team flagged.
+_CHASE_UP_RE = re.compile(
+    r"\b(?:no(?:body| one|t a| any)?\s+(?:call|calls|contact\w*|response|reply|callback)"
+    r"|(?:not|never|haven'?t|didn'?t|did not|have not)\s+(?:yet\s+)?(?:got|get|getting|received?)"
+    r"\s+(?:a\s+|any\s+|the\s+|your\s+)?(?:call|callback|response|reply)"
+    r"|(?:not|never|haven'?t|didn'?t|did not|have not)\s+(?:yet\s+)?(?:been\s+)?(?:called|contacted)"
+    r"|(?:haven'?t|have not|not)\s+heard\s+(?:back|from)"
+    r"|when\s+will\s+(?:i|you|someone|anyone|they|your\s+team)\s+(?:get\s+a\s+)?(?:call|contact)"
+    r"|still\s+waiting\s+for\s+(?:a\s+|the\s+|your\s+)?(?:call|callback|response)"
+    r"|kab\s+(?:tak\s+)?(?:call|phone)|call\s+(?:nahi|nhi|nahin)\b|koi\s+call)", re.I)
+# A real problem with a product or an order stays a complaint.
+_CHASE_NOT_RE = re.compile(
+    r"\b(broke\w*|damag\w*|defect\w*|crack\w*|scratch\w*|stain\w*|refund\w*|"
+    r"deliver\w*|install\w*|repair\w*|warranty|replace\w*|order\s*(?:id|no|number)|"
+    r"invoice|rude|misbehav\w*)", re.I)
+
+
+def is_chase_up(text: str) -> bool:
+    """The customer is chasing the call they were promised, nothing more."""
+    t = text or ""
+    return bool(_CHASE_UP_RE.search(t)) and not _CHASE_NOT_RE.search(t)
+
+
 # A complaint needs a stated problem: "we have purchased recliner sofa" alone
 # was escalated as a complaint + emailed to support (conv 13266).
 _PROBLEM_RE = re.compile(
@@ -3361,6 +3387,9 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                 "note": "the online sales team already has this chat — just reply"}
     conv = ctx.get("conv") or {}
     ca = conv.setdefault("custom_attributes", {}) if isinstance(conv, dict) else {}
+    if (category == "complaint" and ctx.get("surface") != "comment" and _deal_lines(ca)
+            and is_chase_up(ctx.get("latest_message") or "")):
+        category = "chase_up"
     if ctx.get("surface") != "comment":
         if category in _NEEDS_REGISTRATION and not _deal_lines(ca):
             return {"escalated": False,
@@ -3783,6 +3812,35 @@ def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=N
         if new or not line.strip():
             out.append(new)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+_PRODUCT_URL_RE = re.compile(r"https?://(?:www\.)?durian\.in/product/[\w\-./%]+", re.I)
+# The customer asks for the link itself → it may go again.
+_LINK_ASK_RE = re.compile(r"\b(link|url|send (?:it )?again|bhej\w*|share (?:it|the) (?:again|link))\b", re.I)
+
+
+def _product_url_key(url: str) -> str:
+    return url.lower().rstrip("/.,);:").split("?")[0].replace("://www.", "://")
+
+
+def drop_repeated_links(reply: str, history: list, latest: str = "") -> str:
+    """The reply without product links already in the chat (sent by us or
+    pasted by the customer), unless the customer asked for the link now
+    (ISS-654: the same Dune link went out five times). The product's name and
+    price stay; only the URL and the ':' or '-' leading into it go."""
+    if _LINK_ASK_RE.search(latest or ""):
+        return reply
+    seen = {_product_url_key(u) for m in history or []
+            if not m.get("private") and m.get("message_type") in (0, 1, "incoming", "outgoing")
+            for u in _PRODUCT_URL_RE.findall(str(m.get("content") or ""))}
+    if not seen:
+        return reply
+
+    def _cut(match):
+        return "" if _product_url_key(match.group(1)) in seen else match.group(0)
+    out = re.sub(r"[ \t]*(?:[:\-–—][ \t]*)?(" + _PRODUCT_URL_RE.pattern + r")",
+                 _cut, reply or "", flags=re.I)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
 def says_something(text: str) -> bool:
@@ -4435,6 +4493,15 @@ def _lang_hint(understood: dict | None) -> str:
 # options"). Client rule: no size or fabric changes; a different colour only on
 # the products that offer one. Every channel and account — it is a fact about
 # the product, not the inbox; made-to-measure interiors are the fhc line.
+# ISS-654 (conv 13813): the same Dune link + price went into five replies in a
+# row — to "Yes", "Little bigger", the customer's own size details, even right
+# after the customer pasted that link himself.
+_NO_REPEAT_LINK_RULE = (
+    "NEVER REPEAT A PRODUCT LINK: once a product's link (or its price) is in "
+    "this chat — sent by you or pasted by the customer — refer to it by name "
+    "('the Dune table') and answer what they actually asked now. Send the link "
+    "again only if they ask for it.")
+
 _READY_MADE_RULE = (
     "READY-MADE FURNITURE IS NOT MADE TO ORDER: Durian's furniture — every "
     "catalogue product (a named sofa, recliner, bed, dining set, chair…) — is "
@@ -4654,6 +4721,8 @@ the {vertical} account). Durian sells premium furniture, doors and modular \
 interiors. Your job: help customers buy, faster — fewest, clearest messages.{fhc_rule}
 
 {_READY_MADE_RULE}
+
+{_NO_REPEAT_LINK_RULE}
 
 YOU HOLD NO PRODUCT KNOWLEDGE. Prices, products, EMI, offers, showrooms, \
 availability — none of it lives in you. Your skills are your only senses; the \
@@ -5760,7 +5829,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
     ctx = {"conv": conv, "conv_id": conv_id, "profile": prof,
            "vertical": vertical, "channel": channel, "surface": surface, "escalate": None,
            "all_messages": all_messages, "incoming_all": incoming_texts,
-           "latest_msg_id": latest_msg_id}
+           "latest_msg_id": latest_msg_id, "latest_message": latest_message}
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
               "label": "Flow",
               "detail": f"Agent mode ({surface or 'dm'}) on {channel} — "
@@ -5993,6 +6062,14 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                          + (" (already raised in this chat)" if tk.get("reused")
                                             else " created") if tk.get("number")
                                          else "possible duplicate — paused for an agent decision")})
+        chase = {}
+        if category == "chase_up":
+            chase = await _chase_up_note(conv_id, conv, channel, latest_message)
+            trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                          "label": "Chase-up, not a complaint",
+                          "detail": ("reminder note on the Zoho deal" if chase.get("noted")
+                                     else "no deal note could be added") +
+                                    " — no ticket, not emailed to support (ISS-654)"})
         # A dealership goes to the team of the line it was registered for (a door
         # dealership → door team, ISS-688), else the account's line.
         route_vertical = vertical
@@ -6009,6 +6086,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
         desk_email = (_franchise_desk().get("owner_email") or "") \
             if category == "dealer" and route_vertical != "doors" else ""
         line = (esc.get("customer_message") or "") if ctx.get("keep_team") else \
+            localize_line(_CHASE_UP_LINES[1 if chase.get("noted") else 0], lang) \
+            if category == "chase_up" else \
             _job_hr_line(hr.get("recipient"), lang) if hr.get("forwarded") else \
             _franchise_line(desk_email, lang) if desk_email and surface != "comment" else \
             localize_line(_handoff_line(category, surface, routed,
@@ -6157,6 +6236,14 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "label": "Re-ask dropped",
                           "detail": "Removed a request for details we already hold; "
                                     f"sent the rest. Draft was: {reply[:300]}"})
+            reply = trimmed
+    if surface != "comment":
+        trimmed = drop_repeated_links(reply, all_messages, latest_message)
+        if trimmed != reply and says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Repeated product link dropped",
+                          "detail": "Removed a product link already in this chat "
+                                    f"(ISS-654). Draft was: {reply[:300]}"})
             reply = trimmed
     # Send or hold is decided by code, from things it can point at (see
     # hold_reason) — never from the model's opinion of its own reply. What the
@@ -6399,6 +6486,12 @@ _DM_HANDOFF_LINES = {
              "they'll be in touch with you shortly."),
 }
 _DM_HANDOFF_LINES["dealer"] = _DM_HANDOFF_LINES["bulk"]
+# Chase-up (ISS-654): (no reminder could be added, reminder added to the deal).
+_CHASE_UP_LINES = (
+    "Sorry for the wait. A member of our team will follow up on your enquiry "
+    "shortly.",
+    "Sorry for the wait. We've sent a reminder to the showroom team handling "
+    "your enquiry, and they'll call you soon.")
 _DM_OTHER_LINE = "Thank you — a member of our team will reply to you here shortly."
 
 _COMMENT_COMPLAINT_LINE = ("We're really sorry to hear this. Please DM us your "
@@ -6419,6 +6512,36 @@ _COMMENT_HANDOFF_LINES = {
 def _handoff_team_name(category: str, vertical: str) -> str:
     teams = {**_HANDOFF_TEAMS, **config.SOCIAL_HANDOFF_TEAMS}
     return teams.get(f"{category}@{vertical}") or teams.get(category) or ""
+
+
+async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
+    """The customer is waiting for the call their registered enquiry promised:
+    a reminder note on each open Zoho deal of this chat (its owner sees it),
+    and a private note for the ORM team. {"noted": bool, "store": str}."""
+    ca = (conv or {}).get("custom_attributes") or {}
+    store = str((ca.get("retail_deal_owner") or {}).get("location") or "")
+    deals = _deal_lines(ca)
+    body = (f"The customer wrote on {channel or 'chat'}: \u201c{(text or '').strip()[:300]}\u201d\n"
+            f"Their enquiry was registered{' with ' + store if store else ''} and they "
+            "are still waiting for a call. Please call them.")
+    noted = []
+    for did in dict.fromkeys(deals.values()):
+        try:
+            await zoho_crm.create_note("Deals", did, "Customer waiting for a call", body)
+            noted.append(did)
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] chase-up note failed on deal {did} (conv {conv_id}): {e}")
+    try:
+        await chatwoot.post_private_note(
+            conv_id, "📞 **Chase-up — the customer is waiting for a call** (not a "
+            "complaint: no ticket, not emailed to support). "
+            + (f"Reminder note added to the Zoho deal{'s' if len(noted) > 1 else ''} "
+               f"({', '.join(noted)}){' — ' + store if store else ''}. "
+               if noted else "Could not add a note to the Zoho deal. ")
+            + "Please make sure the showroom calls them.")
+    except Exception:
+        pass
+    return {"noted": bool(noted), "store": store}
 
 
 async def _route_handoff(conv_id, category: str, vertical: str) -> str:
@@ -6474,6 +6597,15 @@ def _job_hr_line(hr_email: str, lang: str = "english") -> str:
 # match the customer's language — conv 15622 "Aapke yahan job mil jaega" got
 # the English HR line). Keyed by the English line; anything not here stays as is.
 _LINE_TRANSLATIONS = {
+    _CHASE_UP_LINES[0]: (
+        "Intezaar ke liye maafi chahte hain. Hamari team ka koi sadasya jaldi hi aapki "
+        "enquiry par follow up karega.",
+        "इंतज़ार के लिए क्षमा करें। हमारी टीम का कोई सदस्य जल्द ही आपकी पूछताछ पर फ़ॉलो-अप करेगा।"),
+    _CHASE_UP_LINES[1]: (
+        "Intezaar ke liye maafi chahte hain. Humne aapki enquiry dekh rahi showroom team ko "
+        "reminder bhej diya hai, aur woh jaldi hi aapko call karenge.",
+        "इंतज़ार के लिए क्षमा करें। हमने आपकी पूछताछ देख रही शोरूम टीम को रिमाइंडर भेज दिया है, "
+        "और वे जल्द ही आपको कॉल करेंगे।"),
     _DM_HANDOFF_LINES["complaint"][0]: (
         "Humein batane ke liye dhanyavaad. Hamari customer support team jaldi hi aapse sampark karegi.",
         "हमें बताने के लिए धन्यवाद। हमारी कस्टमर सपोर्ट टीम जल्द ही आपसे संपर्क करेगी।"),
