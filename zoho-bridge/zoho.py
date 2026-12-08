@@ -258,6 +258,8 @@ async def create_ticket(payload: dict, priority: str | None = None,
     details_html = ""
     if complaint_details:
         rows = []
+        if complaint_details.get("product"):
+            rows.append(f"<b>Product (item code):</b> {html.escape(str(complaint_details['product']))}")
         if complaint_details.get("order_id"):
             rows.append(f"<b>Order ID:</b> {html.escape(str(complaint_details['order_id']))}")
         if complaint_details.get("phone"):

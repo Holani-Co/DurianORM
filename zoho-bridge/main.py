@@ -37,6 +37,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from langfuse import get_client
 
 import bms
+import item_codes
 import config
 import chatwoot
 import classifier
@@ -381,6 +382,9 @@ async def _start_reviews_poller():
     # Daily Zoho user snapshot — swaps deactivated/deleted deal owners at deal
     # time and lists them in Settings → Routing config (owner_sync.py).
     asyncio.create_task(owner_sync.run_forever())
+    # Durian item codes (Workspaces + main range) from durian.in, daily — so a
+    # code like RICH/37827/HB is read as a product, not an order (ISS-647).
+    asyncio.create_task(item_codes.run_forever())
 
 
 @app.on_event("shutdown")
@@ -2426,11 +2430,21 @@ async def _agent_complaint_ticket(conv_id: int, conv: dict, details: str = "",
             return {**out, "number": str(head.get("number") or ""), "reused": True}
         sender = (conv.get("meta") or {}).get("sender") or {}
         phone = phone or sender.get("phone_number") or ""
+        # The product behind any item code the customer sent (ISS-647).
+        product = ""
+        try:
+            said = "\n".join(str(m.get("content") or "")
+                             for m in await chatwoot.get_conversation_messages(conv_id)
+                             if m.get("message_type") in (0, "incoming"))
+            product = "; ".join(item_codes.describe(h) for h in item_codes.find(f"{said}\n{details}"))
+        except Exception:
+            pass
         _lines, paused, ticket = await _maybe_create_complaint_ticket(
             conv_id, sender.get("name") or "", sender.get("email") or "",
             subject="", body=details or "", sender_phone=phone,
             contact_id=sender.get("id"),
-            details={"phone": phone, "reason": (details or "")[:500]})
+            details={"phone": phone, "reason": (details or "")[:500],
+                     **({"product": product} if product else {})})
     except Exception as e:  # noqa: BLE001
         print(f"[zoho] agent complaint ticket failed for conv {conv_id}: {e}")
         return out
@@ -3638,7 +3652,9 @@ async def _complaint_gate_llm(customer_name: str, text: str,
         "is how the customer identifies their purchase: an order id for online "
         "orders OR an invoice/bill number for offline store purchases. Empty "
         "string if none is provided. Do NOT treat a GST number, a quantity "
-        "(e.g. '8342 hg'), a price/amount, a pincode, or a 10-digit phone number "
+        "(e.g. '8342 hg'), a price/amount, a pincode, a 10-digit phone number, "
+        "or a Durian PRODUCT ITEM CODE (letters/number/letters, e.g. "
+        "'RICH/37826/HB', 'ADILON/CT' — it names the product, not the order) "
         "as an order_ref.\n"
         "3. ask_reply — to escalate we REQUIRE (a) an order id OR invoice/bill "
         "number, (b) the registered phone, and (c) a clear reason. The reference "
@@ -3698,12 +3714,18 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
     # message — so a customer who just replies "83452 HG" (no keyword) is
     # recognised, and an offline invoice/bill number counts too.
     order_ref = order_ids[0] if order_ids else (gate.get("order_ref") or "").strip()
+    # A product item code is not an order / invoice number (ISS-647: the agent
+    # asked whether "RICH/37827/HB" was an order reference).
+    if order_ref and item_codes.resolve(order_ref):
+        order_ref = ""
     have_order = bool(order_ref)
+    product = "; ".join(item_codes.describe(h) for h in item_codes.find(text))
 
     def _capture(partial: bool) -> dict:
         return {"order_id": order_ref,
                 "phone": phones[0] if phones else "",
                 "reason": reason, "captured_at": _now_iso(),
+                **({"product": product} if product else {}),
                 **({"partial": True} if partial else {})}
 
     if have_order and have_phone and have_reason:
