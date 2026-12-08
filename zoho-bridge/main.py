@@ -9022,20 +9022,12 @@ async def _resolve_fhc_owner(custom: dict, body_text: str, subject: str,
 
 
 def _dead_owner_fallback(owner: dict) -> dict:
-    """Who takes a deal whose owner is dead in Zoho and has no successor: the
-    govt/bulk catch-all (Saharsh) for bulk/project owners, the FHC fallback for
-    FHC, else the central fallback."""
-    R = classifier._ROUTING_RULES or {}
-    oid = str((owner or {}).get("owner_id") or "")
-    bulk = [R.get("crm_owner_routing_govt_bulk") or {}, R.get("crm_owner_routing_private") or {}]
-    if oid and any(str(e.get("owner_id")) == oid for e in _walk_owner_dicts(bulk)):
-        catch_all = (R.get("crm_owner_routing_govt_bulk") or {}).get(SAHARSH_TERRITORY_KEY) or []
-        if catch_all and str(catch_all[0].get("owner_id")) != oid:
-            return _owner_dict(SAHARSH_TERRITORY_KEY, catch_all[0], "Furniture")
-    fhc = R.get("crm_owner_routing_homestudio_fallback") or {}
-    if (owner or {}).get("vertical") == "FHC" and fhc.get("owner_id"):
-        return _owner_dict("homestudio:out-of-coverage", fhc, "FHC")
-    return _fallback_owner()
+    """Who takes a deal whose owner is dead in Zoho and has no same-named
+    successor: the central fallback, Customer Support - Marketing Team, for every
+    line (ISS-849: the client wants deactivated showrooms' deals there, not with
+    a reporting manager or a line catch-all). The owner's vertical is kept so
+    the deal stays on the right line."""
+    return {**_fallback_owner(), "vertical": (owner or {}).get("vertical") or ""}
 
 
 async def _resync_owners() -> bool:

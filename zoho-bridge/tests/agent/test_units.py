@@ -4592,7 +4592,8 @@ def test_furniture_account_defaults_to_furniture():
 
 def test_owner_sync_swaps_dead_owners_and_audits(monkeypatch):
     """A deactivated/deleted Zoho owner never fails a deal (conv 11191): a
-    same-named successor, else the reporting manager, else the fallback."""
+    same-named successor, else the fallback (Customer Support - Marketing Team,
+    ISS-849 — never the reporting manager)."""
     import owner_sync
     monkeypatch.setattr(owner_sync, "_state", {
         "at": "2026-10-28T08:45:00+05:30",
@@ -4611,8 +4612,9 @@ def test_owner_sync_swaps_dead_owners_and_audits(monkeypatch):
     new, note = owner_sync.live_owner({"owner_id": "355", "location": "private:Delhi"}, fallback)
     assert new["owner_id"] == "602" and new["location"] == "private:Delhi"
     assert "same Zoho user name" in note
-    # deactivated → reporting manager
-    assert owner_sync.live_owner({"owner_id": "333"}, fallback)[0]["owner_id"] == "900"
+    # deactivated → the fallback, not their reporting manager (ISS-849)
+    new, note = owner_sync.live_owner({"owner_id": "333"}, fallback)
+    assert new == fallback and "Saharsh" in note and "fallback" in note
     # deleted, no successor → fallback
     new, note = owner_sync.live_owner({"owner_id": "278"}, fallback)
     assert new == fallback and "fallback" in note
@@ -4642,15 +4644,18 @@ def test_owner_sync_audit_lists_routing_and_store_slots(monkeypatch):
     assert "888" not in {p["owner_id"] for p in rep["problems"]}   # parked retail matrix ignored
 
 
-def test_dead_bulk_owner_falls_back_to_saharsh(monkeypatch):
+def test_dead_owner_falls_back_to_customer_support_marketing(monkeypatch):
+    """ISS-849: every deactivated owner's deal goes to the central fallback
+    (Customer Support - Marketing Team), keeping the line's vertical."""
     import main
     rules = {"crm_owner_routing_govt_bulk": {
         "Uttrakhand and Punjab": [{"owner_email": "raj@x.in", "owner_id": "278"}],
         main.SAHARSH_TERRITORY_KEY: [{"owner_email": "saharsh@x.in", "owner_id": "1"}]},
         "crm_owner_routing_fallback": {"owner_email": "hello@x.in", "owner_id": "9"}}
     monkeypatch.setattr(main.classifier, "_ROUTING_RULES", rules)
-    assert main._dead_owner_fallback({"owner_id": "278"})["owner_id"] == "1"
-    assert main._dead_owner_fallback({"owner_id": "555"})["owner_id"] == "9"
+    assert main._dead_owner_fallback({"owner_id": "278"})["owner_id"] == "9"
+    fb = main._dead_owner_fallback({"owner_id": "555", "vertical": "FHC"})
+    assert fb["owner_id"] == "9" and fb["vertical"] == "FHC"
 
 
 def test_store_map_link_is_the_stores_own_google_listing(monkeypatch):
