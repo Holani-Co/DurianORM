@@ -3403,8 +3403,8 @@ def _known_phone(ctx, phone_arg: str = "") -> str:
     "hand-over in your own words. ALWAYS pass `category`: complaint (product / "
     "delivery / service problem, and after-sales help for something they "
     "already own — assembly / installation, an assembly video, fitting a "
-    "part, how to use it, a repair), order_status (where is my order / delivery "
-    "date / warranty), legal (legal threat, consumer court), job (a job seeker "
+    "part, how to use it, a repair, a WARRANTY claim or warranty question about a "
+    "product they own), order_status (where is my order / delivery date), legal (legal threat, consumer court), job (a job seeker "
     "— carpenter, site supervisor, designer, 'kaam / naukri / job'), bulk "
     "(wholesale / project / bulk buyer) or dealer (franchise / dealership) — "
     "these two ONLY after register_enquiry has registered them — or other "
@@ -3762,6 +3762,32 @@ async def _maybe_auto_deal(ctx) -> bool:
     return await _create_deal_or_defer(ctx, "furniture")
 
 
+_AFTER_SALES_CATEGORIES = ("complaint", "order_status")
+
+
+async def _mark_after_sales(conv_id, conv: dict, category: str, ticket_no: str = "") -> None:
+    """Remember the chat is after-sales (no deals from now on) and, if this chat
+    already created a sales deal, say so on that deal in Zoho — once."""
+    ca = conv.setdefault("custom_attributes", {})
+    if ca.get("after_sales"):
+        return
+    ca["after_sales"] = {"category": category, "at": datetime.now(timezone.utc).isoformat()}
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {"after_sales": ca["after_sales"]})
+    except Exception:
+        pass
+    for did in dict.fromkeys(_deal_lines(ca).values()):
+        try:
+            await zoho_crm.create_note(
+                "Deals", did, "After-sales request — not a new sale",
+                "This customer's chat turned out to be an after-sales request "
+                f"({category}){' — Zoho Desk ticket #' + ticket_no if ticket_no else ''}. "
+                "The deal was created automatically before that was clear; please "
+                "review or close it.")
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] after-sales deal note failed on {did} (conv {conv_id}): {e}")
+
+
 async def _create_deal_or_defer(ctx, line: str = "") -> bool:
     """Create the deal via the same core as the Create Deal button; on an
     ambiguity/CRM error (409/422) fall back to deal-ready + a private note so a
@@ -3774,6 +3800,12 @@ async def _create_deal_or_defer(ctx, line: str = "") -> bool:
         # Zoho — no automatic deal (ISS-816). The Create Deal button still works.
         print(f"[agent] conv {ctx['conv_id']}: no deal — campaign lead "
               f"(until {ca.get('no_new_deal_until')})")
+        return False
+    if ca.get("after_sales") or ((ctx.get("escalate") or {}).get("category")
+                                 in _AFTER_SALES_CATEGORIES):
+        # A complaint / warranty / order chat is after-sales — never a new sale
+        # (ISS-849: a warranty complaint got a sales deal for the showroom).
+        print(f"[agent] conv {ctx['conv_id']}: no deal — after-sales conversation")
         return False
     deals = _deal_lines(ca)
     line = _norm_line(line) or _CATEGORY_LINE.get(str(ca.get("phase2_category") or ""),
@@ -5006,8 +5038,20 @@ note — it looks the order up and you reply with the facts. Never ask for the \
 phone on WhatsApp; never treat a bare number or an OTP as an order ID. Hand \
 over (category order_status) only when check_order's note says so, or they \
 need more than the status.
-  • COMPLAINT about a product / delivery / quality / service (category \
-complaint), or a WARRANTY question (category order_status): \
+  • AFTER-SALES OR A NEW PURCHASE? Decide FIRST, before any product link, \
+price or "share your city to register your enquiry": is the customer asking \
+about something they ALREADY OWN (warranty / guarantee, a defect, repair, \
+service, "my sofa", a photo of their own furniture) or something they want to \
+BUY? An existing customer (see EXISTING CUSTOMER below, when shown) asking \
+about warranty, guarantee, a defect or service means their purchase — \
+after-sales. After-sales is NEVER a sales enquiry: no product links, no \
+prices, no enquiry registration, no city ask for a showroom. If it is truly \
+unclear, ask ONE question: "Is this about a Durian product you already have, \
+or one you're planning to buy?" A pre-purchase question ("what is the warranty \
+on the Orlando?") is answered normally with get_product_details (ISS-849).
+  • COMPLAINT about a product / delivery / quality / service, or a WARRANTY \
+claim / warranty question about a product they own (category complaint — it \
+raises the Zoho ticket and goes to the complaint team): \
 acknowledge it warmly, and in the SAME reply ask in ONE message for what we \
 don't hold — their contact number (not on WhatsApp) and the details: which \
 product, the order or invoice number (or where and when they bought it) and \
@@ -5399,6 +5443,50 @@ def _replied_recently(all_messages, replied_before: bool) -> bool:
         return False
     hours = _hours_since_last_reply(all_messages)
     return hours is None or hours <= config.GREETING_SILENT_WINDOW_HOURS
+
+
+async def _past_purchases(conv: dict, conv_id, channel: str, prof: dict) -> list[dict]:
+    """The customer's WON deals in Zoho (by their WhatsApp number, else the phone
+    on their profile), checked once per conversation and kept on it. ISS-849
+    (conv 18694): a customer with a Closed Won sofa deal asked about warranty and
+    got product links and a new sales deal."""
+    ca = conv.setdefault("custom_attributes", {})
+    cached = ca.get("crm_past_purchases")
+    if isinstance(cached, dict):
+        return cached.get("won") or []
+    phone = _whatsapp_number({"channel": channel, "conv": conv}) or \
+        re.sub(r"\D", "", str((((prof or {}).get("identity") or {}).get("phone") or {})
+                               .get("value") or ""))[-10:]
+    if len(phone) != 10:
+        return []
+    won = []
+    try:
+        contact = await zoho_crm.search_contact_by_phone(phone)
+        if contact and contact.get("id"):
+            for d in await zoho_crm.get_contact_deals(str(contact["id"]), limit=10):
+                if "won" in str(d.get("Stage") or "").lower():
+                    won.append({"deal": str(d.get("Deal_Name") or "")[:60],
+                                "stage": str(d.get("Stage") or ""),
+                                "since": str(d.get("Created_Time") or "")[:7]})
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] past-purchase check failed for conv {conv_id}: {e}")
+        return []
+    ca["crm_past_purchases"] = {"won": won, "checked": datetime.now(timezone.utc).isoformat()}
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {"crm_past_purchases": ca["crm_past_purchases"]})
+    except Exception:
+        pass
+    return won
+
+
+def existing_customer_block(won: list[dict]) -> str:
+    if not won:
+        return ""
+    bought = "; ".join(f"{w['deal'] or 'a purchase'} ({w['stage']}"
+                       + (f", {w['since']}" if w.get("since") else "") + ")" for w in won[:3])
+    return ("\n\n── EXISTING CUSTOMER ──\nThey have already bought from Durian: "
+            f"{bought}. A warranty / guarantee / defect / repair / service question is "
+            "most likely about THAT purchase — after-sales, not a new enquiry.")
 
 
 def item_code_block(incoming_texts: list) -> str:
@@ -5917,6 +6005,9 @@ async def _handle_locked(conv, conv_id, channel, surface,
     if surface == "comment" and is_price_shorthand(reply_to):
         reply_to += '\n(This means "price please" — a price question.)'
     codes_block = item_code_block(incoming_texts) if surface != "comment" else ""
+    if surface != "comment":
+        codes_block += existing_customer_block(
+            await _past_purchases(conv, conv_id, channel, prof))
     user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}{codes_block}\n\n"
             f"── REPLY NOW TO ──\n{reply_to}")
 
@@ -6164,6 +6255,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "detail": ("reminder note on the Zoho deal" if chase.get("noted")
                                      else "no deal note could be added") +
                                     " — no ticket, not emailed to support (ISS-654)"})
+        if category in _AFTER_SALES_CATEGORIES and surface != "comment":
+            await _mark_after_sales(conv_id, conv, category, str(tk.get("number") or ""))
         # A dealership goes to the team of the line it was registered for (a door
         # dealership → door team, ISS-688), else the account's line.
         route_vertical = vertical
