@@ -48,6 +48,7 @@ import store_link_followup
 import store_locator
 import campaign_buttons
 import website_search
+import item_codes
 import zoho_crm
 
 IST = profile_mod.IST
@@ -5326,6 +5327,23 @@ def _replied_recently(all_messages, replied_before: bool) -> bool:
     return hours is None or hours <= config.GREETING_SILENT_WINDOW_HOURS
 
 
+def item_code_block(incoming_texts: list) -> str:
+    """The products behind any Durian item codes the customer sent ("RlCH/37827
+    /HB" — ISS-647: the agent asked whether it was an order or invoice number).
+    Read off durian.in's own product list (item_codes.py); "" when none."""
+    hits, seen = [], set()
+    for t in (incoming_texts or [])[-12:]:
+        for h in item_codes.find(t):
+            if h["code"] not in seen:
+                seen.add(h["code"])
+                hits.append(h)
+    if not hits:
+        return ""
+    return ("\n\n── ITEM CODES THE CUSTOMER SENT (Durian product codes — NOT order "
+            "or invoice numbers; name the product, never ask whether it is an order "
+            "number) ──\n" + "\n".join(f"• {item_codes.describe(h)}" for h in hits[:4]))
+
+
 def _could_be_real(text: str) -> bool:
     """A message the model called gibberish that code won't treat as such: it
     carries a pincode / phone, an email or link, a size, a price shorthand, a
@@ -5336,7 +5354,7 @@ def _could_be_real(text: str) -> bool:
         return False
     if len(re.sub(r"\D", "", t)) >= 6 or "@" in t or re.search(r"https?:|www\.", t, re.I):
         return True
-    if _SIZE_RE.search(t) or is_price_shorthand(t):
+    if _SIZE_RE.search(t) or is_price_shorthand(t) or item_codes.find(t):
         return True
     words = [w.lower() for w in _comment_words(t)]
     if any(w in _SHORT_ASKS or w in _LOW_VALUE for w in words):
@@ -5823,7 +5841,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
     reply_to = latest or (incoming_texts[-1] if incoming_texts else '')
     if surface == "comment" and is_price_shorthand(reply_to):
         reply_to += '\n(This means "price please" — a price question.)'
-    user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}\n\n"
+    codes_block = item_code_block(incoming_texts) if surface != "comment" else ""
+    user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}{codes_block}\n\n"
             f"── REPLY NOW TO ──\n{reply_to}")
 
     ctx = {"conv": conv, "conv_id": conv_id, "profile": prof,
