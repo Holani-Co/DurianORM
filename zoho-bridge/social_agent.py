@@ -49,6 +49,7 @@ import store_locator
 import campaign_buttons
 import website_search
 import item_codes
+import order_status
 import zoho_crm
 
 IST = profile_mod.IST
@@ -3317,6 +3318,73 @@ def _has_care_number(text: str) -> bool:
     return bool(digits) and digits in re.sub(r"\D", "", text or "")
 
 
+def _whatsapp_number(ctx) -> str:
+    """The customer's own number on WhatsApp (verified by WhatsApp itself)."""
+    if (ctx.get("channel") or "") != "whatsapp":
+        return ""
+    sender = ((ctx.get("conv") or {}).get("meta") or {}).get("sender") or {}
+    return re.sub(r"\D", "", str(sender.get("phone_number") or ""))[-10:]
+
+
+_ORDER_NOTES = {
+    "found": "Answer what they asked from these orders (status, order date, delivery "
+             "date, products), in a short reply. Never mention address, amount or "
+             "payment. If they need more than the status — cancel, change, a delay "
+             "complaint, a return or damage — hand over with escalate_to_human "
+             "(order_status, or complaint for damage) and put the order number in details.",
+    "need_order_id": "Ask ONLY for their order ID: it starts with D# (e.g. D#12345) or "
+                     "DE# for the master order, and is in their order confirmation "
+                     "email / SMS or My Orders on durian.in. Do NOT ask for a phone number "
+                     "if this is WhatsApp — we already have it.",
+    "need_phone": "Ask in ONE message for the phone number used when placing the order"
+                  "{and_id} — we check the order only against that number.",
+    "not_verified": "Do NOT reveal anything, not even whether the order exists. Ask them "
+                    "to double-check the order ID (D#… or DE#…) and the phone number "
+                    "used when placing the order. If they already sent both and it still "
+                    "does not match, hand over with escalate_to_human (order_status).",
+    "otp": "That message is an OTP / SMS code, not an order number. Kindly tell them "
+           "never to share OTPs, and ask for the order ID that starts with D# or DE#.",
+    "lookup_failed": "The order system is not reachable right now — hand over with "
+                     "escalate_to_human (order_status), passing the order number.",
+}
+
+
+@_skill(
+    "check_order",
+    "ORDER STATUS from Durian's order system — where is my order, delivery date, "
+    "has it shipped, order details. Call it FIRST for any order-status question, "
+    "and again whenever they send an order ID or phone. It reads the order ID and "
+    "phone from the chat itself (on WhatsApp it already has their number — never "
+    "ask for it there). Durian order IDs look like D#12345 (Order ID) or DE#23456 "
+    "(Master Order ID). A bare number like '4821' or an SMS OTP is NOT an order "
+    "ID. Follow the returned `note` exactly; reply with the order facts it gives.",
+    {},
+    {"status": "found | need_order_id | need_phone | not_verified | otp | lookup_failed",
+     "orders": "[{order_number, master_order?, status, ordered_on, delivery_date?, items[]}]",
+     "note": "str — what to do next"},
+    ({}, {"status": "found", "orders": [{"order_number": "D#12345",
+                                         "master_order": "DE#23456", "status": "Completed",
+                                         "ordered_on": "9 Nov 2026",
+                                         "delivery_date": "24 Nov 2026",
+                                         "items": ["Cove Office Chair × 1"]}],
+          "note": "Answer what they asked from these orders…"}),
+)
+async def _sk_check_order(ctx, **_) -> dict:
+    """ISS-646 (convs 13683, 13604): DE#23456 was not recognised, and an SMS
+    4-digit SMS OTP was taken as an order number; nothing was ever looked up."""
+    res = await order_status.check(list(ctx.get("incoming_all") or []), _whatsapp_number(ctx))
+    st = res.get("status") or "lookup_failed"
+    note = _ORDER_NOTES.get(st, _ORDER_NOTES["lookup_failed"])
+    if st == "need_phone":
+        note = note.format(and_id="" if res.get("have_order_id") else
+                           " and their order ID (D#… or DE#…)")
+    if st == "need_order_id" and res.get("bare_number"):
+        note += (" Their last message was only a number: say gently that if it was "
+                 "the OTP from the SMS they need not share it — we need the order ID "
+                 "that starts with D#.")
+    return {**res, "note": note}
+
+
 def _known_phone(ctx, phone_arg: str = "") -> str:
     """A contact number we hold for this customer: passed in, already on the
     profile (WhatsApp seeds it), or typed in one of their recent messages."""
@@ -4609,9 +4677,9 @@ _WEBSITE_FURNITURE_MENU_RULE = (
     "pincode and what they are looking for, then register_enquiry.\n"
     "• \"Shop In-Store\" → help them visit a showroom: ask for their pincode, "
     "show the nearest store and offer to book a visit (book_store_visit).\n"
-    "• \"Track your Order\" → an order-status hand-over (escalate_to_human, "
-    "category order_status) after asking for their phone number and order or "
-    "invoice number in ONE message.")
+    "• \"Track your Order\" → call check_order and follow its note (it asks for "
+    "the phone used on the order and the order ID — D#… or DE#… — when missing, "
+    "then shares the status).")
 _WEBSITE_FHC_MENU_RULE = (
     "• \"Product enquiry\" → a customisation lead: ask in ONE message what they "
     "want designed (kitchen, wardrobe, entertainment unit, a whole home…), their "
@@ -4932,8 +5000,14 @@ share a store, showroom, studio or store manager for a business lead.
 message is written for you — so NEVER write "we've shared / forwarded your \
 request", "a teammate will review this" or "our team will get back to you" \
 yourself; that is a promise only a real hand-over keeps. Always pass `category`:
+  • ORDER STATUS — where is my order, delivery date, has it shipped, an order \
+ID sent on its own (D#12345 / DE#23456): call check_order FIRST and follow its \
+note — it looks the order up and you reply with the facts. Never ask for the \
+phone on WhatsApp; never treat a bare number or an OTP as an order ID. Hand \
+over (category order_status) only when check_order's note says so, or they \
+need more than the status.
   • COMPLAINT about a product / delivery / quality / service (category \
-complaint), or ORDER STATUS / delivery date / warranty (category order_status): \
+complaint), or a WARRANTY question (category order_status): \
 acknowledge it warmly, and in the SAME reply ask in ONE message for what we \
 don't hold — their contact number (not on WhatsApp) and the details: which \
 product, the order or invoice number (or where and when they bought it) and \
@@ -5354,7 +5428,8 @@ def _could_be_real(text: str) -> bool:
         return False
     if len(re.sub(r"\D", "", t)) >= 6 or "@" in t or re.search(r"https?:|www\.", t, re.I):
         return True
-    if _SIZE_RE.search(t) or is_price_shorthand(t) or item_codes.find(t):
+    if _SIZE_RE.search(t) or is_price_shorthand(t) or item_codes.find(t) \
+            or order_status.refs([t]):
         return True
     words = [w.lower() for w in _comment_words(t)]
     if any(w in _SHORT_ASKS or w in _LOW_VALUE for w in words):
