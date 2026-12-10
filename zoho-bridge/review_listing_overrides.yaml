@@ -1,0 +1,10 @@
+# Google Reviews report — settle a Google listing by hand when the automatic
+# match to the Master ORM Store List is wrong or missing (review_listings.py).
+#
+# Key: the listing's Google location id (preferred — survives renames) or its
+# exact Google title. Value: a store id from the store list (Settings → Stores),
+# or {type: COCO | FOFO | Dealer | Store, name: "Display name", vertical: furniture | fhc | doors}.
+#
+# "16091907848324709697": furniture-store-in-bhilai
+# "Durian Furniture - Dehradun": {type: Dealer, name: "Dehradun"}
+{}
