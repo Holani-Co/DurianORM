@@ -602,7 +602,7 @@ account.
 |---|---|---|---|---|
 | `list_campaigns` | List campaigns | GET `{v1}/campaigns` | Admin | The account's campaigns, WhatsApp campaigns included: inbox, audience, template, schedule, status and delivery counts. |
 | `get_campaign` | Show a campaign | GET `{v1}/campaigns/:id` | Admin | One campaign with its audience, template and delivery counts. |
-| `list_campaign_deliveries` | List a campaign's deliveries | GET `{v1}/campaigns/:campaign_id/deliveries` | Admin | Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped) and errors; filter by status or search. |
+| `list_campaign_deliveries` | List a campaign's deliveries | GET `{v1}/campaigns/:campaign_id/deliveries` | Admin | Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped), the quick-reply button they tapped, and errors; per-button counts; filter by status, by button or search. |
 | `preview_campaign_audience` | Preview a campaign's audience | POST `{v1}/campaigns/preview_audience` | Admin | How many contacts a WhatsApp campaign audience would reach and how many would be skipped, without creating anything. |
 | `list_whatsapp_templates` | List WhatsApp templates | GET `{v1}/whatsapp_templates` | Admin | The WhatsApp message templates, optionally for one inbox: name, language, category, body and approval status. |
 | `get_whatsapp_template` | Show a WhatsApp template | GET `{v1}/whatsapp_templates/:id` | Admin | One WhatsApp message template. |

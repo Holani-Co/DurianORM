@@ -62,6 +62,7 @@ import deal_stage_sync
 import idle_followup
 import store_link_followup
 import campaign_buttons
+import campaign_leads
 import owner_sync
 import review_reply
 import reviews_poller
@@ -191,6 +192,8 @@ async def _send_campaign_button_reply(conv_id: int, button: dict) -> dict:
                      "the AI stays out and no deal is created from this chat.")
     except Exception as e:  # noqa: BLE001
         print(f"[campaign] conv {conv_id}: button reply bookkeeping failed ({e})")
+    # An existing lead's tap goes on their Zoho deal as a note.
+    await campaign_leads.existing_lead_reply(conv_id, None, button["button"])
     print(f"[campaign] conv {conv_id}: button reply sent for {button['button']!r}")
     return {"handled": "campaign_button_reply", "button": button["button"]}
 
@@ -217,6 +220,10 @@ async def _capture_whatsapp_campaign_lead(conv: dict, conv_id: int, text: str) -
     ca = full.get("custom_attributes") or {}
     if ca.get("crm_deal_id") or (ca.get("crm_deals") or {}).get("fhc") \
             or campaign_buttons.deals_blocked(ca):
+        return
+    # A reply to our own campaign from someone already in Zoho is an existing
+    # lead answering — noted on their deal, no new deal.
+    if await campaign_leads.existing_lead_reply(int(conv_id), full, text):
         return
     sender = (full.get("meta") or {}).get("sender") or {}
     phone = str(sender.get("phone_number") or "")

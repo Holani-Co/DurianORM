@@ -20,6 +20,8 @@ const campaign = ref(null);
 const isLoading = ref(false);
 const isExporting = ref(false);
 const statusFilter = ref('');
+const buttonFilter = ref('');
+const buttonCounts = ref([]);
 const searchQuery = ref('');
 const currentPage = ref(1);
 const totalPages = ref(1);
@@ -40,6 +42,15 @@ const statusOptions = computed(() => [
   ].map(status => ({ value: status, label: status.replace('_', ' ') })),
 ]);
 
+// Quick-reply buttons of the campaign with how many recipients tapped each.
+const buttonOptions = computed(() => [
+  { value: '', label: t('CAMPAIGN.WHATSAPP.DELIVERIES.ALL_BUTTONS') },
+  ...buttonCounts.value.map(b => ({
+    value: b.button,
+    label: `${b.button} (${b.count})`,
+  })),
+]);
+
 const statusClass = status => {
   if (['delivered', 'read'].includes(status))
     return 'bg-n-teal-3 text-n-teal-11';
@@ -57,9 +68,11 @@ const fetchDeliveries = async () => {
       id: campaign.value.id,
       page: currentPage.value,
       status: statusFilter.value || undefined,
+      button: buttonFilter.value || undefined,
       q: searchQuery.value.trim() || undefined,
     });
     deliveries.value = response.payload;
+    buttonCounts.value = response.meta.button_counts || [];
     currentPage.value = response.meta.current_page;
     totalPages.value = response.meta.total_pages;
     totalCount.value = response.meta.total_count;
@@ -74,6 +87,8 @@ const open = async selectedCampaign => {
   campaign.value = null;
   deliveries.value = [];
   statusFilter.value = '';
+  buttonFilter.value = '';
+  buttonCounts.value = [];
   searchQuery.value = '';
   currentPage.value = 1;
   totalPages.value = 1;
@@ -89,7 +104,7 @@ const changePage = page => {
   fetchDeliveries();
 };
 
-watch(statusFilter, () => {
+watch([statusFilter, buttonFilter], () => {
   if (!campaign.value) return;
   currentPage.value = 1;
   fetchDeliveries();
@@ -136,12 +151,35 @@ defineExpose({ open });
       <Spinner />
     </div>
     <div v-else class="flex flex-col gap-3">
-      <div class="grid grid-cols-2 gap-3">
+      <div
+        v-if="buttonCounts.length"
+        class="flex flex-wrap items-center gap-2 text-xs"
+      >
+        <span class="text-n-slate-11">
+          {{ t('CAMPAIGN.WHATSAPP.DELIVERIES.BUTTONS_TAPPED') }}
+        </span>
+        <button
+          v-for="b in buttonCounts"
+          :key="b.button"
+          type="button"
+          class="rounded-md px-2 py-0.5 font-medium"
+          :class="
+            buttonFilter === b.button
+              ? 'bg-n-brand text-white'
+              : 'bg-n-teal-3 text-n-teal-11'
+          "
+          @click="buttonFilter = buttonFilter === b.button ? '' : b.button"
+        >
+          {{ b.button }} · {{ b.count }}
+        </button>
+      </div>
+      <div class="grid grid-cols-3 gap-3">
         <Input
           v-model="searchQuery"
           :placeholder="t('CAMPAIGN.WHATSAPP.DELIVERIES.SEARCH')"
         />
         <Select v-model="statusFilter" :options="statusOptions" />
+        <Select v-model="buttonFilter" :options="buttonOptions" />
       </div>
       <div class="max-h-[55vh] overflow-y-auto rounded-lg border border-n-weak">
         <div
@@ -162,7 +200,14 @@ defineExpose({ open });
             >
               {{ delivery.error_message }}
             </p>
-            <p v-if="delivery.replied_at" class="text-xs text-n-teal-10">
+            <p v-if="delivery.reply_button" class="text-xs text-n-teal-10">
+              {{
+                t('CAMPAIGN.WHATSAPP.DELIVERIES.TAPPED', {
+                  button: delivery.reply_button,
+                })
+              }}
+            </p>
+            <p v-else-if="delivery.replied_at" class="text-xs text-n-teal-10">
               {{ t('CAMPAIGN.WHATSAPP.DELIVERIES.REPLIED') }}
             </p>
           </div>

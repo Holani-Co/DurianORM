@@ -49,6 +49,7 @@ import store_locator
 import campaign_buttons
 import website_search
 import item_codes
+import campaign_leads
 import order_status
 import store_answer
 import zoho_crm
@@ -3821,6 +3822,10 @@ async def _create_deal_or_defer(ctx, line: str = "") -> bool:
         # Zoho — no automatic deal (ISS-816). The Create Deal button still works.
         print(f"[agent] conv {ctx['conv_id']}: no deal — campaign lead "
               f"(until {ca.get('no_new_deal_until')})")
+        return False
+    # Our campaigns go to existing interested leads: one already in Zoho gets
+    # their reply noted on their deal, never a second deal.
+    if await campaign_leads.existing_lead_reply(ctx["conv_id"], conv, ctx.get("latest_message") or ""):
         return False
     if ca.get("after_sales") or ((ctx.get("escalate") or {}).get("category")
                                  in _AFTER_SALES_CATEGORIES):

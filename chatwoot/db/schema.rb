@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_11_30_120000) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_10_120000) do
   # These extensions should be enabled to support this database
   enable_extension "pg_stat_statements"
   enable_extension "pg_trgm"
@@ -299,8 +299,11 @@ ActiveRecord::Schema[7.1].define(version: 2026_11_30_120000) do
     t.string "skip_reason"
     t.datetime "next_retry_at"
     t.datetime "replied_at"
+    t.string "reply_button"
+    t.datetime "reply_button_at"
     t.index ["account_id"], name: "index_campaign_deliveries_on_account_id"
     t.index ["campaign_id", "contact_id"], name: "idx_campaign_deliveries_recipient", unique: true
+    t.index ["campaign_id", "reply_button"], name: "idx_campaign_deliveries_reply_button"
     t.index ["campaign_id", "status"], name: "idx_campaign_deliveries_status"
     t.index ["campaign_id"], name: "index_campaign_deliveries_on_campaign_id"
     t.index ["contact_id"], name: "index_campaign_deliveries_on_contact_id"

@@ -14,6 +14,8 @@
 #  read_at             :datetime
 #  recipient_snapshot  :jsonb            not null
 #  replied_at          :datetime
+#  reply_button        :string
+#  reply_button_at     :datetime
 #  sent_at             :datetime
 #  skip_reason         :string
 #  status              :string           default("pending"), not null
@@ -32,6 +34,7 @@
 #  idx_campaign_deliveries_message                   (message_id) UNIQUE WHERE (message_id IS NOT NULL)
 #  idx_campaign_deliveries_meta_message              (meta_message_id) UNIQUE WHERE (meta_message_id IS NOT NULL)
 #  idx_campaign_deliveries_recipient                 (campaign_id,contact_id) UNIQUE
+#  idx_campaign_deliveries_reply_button              (campaign_id,reply_button)
 #  idx_campaign_deliveries_status                    (campaign_id,status)
 #  index_campaign_deliveries_on_account_id           (account_id)
 #  index_campaign_deliveries_on_campaign_id          (campaign_id)
