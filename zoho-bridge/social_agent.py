@@ -71,6 +71,9 @@ def set_deal_creator(fn) -> None:
 _locks: dict[int, asyncio.Lock] = {}
 _locks_guard = asyncio.Lock()
 _last_handled_msgid: dict[int, int] = {}
+# Re-runs of one turn while the customer keeps writing; after the last one a
+# draft that missed their newest message is dropped, never sent (ISS-883).
+_MAX_RERUNS = 3
 # The newest customer message id each conversation's last agent turn READ
 # (ISS-766): a message that arrived while a reply was being written is
 # still unread, even though that reply was posted after it.
@@ -1848,6 +1851,60 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
     return res
 
 
+# Words that say nothing about what the customer wants: greetings, the website
+# menu's "Talk to Durian Expert", and the asks for their details.
+_NO_NEED_WORDS = {
+    "hi", "hii", "hello", "hey", "hlo", "namaste", "good", "morning", "evening",
+    "afternoon", "talk", "durian", "expert", "experts", "name", "number", "contact",
+    "phone", "mobile", "city", "pincode", "pin", "code", "area", "location", "here",
+    "this", "that", "and", "the", "for", "with", "thanks", "thank", "you", "yes",
+    "okay", "sure", "please", "mine", "sir", "madam", "mam", "ji", "near", "from"}
+
+
+def said_what_they_want(messages: list, requirement: str = "", name: str = "") -> bool:
+    """Whether the customer has said anything about what they need — beyond
+    greetings, the menu tap and their name / number / place."""
+    if (requirement or "").strip():
+        return True
+    skip = {w.lower() for w in re.findall(r"[A-Za-z]+", name or "")}
+    words = []
+    for m in messages or []:
+        if not _is_customer_msg(m):
+            continue
+        text = _PINCODE_IN_TEXT_RE.sub(" ", _PHONE_RE.sub(" ", str(m.get("content") or "")))
+        try:
+            city = store_locator.find_city(text) or ""
+        except Exception:  # noqa: BLE001
+            city = ""
+        skip |= {w.lower() for w in re.findall(r"[A-Za-z]+", city)}
+        words += [w.lower() for w in re.findall(r"[A-Za-z]{3,}", text)]
+    return any(w not in _NO_NEED_WORDS and w not in skip for w in words)
+
+
+def _need_first(ctx: dict, res: dict, requirement: str, name: str) -> dict:
+    """A list of showrooms to choose from is offered only once we know what the
+    customer wants (ISS-883, chat 19295: name, number and their city and pincode
+    after "Talk to Durian Expert" → "Which showroom is nearest to you?" — they
+    had come about chairs they bought last year). Until then the reply asks
+    that one thing; for a past buyer, whether it is a new purchase at all."""
+    if not res.get("options") or res.get("deal_created") or \
+            said_what_they_want(ctx.get("all_messages") or [], requirement, name):
+        return res
+    ca = (ctx.get("conv") or {}).get("custom_attributes") or {}
+    bought = ((ca.get("crm_past_purchases") or {}).get("won") or [])
+    ask = ("ask whether this is about something they bought from Durian or a new "
+           "purchase" if bought else
+           "ask what they are looking for (or whether it is about something they "
+           "already bought from us)")
+    return {"registered": False, "missing": ["what they are looking for"],
+            "note": "NOT registered yet — they have not said what they need. Do NOT list "
+                    "showrooms or ask them to choose a store yet: " + ask + ". ONE short "
+                    "question; never ask again for their name, number, city or pincode — "
+                    "we have them. When they say, call register_enquiry again with "
+                    "`requirement` (an order, complaint or repair → escalate_to_human "
+                    "instead)."}
+
+
 @_skill(
     "register_enquiry",
     "Register the customer's enquiry and create its deal — ONE skill for every "
@@ -1992,7 +2049,7 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
             return res
         if res.get("deal_created") or res.get("need_phone") or res.get("options"):
             res["note"] = ((res.get("note") or "") + _SHOW_OPTIONS["furniture"]).strip()
-        return _ask_product_once(res, requirement)
+        return _need_first(ctx, _ask_product_once(res, requirement), requirement, who)
 
     if line in deals:
         posted = bool(requirement) and await _post_deal_note(ctx, deals[line], requirement)
@@ -2017,7 +2074,8 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
     res = await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
                                      confirm=bool(confirm), pincode=pincode,
                                      showroom=showroom, business=business)
-    return res if business else _ask_product_once(res, requirement)
+    return res if business else _need_first(ctx, _ask_product_once(res, requirement),
+                                             requirement, who)
 
 
 def _ecom_owner() -> dict:
@@ -3892,8 +3950,35 @@ def mask_stored_phone(reply: str, stored: str, typed_this_thread: bool) -> str:
     return re.sub(r"\+?\d[\d\s\-()]{8,16}\d", _sub, reply)
 
 
+_PINCODE_IN_TEXT_RE = re.compile(r"(?<![#\d])[1-8]\d{2}\s?\d{3}(?!\d)")
+
+
+def held_in_chat(messages: list) -> dict:
+    """The contact details the customer has TYPED in this conversation — read
+    from their own messages, not from what the AI chose to record. A detail
+    sent while a reply was being written is in the chat before it is in the
+    profile (ISS-883, chat 19295: their city and pincode arrived mid-turn and the
+    reply still asked "please share your city or pincode")."""
+    held = {}
+    for m in messages or []:
+        if not _is_customer_msg(m):
+            continue
+        text = str(m.get("content") or "")
+        if not held.get("phone") and _PHONE_RE.search(text):
+            held["phone"] = _PHONE_RE.search(text).group(0)
+        rest = _PHONE_RE.sub(" ", text)
+        if not held.get("pincode") and _PINCODE_IN_TEXT_RE.search(rest):
+            held["pincode"] = re.sub(r"\s", "", _PINCODE_IN_TEXT_RE.search(rest).group(0))
+        if not held.get("city"):
+            try:
+                held["city"] = store_locator.find_city(rest) or ""
+            except Exception:  # noqa: BLE001
+                pass
+    return {k: v for k, v in held.items() if v}
+
+
 def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False,
-                         conv_id=None) -> bool:
+                         conv_id=None, chat_held: dict | None = None) -> bool:
     """True when the reply asks again for a contact number or location the
     profile already holds. `location_ask_ok` — the store lookup THIS turn itself
     asked for a pincode (the customer named a new place with several showrooms) —
@@ -3905,12 +3990,16 @@ def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False,
     conversation. A place from an earlier chat may be stale, and every website
     visit is a new chat where the customer sees none of the old one (ISS-254
     conv 15875: "Find the Stores near you" → "please share your pincode" was held
-    because a city sat in the profile from a different chat)."""
+    because a city sat in the profile from a different chat).
+
+    `chat_held` (held_in_chat) — what the customer typed in THIS conversation —
+    counts too, and each detail stands on its own: holding a pincode is enough
+    for a pincode ask to be a re-ask (ISS-883: it used to need a phone AND a
+    place on file before it checked anything)."""
     ident, loc = prof.get("identity") or {}, prof.get("location") or {}
-    have_loc = (loc.get("city") or {}).get("value") or (loc.get("pincode") or {}).get("value")
-    if not ((ident.get("phone") or {}).get("value") and have_loc):
-        return False
-    if _PHONE_ASK_RE.search(reply or ""):
+    held = chat_held or {}
+    have_phone = (ident.get("phone") or {}).get("value") or held.get("phone")
+    if have_phone and _PHONE_ASK_RE.search(reply or ""):
         return True
     if (ident.get("name") or {}).get("value") and _NAME_ASK_RE.search(reply or ""):
         return True
@@ -3918,6 +4007,9 @@ def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False,
         have_loc = any((loc.get(k) or {}).get("value")
                        and str((loc.get(k) or {}).get("conv") or "") == str(conv_id)
                        for k in ("city", "pincode"))
+    else:
+        have_loc = (loc.get("city") or {}).get("value") or (loc.get("pincode") or {}).get("value")
+    have_loc = have_loc or held.get("pincode") or held.get("city")
     return bool(have_loc and not location_ask_ok and _LOCATION_ASK_RE.search(reply or ""))
 
 
@@ -3925,7 +4017,8 @@ _SIGN_OFF_RE = re.compile(r"^\W*(?:warm\s+|best\s+|kind\s+)?(?:regards|thanks|th
                           r"team\s+durian)\W*$", re.I)
 
 
-def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=None) -> str:
+def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=None,
+                chat_held: dict | None = None) -> str:
     """The reply without the sentences that re-ask a detail we hold — an answer
     must not be lost to the question tacked onto it (ISS-254 conv 15875: the
     Thane store card was held for an agent because it ended "please also share
@@ -3934,11 +4027,73 @@ def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=N
     for line in (reply or "").split("\n"):
         parts = re.split(r"(?<=[.?!])(\s+)", line)
         kept = [(s, sep) for s, sep in zip(parts[::2], parts[1::2] + [""])
-                if not reasks_known_details(s, prof, location_ask_ok, conv_id)]
+                if not reasks_known_details(s, prof, location_ask_ok, conv_id, chat_held)]
         new = "".join(s + sep for s, sep in kept).rstrip()
         if new or not line.strip():
             out.append(new)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _held_labels(prof: dict, location_ask_ok: bool, conv_id, chat_held: dict | None) -> list[str]:
+    """What the customer already gave, in words, for the rewrite below."""
+    out = []
+    for label, probe in (("their contact number", "Please share your contact number."),
+                         ("their name", "Please share your full name."),
+                         ("their city or pincode", "Please share your city or pincode.")):
+        if reasks_known_details(probe, prof, location_ask_ok, conv_id, chat_held):
+            out.append(label)
+    return out
+
+
+async def _rewrite_sentences(sentences: list[str], held: list[str]) -> list[str] | None:
+    """One small call: each sentence with the asks for `held` details taken out
+    and every other ask kept ("" when nothing is left). None on any failure."""
+    from llm_client import floor_effort
+    kw = {}
+    if not config.SOCIAL_AGENT_BASE_URL:
+        kw["reasoning_effort"] = floor_effort(config.SOCIAL_AGENT_MODEL)
+    try:
+        r = await _client.chat.completions.create(
+            model=config.SOCIAL_AGENT_MODEL, **kw,
+            response_format={"type": "json_object"}, max_completion_tokens=400,
+            messages=[{"role": "system", "content":
+                       "The customer ALREADY GAVE: " + "; ".join(held) + ". Rewrite each "
+                       "sentence so it no longer asks for any of those, keeping every "
+                       "other question and the same language and tone. If nothing is "
+                       'left to say, return "". STRICT JSON {"sentences": [...]} — '
+                       "same count, same order."},
+                      {"role": "user", "content": json.dumps({"sentences": sentences},
+                                                             ensure_ascii=False)}])
+        out = json.loads(r.choices[0].message.content or "{}").get("sentences")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] re-ask rewrite failed: {e}")
+        return None
+    if not isinstance(out, list) or len(out) != len(sentences):
+        return None
+    return [str(s or "").strip() for s in out]
+
+
+async def without_reasks(reply: str, prof: dict, location_ask_ok: bool = False,
+                         conv_id=None, chat_held: dict | None = None) -> str:
+    """The reply with every ask for a detail the customer already gave taken
+    out. A sentence that ALSO asks for something we still need ("please share
+    your city or pincode and tell us what furniture you're looking for" with
+    the city in hand — ISS-883) is rewritten to keep that ask; anything the
+    rewrite can't clean is dropped as before (drop_reasks)."""
+    flagged = []
+    for line in (reply or "").split("\n"):
+        parts = re.split(r"(?<=[.?!])\s+", line)
+        flagged += [s for s in parts
+                    if s.strip() and reasks_known_details(s, prof, location_ask_ok,
+                                                          conv_id, chat_held)]
+    held = _held_labels(prof, location_ask_ok, conv_id, chat_held)
+    fixed = await _rewrite_sentences(flagged, held) if flagged and held else None
+    out = reply
+    for old, new in zip(flagged, fixed or []):
+        if new and not reasks_known_details(new, prof, location_ask_ok, conv_id, chat_held) \
+                and len(new) <= len(old) + 40:
+            out = out.replace(old, new, 1)
+    return drop_reasks(out, prof, location_ask_ok, conv_id, chat_held)
 
 
 _PRODUCT_URL_RE = re.compile(r"https?://(?:www\.)?durian\.in/product/[\w\-./%]+", re.I)
@@ -4051,7 +4206,8 @@ def ungrounded_facts(reply: str, sources: str) -> list[str]:
 def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
                 over_budget: bool = False, location_ask_ok: bool = False,
                 wrote_this_turn: bool = False, no_finish: bool = False,
-                routed: bool = False, conv_id=None) -> tuple[str, int]:
+                routed: bool = False, conv_id=None,
+                chat_held: dict | None = None) -> tuple[str, int]:
     """(why this reply is held for a human — "" means send it, confidence).
 
     Every reason here is something code can point at; the model's own opinion
@@ -4066,7 +4222,7 @@ def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
         return "turn budget exhausted — human takes over", confidence
     if surface == "comment" and comment_violation(reply):
         return comment_violation(reply), confidence
-    if reasks_known_details(reply, prof, location_ask_ok, conv_id):
+    if reasks_known_details(reply, prof, location_ask_ok, conv_id, chat_held):
         return "reply re-asks for details we already hold", confidence
     if link_violation(reply, sources):
         return "reply contains a non-allowlisted link", confidence
@@ -4413,7 +4569,7 @@ async def _late_messages(conv_id: int, seen_in: int, seen_any: int) -> dict:
                    key=_msg_id)
     posted = any(m.get("message_type") in (1, "outgoing") and not m.get("private")
                  and _msg_id(m) > seen_any for m in msgs or [])
-    return {"newer": newer, "posted": posted}
+    return {"newer": newer, "posted": posted, "msgs": msgs or []}
 
 
 def _by_the_ai(m: dict) -> bool:
@@ -5662,17 +5818,22 @@ async def maybe_handle(conv: dict, channel: str, surface: str = "",
         try:
             res = await _handle_locked(conv, conv_id, channel, surface,
                                        latest_message, latest_msg_id)
-            if isinstance(res, dict) and res.get("rerun"):
+            reruns = 0
+            while isinstance(res, dict) and res.get("rerun"):
                 # The customer wrote again while the reply was being written
                 # (ISS-766: name, then number and city seconds apart — the
                 # reply asked for the number and city again and the enquiry
-                # was never registered). Start over once with everything.
+                # was never registered). Start over with everything — again
+                # while they keep writing (ISS-883: the city came during the
+                # one re-run there was); the last try sends nothing stale.
+                reruns += 1
                 print(f"[agent] conv {conv_id}: new message(s) arrived while "
                       f"replying — re-running the turn with them")
                 fresh = await chatwoot.get_conversation(conv_id)
                 res = await _handle_locked(fresh or conv, conv_id, channel, surface,
                                            res.get("latest_message") or "",
-                                           res.get("latest_msg_id"), rerun_ok=False)
+                                           res.get("latest_msg_id"),
+                                           rerun_ok=reruns < _MAX_RERUNS)
             return res
         except Exception as e:
             import traceback
@@ -5722,6 +5883,29 @@ async def maybe_handle_debounced(conv: dict, channel: str, surface: str = "",
     return {"deferred": "debounce", "conv_id": conv_id}
 
 
+def details_still_coming(messages: list) -> bool:
+    """Our last public reply asked for their contact number and/or city or
+    pincode, and what they have sent since doesn't hold all of it yet — they
+    are usually typing the rest as separate messages (ISS-883, chat 19295:
+    name, number, then their city and pincode, ~9 s apart)."""
+    last_ask = None
+    for i, m in enumerate(messages or []):
+        if m.get("message_type") in (1, "outgoing") and not m.get("private"):
+            last_ask = i
+    if last_ask is None:
+        return False
+    ask = str(messages[last_ask].get("content") or "")
+    wants_phone, wants_place = bool(_PHONE_ASK_RE.search(ask)), bool(_LOCATION_ASK_RE.search(ask))
+    if not (wants_phone or wants_place):
+        return False
+    since = messages[last_ask + 1:]
+    if not any(_is_customer_msg(m) for m in since):
+        return False        # nothing sent after the ask — nothing to wait for
+    held = held_in_chat(since)
+    return (wants_phone and not held.get("phone")) or \
+        (wants_place and not (held.get("pincode") or held.get("city")))
+
+
 async def _debounced_run(conv_id, channel, surface, gen) -> None:
     await asyncio.sleep(config.SOCIAL_DEBOUNCE_SECONDS)
     # A newer message arrived during the quiet window — it owns the burst now.
@@ -5734,6 +5918,18 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         # Re-derive the target from live state: a human may have replied during
         # the window (then there's nothing unanswered to handle).
         msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+        extra = config.SOCIAL_DETAILS_WAIT_SECONDS - config.SOCIAL_DEBOUNCE_SECONDS
+        if extra > 0 and details_still_coming(msgs):
+            # We asked for their details and only part has come: give them
+            # time to send the rest before answering (a newer message takes
+            # the turn over, as above).
+            await asyncio.sleep(extra)
+            if _debounce_gen.get(conv_id) != gen:
+                return
+            conv = await chatwoot.get_conversation(conv_id)
+            if not eligible(conv, channel):
+                return
+            msgs = await chatwoot.get_conversation_messages_raw(conv_id)
         pending = last_unanswered_incoming(msgs) or unread_incoming(conv_id, msgs)
         if not pending:
             return
@@ -6272,10 +6468,24 @@ async def _handle_locked(conv, conv_id, channel, surface,
     # public already went out mid-turn, a re-run would repeat it — reply now
     # and let the follow-up turn (unread_incoming) answer the newer messages.
     late = await _late_messages(conv_id, seen_in, seen_any)
-    if late["newer"] and rerun_ok and not late["posted"]:
+    if late["newer"] and not late["posted"]:
         newest = late["newer"][-1]
-        return {"rerun": True, "latest_message": newest.get("content") or "",
-                "latest_msg_id": newest.get("id")}
+        if rerun_ok:
+            return {"rerun": True, "latest_message": newest.get("content") or "",
+                    "latest_msg_id": newest.get("id")}
+        # They are still typing after every re-run: this draft was written
+        # without their newest message, so it is never sent (ISS-883, chat
+        # 19295: their city and pincode arrived during the re-run and the reply
+        # still asked for the city). The turn queued for that newest message
+        # answers everything — nothing is marked handled here.
+        print(f"[agent] conv {conv_id}: customer still writing — draft dropped, "
+              f"the turn for their newest message answers")
+        if seen_in:
+            _seen_upto[conv_id] = seen_in
+        return {"deferred": "newer_messages", "latest_msg_id": newest.get("id")}
+    # Everything the customer has typed in this chat, late messages included —
+    # the re-ask guard below reads it, not only what the profile recorded.
+    chat_held = held_in_chat(late.get("msgs") or all_messages)
 
     # ── Outcome: escalation / guardrails / send / card ──────────────────────
     _last_handled_msgid[conv_id] = latest_msg_id
@@ -6499,13 +6709,14 @@ async def _handle_locked(conv, conv_id, channel, surface,
     # name and number" sat as a draft with agent-needed). Only when the reply
     # still says something without it; a reply that is nothing but the re-ask
     # is held as before.
-    if surface != "comment" and reasks_known_details(reply, prof, location_ask_ok, conv_id):
-        trimmed = drop_reasks(reply, prof, location_ask_ok, conv_id)
+    if surface != "comment" and reasks_known_details(reply, prof, location_ask_ok, conv_id,
+                                                     chat_held):
+        trimmed = await without_reasks(reply, prof, location_ask_ok, conv_id, chat_held)
         if trimmed != reply and says_something(trimmed):
             trace.append({"type": "policy", "source": "system", "visibility": "internal",
-                          "label": "Re-ask dropped",
-                          "detail": "Removed a request for details we already hold; "
-                                    f"sent the rest. Draft was: {reply[:300]}"})
+                          "label": "Re-ask removed",
+                          "detail": "Took out a request for details the customer already "
+                                    f"gave; sent the rest. Draft was: {reply[:300]}"})
             reply = trimmed
     if surface != "comment":
         trimmed = drop_repeated_links(reply, all_messages, latest_message)
@@ -6521,7 +6732,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
     # templates, client guidance, and the conversation itself.
     hold, confidence = hold_reason(
         reply, surface=surface, prof=prof, over_budget=over_budget,
-        location_ask_ok=location_ask_ok, conv_id=conv_id,
+        location_ask_ok=location_ask_ok, conv_id=conv_id, chat_held=chat_held,
         wrote_this_turn=_wrote_this_turn(reply, tool_results),
         no_finish=bool(finish.get("_no_finish")),
         routed=_already_routed(conv),
