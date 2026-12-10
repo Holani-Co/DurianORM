@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_10_120000) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_10_130000) do
   # These extensions should be enabled to support this database
   enable_extension "pg_stat_statements"
   enable_extension "pg_trgm"
@@ -893,6 +893,18 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_10_120000) do
     t.datetime "updated_at", precision: nil, null: false
   end
 
+  create_table "google_review_monthly_stats", force: :cascade do |t|
+    t.bigint "account_id", null: false
+    t.string "location_id", null: false
+    t.date "month", null: false
+    t.decimal "average_rating", precision: 2, scale: 1
+    t.integer "total_review_count", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["account_id", "location_id", "month"], name: "idx_google_review_monthly_stats_unique", unique: true
+    t.index ["account_id"], name: "index_google_review_monthly_stats_on_account_id"
+  end
+
   create_table "google_review_store_stats", force: :cascade do |t|
     t.bigint "account_id", null: false
     t.string "store_label", null: false
@@ -901,6 +913,11 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_10_120000) do
     t.integer "total_review_count", default: 0, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "location_id"
+    t.string "vertical"
+    t.string "store_type"
+    t.string "store_name"
+    t.index ["account_id", "location_id"], name: "idx_google_review_store_stats_location", unique: true, where: "(location_id IS NOT NULL)"
     t.index ["account_id", "store_label"], name: "index_google_review_store_stats_on_account_id_and_store_label", unique: true
     t.index ["account_id"], name: "index_google_review_store_stats_on_account_id"
   end

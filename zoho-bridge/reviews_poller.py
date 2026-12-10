@@ -13,11 +13,13 @@
 
 import asyncio
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import config
 import chatwoot
 import google_reviews as gr
+import review_listings
 import review_reply
 import reviews_state as state
 import tracing
@@ -347,18 +349,32 @@ def _format_review_time(iso: str) -> str:
         return iso
 
 
+_LOCATIONS_TTL = 6 * 3600
+_locations_at = 0.0
+_listing_info: dict = {}      # location_id → {vertical, store_type, store_name, store_id}
+
+
 async def _discover_locations() -> list[dict]:
-    """List every (account_id, location_id, title). Cached after first call."""
-    global _locations_cache
-    if _locations_cache:
+    """List every (account_id, location_id, title, pincode, locality), re-read
+    every 6 hours so a new or renamed Google listing reaches the report without a
+    restart (ISS-830: Hyderabad Kondapur appeared on 25 Nov)."""
+    global _locations_cache, _locations_at, _listing_info
+    if _locations_cache and time.time() - _locations_at < _LOCATIONS_TTL:
         return _locations_cache
     found = []
     account_ids = [config.GBP_ACCOUNT_ID] if config.GBP_ACCOUNT_ID else await gr.list_account_ids()
     for acct in account_ids:
         acct_num = acct.split("/")[-1]
         for loc in await gr.list_locations(acct if acct.startswith("accounts/") else f"accounts/{acct_num}"):
-            found.append({"account_id": acct_num, "location_id": loc["id"], "title": loc["title"]})
-    _locations_cache = found
+            found.append({"account_id": acct_num, "location_id": loc["id"], "title": loc["title"],
+                          "pincode": loc.get("pincode") or "", "locality": loc.get("locality") or ""})
+    if not found and _locations_cache:
+        return _locations_cache                  # a Google hiccup never empties the list
+    _locations_cache, _locations_at = found, time.time()
+    try:
+        _listing_info = review_listings.assign(found)
+    except Exception as e:  # noqa: BLE001
+        print(f"[reviews] listing → store match failed: {e}")
     print(f"[reviews] discovered {len(found)} locations")
     return found
 
@@ -721,7 +737,8 @@ async def poll_once():
         try:
             await chatwoot.upsert_review_store_stat(
                 _store_label(title), title, summary.get("average_rating"),
-                summary.get("total_review_count") or 0)
+                summary.get("total_review_count") or 0,
+                location_id=loc["location_id"], **_listing_info.get(loc["location_id"], {}))
         except Exception as e:
             print(f"[reviews] store-stat upsert failed for {title}: {e}")
         for rv in reviews:
