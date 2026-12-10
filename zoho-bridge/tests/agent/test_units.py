@@ -8,6 +8,18 @@ import customer_profile as cp
 import social_agent as sa
 
 
+
+def _sync(handler):
+    """Skill handlers may be async (find_showrooms is): run one to completion."""
+    import asyncio
+    import inspect
+
+    def run(*a, **k):
+        out = handler(*a, **k)
+        return asyncio.run(out) if inspect.iscoroutine(out) else out
+    return run
+
+
 def test_mask_stored_phone():
     r = sa.mask_stored_phone("Your number is +91 95601 50835.", "9560150835", False)
     assert "50835" not in r.replace("ending 0835", "") and "ending 0835" in r
@@ -1243,7 +1255,7 @@ def _varanasi_upcoming(monkeypatch):
 
 def test_no_store_notes_point_to_the_right_next_step(monkeypatch):
     _varanasi_upcoming(monkeypatch)
-    find = sa.SKILLS["find_showrooms"]["handler"]
+    find = _sync(sa.SKILLS["find_showrooms"]["handler"])
     for vert in ("fhc", "furniture"):                      # opening soon → a note, no deal
         soon = find({}, line=vert, city="Varanasi")
         assert soon["upcoming"] and "note_upcoming_store_lead (city: Varanasi)" in soon["note"]
@@ -6068,15 +6080,21 @@ def test_store_question_uses_the_account_line_and_unknown_area_is_not_no_store(m
     _mumbai_fhc(monkeypatch)
     monkeypatch.setattr(sa.config, "STORE_LOCATOR_ENABLED", True)
     monkeypatch.setattr(store_locator, "upcoming", lambda *a, **k: None)
-    find = sa.SKILLS["find_showrooms"]["handler"]
+    find = _sync(sa.SKILLS["find_showrooms"]["handler"])
+
+    async def _no_pin(area, city):          # the area lookup finds nothing here
+        return {}
+    monkeypatch.setattr(sa.store_answer, "_area_pincode_llm", _no_pin)
     fhc_ctx = {"vertical": "fhc"}
     r = find(fhc_ctx, city="Mumbai")                         # no line → the FHC account's
-    assert r["resolved"] and len(r["options"]) == 2 and "nearest" in r["note"]
+    # a city with up to 3 studios → all their cards now, not "which one?" (ISS-784)
+    assert r["resolved"] and "options" not in r and r["address_message"].count("📍") == 2
+    assert "Do NOT ask for their name" in r["next"]
     r = find(fhc_ctx, city="Kandivali West")                  # can't place it ≠ no store
     assert r["unknown_place"] and "Kandivali West, Mumbai" in r["note"]
     assert "Never tell them there is no store" in r["note"]
     r = find(fhc_ctx, city="Kandivali West, Mumbai")          # with its city → both studios
-    assert len(r["options"]) == 2
+    assert r["address_message"].count("📍") == 2
     assert store_locator.knows_place("Goregaon") and not store_locator.knows_place("Kandivali West")
 
 
@@ -6851,12 +6869,12 @@ def test_wide_pincode_never_asks_for_the_pincode_again(monkeypatch):
     wide = {"ambiguous": True, "vertical": "fhc", "reason": "approximate_pincode",
             "city": "Mumbai", "options": ["FHC A", "FHC B"]}
     monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
-    r = sa._find_showrooms_locator("fhc", "400092", "")
+    r = asyncio.run(sa._find_showrooms_locator("fhc", "400092", ""))
     assert r["options"] == ["FHC A", "FHC B"]
     assert "do NOT ask for their pincode again" in r["note"] and "area pincode" not in r["note"]
     city = {**wide, "reason": "city"}
     monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(city))
-    assert "area pincode" in sa._find_showrooms_locator("fhc", "", "Mumbai")["note"]
+    assert "area pincode" in asyncio.run(sa._find_showrooms_locator("fhc", "", "Mumbai"))["note"]
     # FHC enquiry with a wide pincode typed in this chat → the customer picks the studio
     monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
     monkeypatch.setattr(sa.store_locator, "match_store", lambda *a, **k: None)
@@ -7285,7 +7303,7 @@ def _doors(monkeypatch):
     sl = _wide(monkeypatch, _DOOR_STORES)
     monkeypatch.setattr(sl, "upcoming", lambda *a, **k: None)
     monkeypatch.setattr(sa.config, "STORE_LOCATOR_ENABLED", True)
-    return sl, sa.SKILLS["find_showrooms"]["handler"]
+    return sl, _sync(sa.SKILLS["find_showrooms"]["handler"])
 
 
 def test_ncr_names_the_delhi_and_gurugram_doors_stores(monkeypatch):
@@ -7296,7 +7314,7 @@ def test_ncr_names_the_delhi_and_gurugram_doors_stores(monkeypatch):
         assert "Doors - Delhi - Kirti Nagar" in r["address_message"], asked
         assert "Doors - Gurugram - MG Road" in r["address_message"], asked
         assert "Furniture Kirti Nagar" not in r["address_message"]
-        assert "paste EACH" in r["next"]
+        assert "paste each card" in r["next"] and "Do NOT ask for their name" in r["next"]
     assert sl.knows_place("NCR")
     res = sl.resolve("doors", city="NCR")
     assert res["ambiguous"] and res["reason"] == "region"
