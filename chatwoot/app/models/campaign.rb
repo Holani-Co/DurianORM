@@ -129,6 +129,16 @@ class Campaign < ApplicationRecord
     execution_completed? || execution_cancelled? || execution_failed?
   end
 
+  # The quick-reply button labels of this campaign's WhatsApp template ("I'll
+  # Visit the Expo"), in template order. Call / URL buttons send nothing back,
+  # so only quick replies can be tracked per recipient.
+  def quick_reply_buttons
+    Array(whatsapp_template&.components).select { |c| c.is_a?(Hash) && c['type'].to_s.casecmp?('BUTTONS') }
+                                        .flat_map { |c| Array(c['buttons']) }
+                                        .select { |b| b['type'].to_s.casecmp?('QUICK_REPLY') }
+                                        .filter_map { |b| b['text'].presence }
+  end
+
   def refresh_delivery_counts!
     # Delivery webhooks continue after a campaign is complete, so counters must
     # bypass the completed-campaign definition guard.

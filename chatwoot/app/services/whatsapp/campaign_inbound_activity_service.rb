@@ -18,9 +18,19 @@ class Whatsapp::CampaignInboundActivityService
       received_at: @message.created_at
     ).perform
     stamp_reply_campaign(delivery)
+    record_button
   end
 
   private
+
+  # Which quick-reply button they tapped, for the campaign report. Best-effort:
+  # never blocks the inbound message.
+  def record_button
+    Whatsapp::CampaignButtonReplyService.new(inbox: @inbox, contact: @contact, message: @message,
+                                             message_payload: @message_payload).perform
+  rescue StandardError => e
+    Rails.logger.error("[whatsapp] campaign button record failed for inbox #{@inbox.id}: #{e.message}")
+  end
 
   MEDIA_HEADER_FORMATS = %w[image video document].freeze
 

@@ -677,11 +677,12 @@ read:
     action: api/v1/accounts/campaign_deliveries#index
     route: GET /api/v1/accounts/:account_id/campaigns/:campaign_id/deliveries
     title: "List a campaign's deliveries"
-    description: "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped) and errors; filter by status or search. Administrators only."
+    description: "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped), the quick-reply button they tapped, and errors; meta.button_counts says how many tapped each button. Filter by status, by button or search. Administrators only."
     who: admin
     args:
       - {name: campaign_id, in: path, type: "integer", required: true}
       - {name: status, in: query, type: "string", enum: ["queued", "sent", "delivered", "read", "replied", "failed", "skipped"]}
+      - {name: button, in: query, type: "string", description: "Only recipients who tapped this quick-reply button, exactly as labelled (e.g. \"I'll Visit the Expo\")."}
       - {name: q, in: query, type: "string", description: "Name, phone or error text."}
       - {name: page, in: query, type: "integer", minimum: 1, description: "Page number, from 1."}
   - name: preview_campaign_audience
