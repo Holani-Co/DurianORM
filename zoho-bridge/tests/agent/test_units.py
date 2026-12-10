@@ -3399,7 +3399,7 @@ def test_turn_sends_the_store_answer_without_the_reask(monkeypatch):
     assert [m["content"] for m in cw.public] == [answer]
     assert "agent-needed" not in cw.labels
     trace = [t for m in cw.public + cw.private for t in (m["attrs"].get("ai_trace") or [])]
-    assert any(t.get("label") == "Re-ask dropped" for t in trace), [m["attrs"] for m in cw.public]
+    assert any(t.get("label") == "Re-ask removed" for t in trace), [m["attrs"] for m in cw.public]
     # nothing but the re-ask → still held for a person, as before
     res, cw = _scripted_turn(monkeypatch, [_send_call(
         "Please share your full name and contact number.")],
@@ -7177,7 +7177,7 @@ def test_late_message_check(monkeypatch):
     late = sa._late_messages
     base = [{"id": 7, "message_type": 0, "content": "hi"}]
     monkeypatch.setattr(sa, "chatwoot", _CW(base))
-    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False}
+    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False, "msgs": base}
     monkeypatch.setattr(sa, "chatwoot", _CW(base + [
         {"id": 8, "message_type": 1, "content": "photo"},
         {"id": 9, "message_type": 1, "private": True, "content": "note"},
@@ -7236,14 +7236,14 @@ def test_debounced_run_picks_up_the_unread_message(monkeypatch):
     sa._seen_upto.pop(66, None)
 
 
-def test_maybe_handle_reruns_once_with_the_newest_message(monkeypatch):
+def test_maybe_handle_reruns_with_the_newest_message(monkeypatch):
     import asyncio
     calls = []
 
     async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
                           rerun_ok=True):
         calls.append((latest_message, latest_msg_id, rerun_ok))
-        if rerun_ok:
+        if len(calls) == 1:
             return {"rerun": True, "latest_message": "Pune 411001", "latest_msg_id": 9}
         return {"handled": "agent_sent"}
 
@@ -7255,7 +7255,8 @@ def test_maybe_handle_reruns_once_with_the_newest_message(monkeypatch):
     monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
     res = asyncio.run(sa.maybe_handle({"id": 88}, "whatsapp", "", "Ravi", 7))
     assert res == {"handled": "agent_sent"}
-    assert calls == [("Ravi", 7, True), ("Pune 411001", 9, False)]
+    # still allowed to re-run again if they keep writing (ISS-883)
+    assert calls == [("Ravi", 7, True), ("Pune 411001", 9, True)]
 
 
 def test_ready_made_rule_on_every_channel_and_account():

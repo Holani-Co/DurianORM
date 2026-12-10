@@ -751,6 +751,11 @@ SOCIAL_AUTO_SEND_MIN_CONFIDENCE = int(os.environ.get("SOCIAL_AUTO_SEND_MIN_CONFI
 # covers them all). A newer message during the window restarts the timer. Set to
 # 0 to disable (revert to a reply per message, no redeploy needed).
 SOCIAL_DEBOUNCE_SECONDS = float(os.environ.get("SOCIAL_DEBOUNCE_SECONDS", "6"))
+# After we asked for their contact number / city and only part of it has come,
+# the quiet window stretches to this many seconds so the rest — usually typed
+# as separate messages — is answered in one reply (ISS-883). <= the window
+# above turns it off.
+SOCIAL_DETAILS_WAIT_SECONDS = float(os.environ.get("SOCIAL_DETAILS_WAIT_SECONDS", "15"))
 # Understand-then-decide gate: before the agent replies, one quick call reads
 # the customer's new message(s) in any language (Hindi, Hinglish, Devanagari),
 # writes its English meaning for the agent, and leaves out-of-scope messages

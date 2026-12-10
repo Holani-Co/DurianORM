@@ -898,3 +898,12 @@ def _no_area_lookup(monkeypatch):
     async def _none(area, city):
         return {}
     monkeypatch.setattr(store_answer, "_area_pincode_llm", _none)
+
+
+@pytest.fixture(autouse=True)
+def _no_reask_rewrite(monkeypatch):
+    """The re-ask rewrite is an AI call; tests stub it to "failed" (the sentence
+    is then dropped, as before) unless they set their own."""
+    async def _none(sentences, held):
+        return None
+    monkeypatch.setattr(social_agent, "_rewrite_sentences", _none)
