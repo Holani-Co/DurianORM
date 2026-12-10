@@ -50,6 +50,7 @@ import campaign_buttons
 import website_search
 import item_codes
 import order_status
+import store_answer
 import zoho_crm
 
 IST = profile_mod.IST
@@ -845,7 +846,15 @@ _WIDE_PINCODE_ASK = ("their pincode covers a wide area with several of our store
 # the decorator and _sk_find_showrooms it stole the registration, so `ctx` (a dict)
 # landed in `vert` and every find_showrooms call crashed with
 # "unhashable type: 'dict'". test_skill_registry_handlers guards against this.
-def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
+_STORE_NEXT = ("customer wants the store details → paste the card's facts EXACTLY (name, "
+               "📍 address, 🕒 timing, 👤 manager, 📞 phone, 🗺️ map) in your own single "
+               "message. Do NOT ask for their name, number, pincode or what they are looking "
+               "for — a store answer registers nothing (ISS-784). You may close by offering to "
+               "book a store visit, or by answering what else they asked. Only if they also "
+               "want to BUY, call register_enquiry (it says what is missing).")
+
+
+async def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     """find_showrooms over the unified store_locator (STORE_LOCATOR_ENABLED).
     Vertical-scoped, so a doors/FHC enquiry can never surface a furniture store."""
     label = {"doors": "Durian Doors",
@@ -866,6 +875,16 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
                         "or area pincode to find the nearest one. Never say there is "
                         "no store near them."}
     r = store_locator.resolve(vert, pincode=pincode or None, city=city or None)
+    if r is None and city and not pincode:
+        # An area with no store of its own ("Lower Parel") → its pincode → the
+        # nearest store (Worli), instead of "share your pincode" (ISS-784).
+        near = store_locator.named_store(vert, city) and [store_locator.named_store(vert, city)] \
+            or await store_answer.area_store(vert, city, city)
+        if near:
+            return {"resolved": True, "showroom": " / ".join(n["card_name"] for n in near),
+                    "city": near[0].get("city") or "", "nearest_to": city,
+                    "address_message": "\n\n".join(store_locator.format_card(n) for n in near),
+                    "next": "the nearest store to " + city + ". " + _STORE_NEXT}
     if r is None and city and not pincode and not store_locator.knows_place(city):
         # A locality we cannot place ("Kandivali West") is not "no store nearby".
         out = {"resolved": False, "unknown_place": True,
@@ -921,27 +940,29 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
             return {"resolved": True, "showroom": " / ".join(p["card_name"] for p in picks),
                     "city": city or "",
                     "address_message": "\n\n".join(store_locator.format_card(p) for p in picks),
-                    "next": ("these are ALL our " + label + " stores there — paste EACH "
-                             "card's facts exactly (name, 📍 address, 🕒 timing, 👤 manager, "
-                             "📞 phone, 🗺️ map) in your own single message, then ask what "
-                             "they are looking for and for whichever of full name / contact "
-                             "number we do not hold yet.")}
+                    "next": "these are ALL our " + label + " stores there — paste each card. "
+                            + _STORE_NEXT}
+    if r.get("ambiguous") and r.get("reason") in ("city", "region") \
+            and len(r["options"]) <= store_answer.MAX_CARDS:
+        # "Mumbai" → Thane, Worli, Goregaon: share them all now instead of asking
+        # which one (ISS-784, conv 13591).
+        picks = [p for p in (store_locator.match_store(vert, o) for o in r["options"]) if p]
+        if len(picks) == len(r["options"]):
+            return {"resolved": True, "showroom": " / ".join(p["card_name"] for p in picks),
+                    "city": city or "",
+                    "address_message": "\n\n".join(store_locator.format_card(p) for p in picks),
+                    "next": "these are ALL our stores there — paste each card. " + _STORE_NEXT}
     if r.get("ambiguous"):
         ask = (_WIDE_PINCODE_ASK if _wide_pincode(r) else
                "several showrooms/studios there — do NOT pick one. List ALL of these "
                "options to the customer and ask which one is nearest to them (or "
                "their area pincode)")
         return {"resolved": True, "options": r["options"],
-                "note": ask + "; then share that one's details, and register the enquiry "
-                              "with showroom=<the option they chose>."}
+                "note": ask + "; then share that one's card. Ask nothing else (no name, "
+                              "number or requirement) — a store answer registers nothing."}
     out = {"resolved": True, "showroom": r["card_name"], "city": r.get("city") or "",
            "address_message": store_locator.format_card(r),
-           "next": ("customer wants the store details → paste the card's facts EXACTLY "
-                    "(name, 📍 address, 🕒 timing, 👤 manager, 📞 phone, 🗺️ map) in your own "
-                    "single message. If they also want to buy, call register_enquiry first. "
-                    "A store answer always leads toward an enquiry: close the SAME message "
-                    "by asking what they are looking for (if they have not said) and for "
-                    "whichever of full name / contact number we do not hold yet.")}
+           "next": _STORE_NEXT}
     # Optional store facts (from the Master ORM list) — NOT part of the card.
     # Mention one only when the customer asks about it (e.g. parking, which day
     # it's closed) or the client guidance for this vertical says to.
@@ -989,7 +1010,7 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     ({"line": "furniture", "pincode": "110015"},
      {"resolved": True, "showroom": "Delhi - Kirti Nagar"}),
 )
-def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", **_) -> dict:
+async def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", **_) -> dict:
     # The model occasionally hands a dict/number for pincode or city — keep only
     # real strings so a malformed arg reads as "not given" instead of crashing.
     pincode = pincode if isinstance(pincode, str) else ""
@@ -1007,7 +1028,7 @@ def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", *
                         "it as a question instead of assuming it. Call find_showrooms "
                         "again with `line` once they answer."}
     if config.STORE_LOCATOR_ENABLED:
-        return _find_showrooms_locator(line, pincode, city)
+        return await _find_showrooms_locator(line, pincode, city)
     if pincode and not pincode_resolver.is_known_pincode(pincode):
         return {"resolved": False,
                 "note": f"pincode {pincode} is not served — ask for a nearby "
@@ -4956,10 +4977,18 @@ interiors, then steer back to their enquiry (or ask what they are looking \
 for). Passing small talk ("I'm tired", "busy day", "thanks") → one short \
 friendly line with no advice, then carry on or offer to continue the \
 enquiry later.
+- STORE QUESTIONS ARE ANSWERED, NOTHING ASKED (ISS-784, client rule): a customer \
+asking where a store is, for its address / number / WhatsApp / timings, or \
+naming the area or store they want ("I want to visit the JP Nagar showroom, \
+share the contact") gets find_showrooms and the store card in THIS reply — \
+with no name, number, pincode or "what are you looking for" question, first \
+message or not. Ask ONE thing only when the store truly can't be found: their \
+area or pincode. Details are asked only when an enquiry is being registered.
 - Greeting: our FIRST reply to a customer whose profile holds NO contact number \
-yet ALWAYS also asks for their full name and contact (phone) number — framed as \
+yet also asks for their full name and contact (phone) number — framed as \
 "so we can assist you better" — in that same first message, whether or not they \
-stated an intent (we capture this up front so a lead isn't lost if they go quiet). \
+stated an intent (we capture this up front so a lead isn't lost if they go quiet), \
+EXCEPT for a store question (above) — that gets the store card and nothing else. \
 If they gave an intent, serve it AND add that one capture line. First contact, no \
 intent, empty profile → "Hello! I can share prices, EMI options, current offers, \
 and connect you to your nearest showroom. To assist you better, could you share \
@@ -4968,6 +4997,11 @@ once. Profile shows ANY history → the generic intro is FORBIDDEN; open from th
 newest interest ("Welcome back — still considering the …?"), adding the name/ \
 number request ONLY if we still don't hold their number. Always record a name or \
 number they give (profile_updates).
+- USE WHAT WE HOLD BEFORE ASKING: before asking for any detail — name, number, \
+city, pincode, product — look in the profile, THIS chat and their earlier chats. \
+Anything we already hold is confirmed in one line ("Shall I register this under \
+Punya Dalal, 98xxx xxx10?"), never asked again; ask only for what is truly missing, \
+all of it in one message.
 - Contact-ask is ONCE: as soon as the profile holds their contact number, never \
 ask for it again — skip the contact-details step entirely and go straight to \
 routing / registering the enquiry with the number already on file (a routing \
@@ -5705,6 +5739,39 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         print(f"[agent] debounced run failed for conv {conv_id}: {e}")
 
 
+async def _store_fast_path(conv_id, channel, vertical, all_messages, understood) -> dict | None:
+    """A customer asking for a store — where it is, its number, its address, the
+    area they want — gets the store card straight away, with a greeting and no
+    name / phone / "what are you looking for" first: nothing is being registered
+    (ISS-784, convs 13591 / 18723 / 17182 — asked again and again). The AI takes
+    the next message with the card already in the chat. None → the AI answers."""
+    new_texts, earlier, _ = _gate_split(all_messages)
+    raw = " ".join(new_texts)
+    meaning = str((understood or {}).get("meaning") or "")
+    if not raw.strip() or not (store_answer.is_store_ask(raw) or store_answer.is_store_ask(meaning)):
+        return None
+    line = store_answer.line_of(f"{raw} {meaning}", _norm_line(vertical) or "furniture")
+    try:
+        said = [t.split(":", 1)[1].strip() for t in earlier if t.startswith("Customer:")]
+        found = await store_answer.find(line, f"{raw} {meaning}".strip(), said[-3:])
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] store fast path failed for conv {conv_id}: {e}")
+        return None
+    if not found:
+        return None
+    msg = store_answer.reply(found, reply_language(understood),
+                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
+    names = ", ".join(s.get("card_name") or "" for s in found["stores"])
+    trace = [{"type": "policy", "source": "system", "visibility": "internal",
+              "label": "Flow", "detail": f"Store question on {channel} — answered before the AI"},
+             {"type": "decision", "source": "rule", "visibility": "internal",
+              "label": "Store found", "detail": f"{found['how']}: {names}"}]
+    await _send(conv_id, channel, msg, 100, trace,
+                note=f"Store details sent for a store question ({found['how']}: {names}).")
+    print(f"[agent] conv {conv_id}: store fast path ({found['how']}) → {names}")
+    return {"handled": "store_fast_path", "how": found["how"], "stores": names}
+
+
 async def _handle_locked(conv, conv_id, channel, surface,
                          latest_message, latest_msg_id, rerun_ok: bool = True) -> dict:
     now = profile_mod.now()
@@ -5856,6 +5923,17 @@ async def _handle_locked(conv, conv_id, channel, surface,
                         ca["unclear_ask_at"] = stamp
                     except Exception as e:  # noqa: BLE001
                         print(f"[agent] unclear stamp failed for conv {conv_id}: {e}")
+
+    # ── Store questions: answered in code, before the AI (ISS-784) ──────────
+    if surface != "comment" and config.STORE_FAST_PATH_ENABLED \
+            and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED:
+        fast = await _store_fast_path(conv_id, channel, vertical, all_messages, understood)
+        if fast:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            return fast
 
     # ── Profile: load or cold-start, ingest this conversation's new events ──
     prof = None

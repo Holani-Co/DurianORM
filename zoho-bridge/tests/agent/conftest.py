@@ -887,3 +887,14 @@ def pytest_sessionfinish(session, exitstatus):
     print(f"\n[agent-tests] tokens in={TOKENS['in'] + TOKENS['judge_in']:,} "
           f"out={TOKENS['out'] + TOKENS['judge_out']:,} "
           f"≈ ${cost:.3f} this run")
+
+
+@pytest.fixture(autouse=True)
+def _no_area_lookup(monkeypatch):
+    """The store answer's area → pincode lookup is an AI call; tests stub it to
+    "not found" unless they set their own (store_answer.py)."""
+    import store_answer
+
+    async def _none(area, city):
+        return {}
+    monkeypatch.setattr(store_answer, "_area_pincode_llm", _none)

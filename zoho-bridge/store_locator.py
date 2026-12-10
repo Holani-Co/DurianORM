@@ -57,18 +57,58 @@ _PLACE_STOPWORDS = {
 }
 
 
+def _tokens(text) -> list:
+    """Lower-case word tokens, with runs of single letters joined: customers
+    write "J P Nagar" for the JP Nagar store (ISS-784, conv 18723)."""
+    out, letters = [], ""
+    for w in re.findall(r"[a-z0-9]+", str(text or "").lower()):
+        if len(w) == 1 and w.isalpha():
+            letters += w
+            continue
+        if letters:
+            out.append(letters)
+            letters = ""
+        out.append(w)
+    if letters:
+        out.append(letters)
+    return out
+
+
 def _place_words(text) -> set:
     words = set()
-    for w in re.findall(r"[a-z0-9]+", str(text or "").lower()):
+    for w in _tokens(text):
         w = _PLACE_ALIASES.get(w, w)
         if w not in _PLACE_STOPWORDS:
             words.add(w)
     return words
 
 
+def _joined(words: list) -> set:
+    """Adjacent pairs written as one word: "kirti nagar" → "kirtinagar"."""
+    return {a + b for a, b in zip(words, words[1:])}
+
+
 def _store_words(s: dict) -> set:
-    return _place_words(" ".join(str(s.get(k) or "") for k in
-                                 ("name", "card_name", "location", "city")))
+    text = " ".join(str(s.get(k) or "") for k in ("name", "card_name", "location", "city"))
+    words = [_PLACE_ALIASES.get(w, w) for w in _tokens(text)]
+    return _place_words(text) | _joined(words)
+
+
+def _close(a: str, b: str) -> bool:
+    """One slip in a longer place word ("marathali" / "marathahalli" is two;
+    "banjra" / "banjara" is one). Short words must match exactly."""
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 6 or abs(len(a) - len(b)) > 2 or a[0] != b[0]:
+        return False
+    limit = 2 if min(len(a), len(b)) >= 9 else 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] <= limit
 
 
 def _match_place(candidates: list, place: str, vert: str) -> list:
@@ -161,6 +201,62 @@ def find_city(text: str) -> str:
             if hit:
                 return hit
     return ""
+
+
+# Words in a store's locality that name no particular place on their own.
+_GENERIC_PLACE = {
+    "nagar", "road", "rd", "sector", "sec", "main", "marg", "colony", "phase", "market",
+    "mall", "complex", "bazar", "bazaar", "chowk", "block", "plaza", "tower", "near",
+    "opp", "area", "layout", "extension", "cross", "circle", "bypass", "highway", "nh",
+    "durian", "doors", "door", "furniture", "studio", "showroom", "store",
+} | _PLACE_STOPWORDS
+
+
+def _locality_words(s: dict) -> set:
+    """What names THIS store's place: its locality ("JP Nagar" → jp, jpnagar;
+    "Sector 49" → sector49), never a generic word or a bare number."""
+    toks = [_PLACE_ALIASES.get(w, w) for w in _tokens(s.get("location") or "")]
+    return {w for w in set(toks) | _joined(toks)
+            if w not in _GENERIC_PLACE and not w.isdigit() and len(w) >= 2}
+
+
+def named_store(vertical: str, text: str) -> dict | None:
+    """The one store of `vertical` a free-text message names by its locality —
+    "I want to visit the J P Nagar showroom", "kirtinagar store address",
+    "Marathali showroom" — or None. A city alone is not a store (see
+    city_stores). Used to answer a store question before the AI runs."""
+    vert = (vertical or "").strip().lower()
+    candidates = [s for s in _stores() if vert in (s.get("verticals") or [])]
+    toks = [_PLACE_ALIASES.get(w, w) for w in _tokens(text)]
+    words = {w for w in set(toks) | _joined(toks) if w not in _PLACE_STOPWORDS}
+
+    def names(s) -> bool:
+        return any(w in words or any(len(x) >= 6 and _close(w, x) for x in words)
+                   for w in _locality_words(s))
+    hits = [s for s in candidates if names(s)]
+    if len(hits) > 1:
+        city = _place_words(find_city(text))
+        same_city = [s for s in hits if city and city <= _place_words(s.get("city"))]
+        hits = same_city or hits
+    if len(hits) > 1:
+        primary = [s for s in hits if s.get("primary_vertical") == vert]
+        hits = primary if len(primary) == 1 else hits
+    return _result(hits[0], None) if len(hits) == 1 else None
+
+
+def city_stores(vertical: str, text: str) -> list:
+    """Every store of `vertical` in the city or region the message names
+    ("Mumbai" → Thane, Worli, Goregaon; "NCR" doors → Delhi, Gurugram), dedicated
+    stores first; [] when it names none."""
+    vert = (vertical or "").strip().lower()
+    candidates = [s for s in _stores() if vert in (s.get("verticals") or [])]
+    if _region_words(text):
+        hits = _match_region(candidates, text, vert)
+    else:
+        city = _place_words(find_city(text))
+        hits = [s for s in candidates if city and city <= _place_words(s.get("city"))]
+        hits = [s for s in hits if s.get("primary_vertical") == vert] or hits
+    return [_result(s, None) for s in hits]
 
 
 # A product line with this few stores of its own is answered with its whole
