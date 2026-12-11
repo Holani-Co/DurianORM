@@ -5985,66 +5985,68 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
     return {"handled": "store_fast_path", "how": found["how"], "stores": names}
 
 
-_VISIT_LINE = "furniture"
+_VISIT_LINES = ("furniture", "doors", "fhc")
 STORE_VISIT_REASK = ("Sorry, I couldn't find that location. Could you please share your "
                      "6-digit pincode so we can send you the nearest Durian store?")
 
 
-def _coco_for_pincode(line: str, pin: str) -> list:
-    """COCO store(s) for a pincode. The usual resolver first — it places the
-    shared-centroid metro pincodes with Durian's pincode sheet (ISS-739: 560037
-    → Marathahalli, not Banaswadi) — keeping its store when COCO, else the
-    nearest COCO to that store; nothing in range → nearest COCO to the pincode."""
-    r = store_locator.resolve(line, pincode=pin)
+def _coco_for_pincode(pin: str) -> list:
+    """COCO store(s), any vertical, nearest the pincode. A shared-centroid metro
+    pincode (ISS-739) is placed by the usual resolver with Durian's pincode
+    sheet (560037 → Marathahalli, not Banaswadi) and measured from the store
+    it picks; a pincode the sheet leaves open between stores gets the COCO
+    ones among them."""
+    loc = pincode_resolver.coords(pin)
+    if loc and not pincode_resolver.is_approximate(pin):
+        return store_locator.coco_near(loc)
+    r = store_locator.resolve("furniture", pincode=pin)
     if r and r.get("ambiguous"):
-        picks = [p for p in (store_locator.match_store(line, o) for o in r.get("options") or []) if p]
-        coco = [p for p in picks if store_locator.is_coco(p, line)]
+        picks = [p for p in (store_locator.match_store("furniture", o) for o in r.get("options") or []) if p]
+        coco = [p for p in picks if store_locator.is_coco(p)]
         if coco:
             return coco[:store_answer.MAX_CARDS]
         r = picks[0] if picks else None
-    if r:
-        if store_locator.is_coco(r, line):
-            return [r]
-        hit = store_locator.nearest_coco(line, store_locator.location_of(r))
-        if hit:
-            return [hit]
-    hit = store_locator.nearest_coco(line, pincode_resolver.coords(pin))
-    return [hit] if hit else []
+    return store_locator.coco_near((store_locator.location_of(r) if r else None) or loc)
 
 
 async def store_visit_find(text: str) -> dict | None:
-    """The store for the answer to "which store would you like to visit?" — a
-    COCO (company-owned) furniture store only, never a franchise / dealer one
-    (FB campaign: Varanasi 221105 got the FOFO Shivpur store). The store they
-    named, or a COCO store in the city they named, when it is COCO; otherwise
-    the nearest COCO store to the place (pincode, named store, city, area),
-    however far. None → the place can't be told."""
-    line = _VISIT_LINE
+    """The stores for the answer to "which store would you like to visit?":
+    COCO (company-owned) stores only, of any vertical, never a franchise /
+    dealer one (Varanasi 221105 got the FOFO Shivpur store). The nearest COCO
+    store to the place they gave — pincode, store name, city or area — however
+    far, with the COCO stores on the same site; the COCO stores of the city
+    they named. None → the place can't be told."""
     m = _PINCODE_IN_TEXT_RE.search(text or "")
     if m:
-        hit = _coco_for_pincode(line, re.sub(r"\s", "", m.group(0)))
+        hit = _coco_for_pincode(re.sub(r"\s", "", m.group(0)))
         if hit:
             return {"stores": hit, "how": "pincode"}
-    named = store_locator.named_store(line, text)
+    named = next((n for n in (store_locator.named_store(v, text) for v in _VISIT_LINES) if n), None)
     if named:
-        if store_locator.is_coco(named, line):
-            return {"stores": [named], "how": "named"}
-        hit = store_locator.nearest_coco(line, store_locator.location_of(named))
+        hit = store_locator.coco_near(store_locator.location_of(named))
+        if not hit and store_locator.is_coco(named):
+            hit = [named]
         if hit:
-            return {"stores": [hit], "how": "nearest COCO to the named store"}
-    in_city = store_locator.city_stores(line, text)
-    coco = [st for st in in_city if store_locator.is_coco(st, line)]
+            return {"stores": hit, "how": "named" if store_locator.is_coco(named)
+                    else "nearest COCO to the named store"}
+    in_city, seen = [], set()
+    for v in _VISIT_LINES:
+        for st in store_locator.city_stores(v, text):
+            if st["id"] not in seen:
+                seen.add(st["id"])
+                in_city.append(st)
+    coco = [st for st in in_city if store_locator.is_coco(st)]
     if coco:
         return {"stores": coco[:store_answer.MAX_CARDS], "how": "city"}
     for st in in_city:
-        hit = store_locator.nearest_coco(line, store_locator.location_of(st))
+        hit = store_locator.coco_near(store_locator.location_of(st))
         if hit:
-            return {"stores": [hit], "how": "nearest COCO to the city"}
+            return {"stores": hit, "how": "nearest COCO to the city"}
     area = store_answer.area_of(text) or (text if len(text.split()) <= 4 else "")
     if area.strip():
         got = await store_answer._area_pincode_llm(area, store_locator.find_city(text))
         pin = pincode_resolver.normalize_pincode(str(got.get("pincode") or ""))
-        hit = _coco_for_pincode(line, pin) if pin else None
+        hit = _coco_for_pincode(pin) if pin else None
         if hit:
             return {"stores": hit, "how": "area"}
     return None

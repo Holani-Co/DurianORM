@@ -489,15 +489,18 @@ def owner_store_type(owner_id, owner_name: str = "") -> str:
     return types.pop() if len(types) == 1 else ""
 
 
-def coco_stores(vertical: str = "furniture") -> list:
-    """Open company-owned (COCO) stores whose main line is `vertical`."""
-    vert = (vertical or "").strip().lower()
-    return [st for st in _stores() if st.get("primary_vertical") == vert
-            and str(st.get("store_type") or "").strip().lower() == "coco"]
+# COCO stores this close to the nearest one are on the same site (Goregaon:
+# furniture, Doors and FHC) and are sent together.
+COCO_TOGETHER_KM = 5
 
 
-def is_coco(result: dict, vertical: str = "furniture") -> bool:
-    return any(st["id"] == (result or {}).get("id") for st in coco_stores(vertical))
+def coco_stores() -> list:
+    """Open company-owned (COCO) stores, any vertical."""
+    return [st for st in _stores() if str(st.get("store_type") or "").strip().lower() == "coco"]
+
+
+def is_coco(result: dict) -> bool:
+    return any(st["id"] == (result or {}).get("id") for st in coco_stores())
 
 
 def location_of(result: dict):
@@ -507,10 +510,17 @@ def location_of(result: dict):
         else None
 
 
-def nearest_coco(vertical: str, loc) -> dict | None:
-    """The nearest COCO store of `vertical` to `loc` (lat, lon), however far."""
-    near = _in_range(coco_stores(vertical), loc, float("inf")) if loc else []
-    return _result(*near[0]) if near else None
+def coco_near(loc, limit: int = 3) -> list:
+    """The nearest COCO store to `loc` (lat, lon), however far, any vertical —
+    with the other COCO stores on the same site (within COCO_TOGETHER_KM of it)."""
+    near = _in_range(coco_stores(), loc, float("inf")) if loc else []
+    if not near:
+        return []
+    first = near[0][0]
+    same_site = [sd for sd in near if pincode_resolver.haversine_km(
+        first["lat"], first["lon"], sd[0]["lat"], sd[0]["lon"]) <= COCO_TOGETHER_KM]
+    same_site.sort(key=lambda sd: (sd[0].get("primary_vertical") != "furniture", sd[1]))
+    return [_result(*sd) for sd in same_site[:limit]]
 
 
 def upcoming(vertical: str, pincode=None, city: str = None) -> dict | None:
