@@ -5985,6 +5985,55 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
     return {"handled": "store_fast_path", "how": found["how"], "stores": names}
 
 
+async def store_visit_find(line: str, text: str) -> dict | None:
+    """The store(s) for the answer to "which store would you like to visit?":
+    a pincode → the nearest store; else a store's name, an area or a city
+    (store_answer.find). None → can't tell; the AI answers."""
+    m = _PINCODE_IN_TEXT_RE.search(text or "")
+    if m:
+        r = store_locator.resolve(line, pincode=re.sub(r"\s", "", m.group(0)))
+        if r and not r.get("ambiguous"):
+            return {"stores": [r], "how": "pincode"}
+        if r:
+            picks = [p for p in (store_locator.match_store(line, o) for o in r.get("options") or []) if p]
+            if 0 < len(picks) <= store_answer.MAX_CARDS:
+                return {"stores": picks, "how": "pincode"}
+    return await store_answer.find(line, text)
+
+
+async def _store_visit_reply(conv_id, channel, vertical, all_messages) -> dict | None:
+    """The customer tapped "Visit the store" and was asked where: one try at
+    sending that store's address. The ask is cleared either way, so a later
+    message about something else is never answered with a store card."""
+    new_texts, earlier, _ = _gate_split(all_messages)
+    text = " ".join(new_texts).strip()
+    if not text:
+        return None
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {"store_visit_ask_at": None})
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] conv {conv_id}: store-visit ask clear failed ({e})")
+    line = store_answer.line_of(text, _norm_line(vertical) or "furniture")
+    try:
+        found = await store_visit_find(line, text)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] conv {conv_id}: store-visit lookup failed ({e})")
+        return None
+    if not found:
+        return None
+    msg = store_answer.reply(found, reply_language({"language": _reply_language(new_texts, earlier)}),
+                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
+    names = ", ".join(s.get("card_name") or "" for s in found["stores"])
+    trace = [{"type": "policy", "source": "system", "visibility": "internal",
+              "label": "Flow", "detail": "Visit the store (FB campaign) — store address sent"},
+             {"type": "decision", "source": "rule", "visibility": "internal",
+              "label": "Store found", "detail": f"{found['how']}: {names}"}]
+    await _send(conv_id, channel, msg, 100, trace,
+                note=f"“Visit the store”: store address sent ({found['how']}: {names}).")
+    print(f"[agent] conv {conv_id}: store visit ({found['how']}) → {names}")
+    return {"handled": "store_visit_reply", "how": found["how"], "stores": names}
+
+
 async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict | None, dict]:
     """Files the customer just sent — an invoice, a bill, any document — read in
     code before the AI (ISS-858, chat 18990: a PDF invoice went to the photo
@@ -6158,6 +6207,19 @@ async def _handle_locked(conv, conv_id, channel, surface,
             await _leave_unanswered(conv, conv_id, {"meaning": ""},
                                     "a religious or festival greeting / blessing")
             return {"handled": "blessing_silent"}
+
+    # "Visit the store" (the FB campaign form message): the customer was asked
+    # for a pincode, area or store — their answer gets that store's address in
+    # code, before the scope gate (a bare pincode must never be left as unclear).
+    if surface != "comment" and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED \
+            and campaign_buttons.store_visit_pending(ca, datetime.now(timezone.utc).timestamp()):
+        visit = await _store_visit_reply(conv_id, channel, vertical, all_messages)
+        if visit:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            return visit
 
     # Understand-then-decide: read the new message(s) in any language, leave
     # out-of-scope ones unanswered, and hand the English meaning to the agent.

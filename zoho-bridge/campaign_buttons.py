@@ -27,7 +27,30 @@ DEFAULTS = {
         "note": "WOFX franchise expo invite — they will visit the expo",
         "no_deal_days": 30,
     },
+    # The FB campaign form message (crm_automation FB_CAMPAIGN_RULES): the
+    # customer already has a deal. Their next message (pincode, area or store
+    # name) is answered with that store's address card (store_visit_reply).
+    "Visit the store": {
+        "reply": ("Sure! Please share your pincode, your area, or the name of the Durian "
+                  "store you'd like to visit, and we'll send you the store address."),
+        "label": "fb-campaign-store-visit",
+        "note": "FB campaign form message — they want to visit a store; asked where",
+        "no_deal_days": 30,
+        "store_visit": True,
+    },
 }
+
+STORE_VISIT_HOURS = 48
+
+
+def store_visit_pending(custom_attributes: dict, now: float) -> bool:
+    """The customer tapped "Visit the store" and was asked where, in the last
+    STORE_VISIT_HOURS, and that has not been answered yet."""
+    try:
+        at = float((custom_attributes or {}).get("store_visit_ask_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return bool(at) and 0 <= now - at <= STORE_VISIT_HOURS * 3600
 
 
 def _norm(text: str) -> str:

@@ -11,7 +11,6 @@ const LinesEditor = defineAsyncComponent(() => import('./LinesEditor.vue'));
 const RulesEditor = defineAsyncComponent(() => import('./RulesEditor.vue'));
 const TeamEditor = defineAsyncComponent(() => import('./TeamEditor.vue'));
 const ActivityPanel = defineAsyncComponent(() => import('./ActivityPanel.vue'));
-const CouponsPanel = defineAsyncComponent(() => import('./CouponsPanel.vue'));
 const TestPanel = defineAsyncComponent(() => import('./TestPanel.vue'));
 const HistoryPanel = defineAsyncComponent(() => import('./HistoryPanel.vue'));
 
@@ -96,7 +95,7 @@ async function publish() {
 }
 
 const tabs = computed(() =>
-  ['rules', 'team', 'activity', 'coupons', 'test', 'history'].map(key => ({
+  ['rules', 'team', 'activity', 'test', 'history'].map(key => ({
     key,
     label: t(`CRM_AUTOMATION_CONFIG.TABS.${key.toUpperCase()}`),
   }))
@@ -273,11 +272,6 @@ const tabs = computed(() =>
       </template>
 
       <ActivityPanel v-else-if="activeTab === 'activity'" :runs="data.runs" />
-      <CouponsPanel
-        v-else-if="activeTab === 'coupons'"
-        :coupons="data.coupons"
-        :settings="data.doc.coupons"
-      />
       <TestPanel v-else-if="activeTab === 'test'" :rules="data.doc.rules" />
       <HistoryPanel v-else @restored="load" />
     </div>
