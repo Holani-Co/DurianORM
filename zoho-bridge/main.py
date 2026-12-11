@@ -77,6 +77,7 @@ import catalog_import
 import catalog_sync
 import crm_automation
 import store_locator
+import website_stores
 import store_maps
 
 crm_state.init()     # round-robin counters for govt/bulk owner rotation
@@ -393,6 +394,8 @@ async def _start_reviews_poller():
     # Durian item codes (Workspaces + main range) from durian.in, daily — so a
     # code like RICH/37827/HB is read as a product, not an order (ISS-647).
     asyncio.create_task(item_codes.run_forever())
+    # Which stores are open, from durian.in's own store locator, daily (ISS-889).
+    asyncio.create_task(website_stores.run_forever())
 
 
 @app.on_event("shutdown")
@@ -7789,7 +7792,7 @@ async def admin_owner_sync(x_routing_admin_secret: Optional[str] = Header(None))
     """Owner slots (routing config + stores) whose Zoho user is deactivated or
     deleted, with suggested successors — Settings panel + daily alert email."""
     _require_routing_admin(x_routing_admin_secret)
-    return owner_sync.audit()
+    return {**owner_sync.audit(), "store_sync_problems": website_stores.problems()}
 
 
 @app.post("/admin/owner-sync/run")
@@ -7971,10 +7974,11 @@ def _validate_stores_doc(doc) -> dict:
                     continue
                 if sid not in ids:
                     warnings.append(f"stores.{sid}: unknown store id — it will be ignored.")
-                if "disabled" in edit and not isinstance(edit["disabled"], bool):
-                    errors.append(f"stores.{sid}: disabled must be true or false.")
+                for switch in ("disabled", "keep_on"):
+                    if switch in edit and not isinstance(edit[switch], bool):
+                        errors.append(f"stores.{sid}: {switch} must be true or false.")
                 for field, val in edit.items():
-                    if field == "disabled":
+                    if field in ("disabled", "keep_on"):
                         continue
                     if field not in store_locator.EDITABLE_FIELDS:
                         warnings.append(f"stores.{sid}: '{field}' is not editable — ignored.")
@@ -8020,6 +8024,7 @@ async def admin_stores_config_get(x_routing_admin_secret: Optional[str] = Header
     _require_routing_admin(x_routing_admin_secret)
     return {
         "effective":       store_locator.all_stores(),
+        "website_sync":    website_stores.status(),
         "override":        config_store.get_active_override(config_store.STORES),
         "active_version":  config_store.active_version(config_store.STORES),
         "verticals":       list(store_locator.VERTICALS),
@@ -8050,6 +8055,15 @@ async def admin_stores_config_zoho_owners(x_routing_admin_secret: Optional[str] 
             owners, error = [], str(e)[:300]
         _zoho_owners_cache.update(at=now, owners=owners, error=error)
     return {"owners": _zoho_owners_cache["owners"], "error": _zoho_owners_cache["error"]}
+
+
+@app.post("/admin/stores-config/website-sync")
+async def admin_stores_config_website_sync(x_routing_admin_secret: Optional[str] = Header(None)):
+    """Re-read the open stores from durian.in now ("Check durian.in now" in
+    Settings → Stores). Applied only when it passes the same checks as the
+    daily sync; returns the sync status."""
+    _require_routing_admin(x_routing_admin_secret)
+    return await website_stores.refresh()
 
 
 @app.post("/admin/stores-config/validate")

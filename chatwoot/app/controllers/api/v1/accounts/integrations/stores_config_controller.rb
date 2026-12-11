@@ -45,6 +45,13 @@ class Api::V1::Accounts::Integrations::StoresConfigController < Api::V1::Account
     proxy_get('/admin/stores-config/zoho-owners')
   end
 
+  # POST .../stores_config/website_sync — re-read the open stores from
+  # durian.in now ("Check durian.in now"); the bridge applies it only if it
+  # looks right and returns the sync status.
+  def website_sync
+    proxy_post('/admin/stores-config/website-sync', '{}')
+  end
+
   private
 
   def check_admin_authorization

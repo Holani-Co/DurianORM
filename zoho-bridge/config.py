@@ -1132,6 +1132,20 @@ FORWARD_CONFIRM_SENDERS = _csv("FORWARD_CONFIRM_SENDERS")
 OWNER_SYNC_HOUR   = int(os.environ.get("OWNER_SYNC_HOUR", "8"))
 OWNER_SYNC_MINUTE = int(os.environ.get("OWNER_SYNC_MINUTE", "45"))
 
+# ── Open stores from durian.in (website_stores.py) ─────────────────────────
+# The website's own store locator decides which stores are open (ISS-889):
+# a store it no longer lists is not shown to customers or used for deals; one
+# it lists that we don't have is added. Settings → Stores still wins. A fetch
+# that fails or looks wrong (fewer than MIN_COUNT, or under MIN_RATIO of the
+# last good list) is not applied. Off → the built-in registry as before.
+WEBSITE_STORES_SYNC_ENABLED = _bool("WEBSITE_STORES_SYNC_ENABLED", "true")
+WEBSITE_STORES_URL = os.environ.get(
+    "WEBSITE_STORES_URL", "https://www.durian.in/backend/api/front/v1/store-locator/")
+WEBSITE_STORES_MIN_COUNT = int(os.environ.get("WEBSITE_STORES_MIN_COUNT", "40"))
+WEBSITE_STORES_MIN_RATIO = float(os.environ.get("WEBSITE_STORES_MIN_RATIO", "0.8"))
+WEBSITE_STORES_MATCH_KM = float(os.environ.get("WEBSITE_STORES_MATCH_KM", "0.5"))
+WEBSITE_STORES_HOUR = int(os.environ.get("WEBSITE_STORES_HOUR", "8"))
+
 # ── WhatsApp idle follow-up + auto-resolve (idle_followup.py) ──────────────
 # Chats the AI owns whose customer went quiet: ONE chat-aware follow-up ~N hours
 # after their last message (inside WhatsApp's 24h window, never at night), then

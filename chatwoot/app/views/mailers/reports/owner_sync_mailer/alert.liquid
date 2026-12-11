@@ -1,5 +1,13 @@
 <tr>
   <td>
+    {% for s in store_sync %}
+    <h1 style="color: #0F172A; font-size: 22px; line-height: 30px; margin: 0 0 6px;">{{ s.what }}</h1>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 12px 0;">{{ s.detail }}</p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 20px;">
+      The bot is using {{ s.using }}. Check durian.in's store page, then use "Check durian.in now" in Settings → Stores.
+    </p>
+    {% endfor %}
+    {% if problems.size > 0 %}
     <h1 style="color: #0F172A; font-size: 22px; line-height: 30px; margin: 0 0 6px;">Deal owners inactive in Zoho</h1>
     <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 12px 0;">Hello,</p>
     <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 12px;">
@@ -18,5 +26,6 @@
       {% endfor %}
     </table>
     <p style="color: #64748B; font-size: 12px; line-height: 18px; margin: 12px 0 0;">Zoho users last synced {{ synced_at }}.</p>
+    {% endif %}
   </td>
 </tr>
