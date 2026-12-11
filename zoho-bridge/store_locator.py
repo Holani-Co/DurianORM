@@ -490,8 +490,8 @@ def owner_store_type(owner_id, owner_name: str = "") -> str:
 
 
 # COCO stores this close to the nearest one are on the same site (Goregaon:
-# furniture, Doors and FHC) and are sent together.
-COCO_TOGETHER_KM = 5
+# furniture, Doors and FHC, 0–0.1 km apart) and are sent together.
+COCO_TOGETHER_KM = 1
 
 
 def coco_stores() -> list:

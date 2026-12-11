@@ -5988,6 +5988,8 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
 _VISIT_LINES = ("furniture", "doors", "fhc")
 STORE_VISIT_REASK = ("Sorry, I couldn't find that location. Could you please share your "
                      "6-digit pincode so we can send you the nearest Durian store?")
+STORE_VISIT_REASK_AREA = ("Sorry, I couldn't find that pincode. Could you please tell us your "
+                          "area and city so we can send you the nearest Durian store?")
 
 
 def _coco_for_pincode(pin: str) -> list:
@@ -5999,6 +6001,24 @@ def _coco_for_pincode(pin: str) -> list:
     loc = pincode_resolver.coords(pin)
     if loc and not pincode_resolver.is_approximate(pin):
         return store_locator.coco_near(loc)
+    # Durian's pincode sheet names the showroom for pincodes the map can't
+    # place (400062 Goregaon West has no point of its own): start from it.
+    tagged = store_locator._tagged_store_ids(pin)
+    for st in store_locator._stores():
+        if st["id"] in tagged and st.get("lat") is not None and st.get("lon") is not None:
+            return store_locator.coco_near((st["lat"], st["lon"]))
+    # …or the place the sheet's tag names, when its old store id is gone
+    # ("Jaipur" → today's Jaipur store; "Ghitorni - SR" → Delhi Ghitorni).
+    place = re.sub(r"\s*-\s*SR\s*$", "", pincode_resolver.furniture_tag(pin) or "", flags=re.I).strip()
+    if place:
+        words = place.lower()
+        named = [{"id": st["id"]} for st in store_locator._stores()
+                 if words in f"{st.get('card_name') or st.get('name')} {st.get('city') or ''}".lower()]
+        for v in _VISIT_LINES:
+            for st in store_locator.city_stores(v, place) + [store_locator.named_store(v, place)] + named:
+                hit = store_locator.coco_near(store_locator.location_of(st)) if st else []
+                if hit:
+                    return hit
     r = store_locator.resolve("furniture", pincode=pin)
     if r and r.get("ambiguous"):
         picks = [p for p in (store_locator.match_store("furniture", o) for o in r.get("options") or []) if p]
@@ -6078,8 +6098,10 @@ async def _store_visit_reply(conv_id, channel, vertical, all_messages, ca) -> di
     if reask:
         trace = [{"type": "policy", "source": "system", "visibility": "internal",
                   "label": "Flow", "detail": "Visit the store (FB campaign) — place not found, pincode asked"}]
-        await _send(conv_id, channel, STORE_VISIT_REASK, 100, trace,
-                    note="“Visit the store”: couldn't place their answer — asked for a pincode.")
+        had_pin = bool(_PINCODE_IN_TEXT_RE.search(text))
+        await _send(conv_id, channel, STORE_VISIT_REASK_AREA if had_pin else STORE_VISIT_REASK, 100, trace,
+                    note="“Visit the store”: couldn't place their answer — asked for "
+                         + ("their area and city." if had_pin else "a pincode."))
         return {"handled": "store_visit_reask"}
     if not found:
         return None

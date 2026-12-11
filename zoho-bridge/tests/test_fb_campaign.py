@@ -84,7 +84,7 @@ _STORES = [
      "lat": 26.85, "lon": 80.95},
     {"id": "coco-pune-doors", "name": "Doors Baner", "card_name": "Doors - Pune - Baner", "city": "Pune",
      "primary_vertical": "doors", "verticals": ["doors"], "store_type": "coco",
-     "lat": 18.57, "lon": 73.79},
+     "lat": 18.561, "lon": 73.781},
 ]
 
 
@@ -110,6 +110,8 @@ def test_store_visit_sends_coco_stores_of_any_vertical(monkeypatch):
     assert run("Varanasi")["stores"][0]["id"] == "coco-patna"     # FOFO-only city
     assert run("Lucknow")["stores"][0]["id"] == "coco-doors"      # a COCO Doors store counts
     assert run("blah blah") is None
+    monkeypatch.setattr(store_locator, "_tagged_store_ids", lambda pin: {"fofo-near"} if pin == "221999" else set())
+    assert run("221999")["stores"][0]["id"] == "coco-patna"     # unmapped pincode, placed by the sheet
     assert {st["id"] for st in store_locator.coco_stores()} == {
         "coco-patna", "coco-pune", "coco-doors", "coco-pune-doors"}
 
@@ -140,5 +142,7 @@ def test_store_visit_reply_sends_card_reasks_once_then_ai(monkeypatch):
     assert reply({})["handled"] == "store_visit_reask" and sent[-1] == social_agent.STORE_VISIT_REASK
     assert attrs[-1] == {"store_visit_reasked": True}
     assert reply({"store_visit_reasked": True}) is None             # second miss → the AI
+    msgs[1]["content"] = "400999"                                   # a pincode we can't place → area asked
+    assert reply({})["handled"] == "store_visit_reask" and sent[-1] == social_agent.STORE_VISIT_REASK_AREA
     msgs[1]["content"] = "what is the price of a sofa?"
-    assert reply({}) is None and len(sent) == 2
+    assert reply({}) is None and len(sent) == 3
