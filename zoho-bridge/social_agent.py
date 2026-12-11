@@ -47,6 +47,7 @@ import social_store_templates
 import store_link_followup
 import store_locator
 import campaign_buttons
+import chat_invoice
 import website_search
 import item_codes
 import campaign_leads
@@ -3027,13 +3028,19 @@ async def _generate_room_preview(room_image_url: str, product_image_url: str,
                                   swatch=swatch)
 
 
+def _stored_docs(ca: dict, message_id) -> list:
+    """Documents already read from this message (extracted_documents)."""
+    return [d for d in (ca or {}).get("extracted_documents") or []
+            if str(d.get("message_id")) == str(message_id)]
+
+
 def _latest_photo_url(ctx) -> str | None:
     """The most recent incoming photo/screenshot we CAN view (not a reel /
     video / story). Returns its data_url (a fetchable URL) or None."""
     for m in reversed(ctx.get("all_messages") or []):
         if m.get("message_type") not in (0, "incoming"):
             continue
-        atts = m.get("attachments") or []
+        atts = [a for a in (m.get("attachments") or []) if not chat_invoice.is_document(a)]
         if not atts or _is_unviewable_media(m):
             continue
         url = (atts[0] or {}).get("data_url")
@@ -3217,11 +3224,12 @@ async def _sk_look_at_photo(ctx, **_) -> dict:
         # the customer's problem: no "please resend", no hand-over just for
         # this (conv 12610 got both, for a festival greeting card).
         return {"looked": False,
-                "note": "the photo could not be checked right now (temporary) — "
-                        "do NOT guess or describe it, do NOT ask them to resend "
-                        "it and do NOT hand over just for this: answer what they "
-                        "wrote; if you need to know the product, ask them its "
-                        "name or what they are looking for"}
+                "note": "say NOTHING about the photo itself — never that it "
+                        "could not be checked, opened or read (ISS-858), do not "
+                        "describe it, do not ask them to resend it and do not "
+                        "hand over just for this: answer what they wrote; if "
+                        "you need to know the product, ask them its name or "
+                        "what they are looking for"}
     if not out.get("is_product"):
         return {"looked": True, "is_product": False, "category": "",
                 "description": str(out.get("description") or "")[:200],
@@ -4224,6 +4232,8 @@ def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
         return comment_violation(reply), confidence
     if reasks_known_details(reply, prof, location_ask_ok, conv_id, chat_held):
         return "reply re-asks for details we already hold", confidence
+    if chat_invoice.CANT_READ_RE.search(reply or ""):
+        return "reply says we can't read what the customer sent", confidence
     if link_violation(reply, sources):
         return "reply contains a non-allowlisted link", confidence
     if not (routed or wrote_this_turn) and unbacked_claim(reply):
@@ -5412,6 +5422,8 @@ def _silent_photo_burst(all_messages) -> list | None:
             return None
         if profile_mod.msg_attrs(m).get("shared_post_caption") or _is_unviewable_media(m):
             return None
+        if any(chat_invoice.is_document(a) for a in m.get("attachments") or []):
+            return None     # a PDF / file is not a photo (ISS-858)
         url = ((m.get("attachments") or [{}])[0] or {}).get("data_url")
         if not url:
             return None
@@ -5973,6 +5985,63 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
     return {"handled": "store_fast_path", "how": found["how"], "stores": names}
 
 
+async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict | None, dict]:
+    """Files the customer just sent — an invoice, a bill, any document — read in
+    code before the AI (ISS-858, chat 18990: a PDF invoice went to the photo
+    check and the reply said "we're unable to check the attached invoice right
+    now", after the complaint was already raised).
+
+    Returns (handled, read): `handled` when the turn is over — the files went
+    onto the complaint ticket raised in this chat and the customer got one
+    fixed line; else None, with `read` = {message id: [what was read]} for the
+    agent's transcript (an empty list: nothing could be read)."""
+    pairs = chat_invoice.to_read(all_messages, ca)
+    if not pairs:
+        return None, {}
+    read: dict = {}
+    for m, _att in pairs:
+        if m.get("id") in read:
+            continue
+        docs = []
+        if document_reader_hook:
+            try:
+                docs = await asyncio.wait_for(document_reader_hook(
+                    conv_id, m.get("id"), m.get("content") or "",
+                    m.get("attachments") or []), timeout=60) or []
+            except Exception as e:  # noqa: BLE001
+                print(f"[agent] invoice read failed for conv {conv_id}: {e}")
+        read[m.get("id")] = docs
+    ticket = chat_invoice.open_ticket(
+        ca, lambda at: partnership_forward._recent(at, config.COMPLAINT_REFORWARD_DAYS))
+    if not (ticket and chat_invoice.only_about_the_file(all_messages)
+            and config.SOCIAL_AUTO_SEND_ENABLED):
+        return None, read
+    docs = [d for ds in read.values() for d in ds]
+    files = [a for _m, a in pairs]
+    added = False
+    if complaint_files_hook:
+        try:
+            added = await complaint_files_hook(ticket, conv_id, docs, files)
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] complaint file add failed for conv {conv_id}: {e}")
+    new_texts, earlier, _ = _gate_split(all_messages)
+    lang = reply_language({"language": _reply_language(new_texts, earlier)})
+    number = str(ticket.get("number") or "")
+    trace = [{"type": "policy", "source": "system", "visibility": "internal",
+              "label": "Flow", "detail": f"File sent on {channel} after the complaint was "
+                                         "raised — handled before the AI"},
+             {"type": "decision", "source": "rule", "visibility": "internal",
+              "label": "Added to the complaint ticket" if added else "Complaint ticket",
+              "detail": f"#{number}: " + ("; ".join(chat_invoice.facts(d) for d in docs)
+                                          or "file not read")}]
+    await _send(conv_id, channel, chat_invoice.added_line(number, lang), 100, trace,
+                note=(f"File added to complaint ticket #{number}." if added else
+                      f"⚠️ The file could NOT be added to Zoho ticket #{number} — "
+                      "please attach it from the chat."))
+    print(f"[agent] conv {conv_id}: file(s) → complaint ticket #{number} (added={added})")
+    return {"handled": "file_added_to_complaint", "ticket": number, "added": added}, read
+
+
 async def _handle_locked(conv, conv_id, channel, surface,
                          latest_message, latest_msg_id, rerun_ok: bool = True) -> dict:
     now = profile_mod.now()
@@ -6025,6 +6094,17 @@ async def _handle_locked(conv, conv_id, channel, surface,
             if await _resolve_spam_photos(conv, conv_id, assignee.get("name") or ""):
                 return {"handled": "spam_photo_resolved", "owner": "human"}
         return {"ignored": True, "reason": "assigned_to_human"}
+
+    # ── Invoices / bills / documents: read in code first (ISS-858) ──────────
+    invoice_read: dict = {}
+    if surface != "comment":
+        done, invoice_read = await _invoice_step(conv, conv_id, channel, all_messages, ca)
+        if done:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            return done
 
     # Guardrail (conv 8457): a photo / shared post that isn't one of ours and
     # isn't a product, with no text (e.g. a customer's selfie), gets NO reply
@@ -6191,7 +6271,12 @@ async def _handle_locked(conv, conv_id, channel, surface,
         if cap:      # a shared post IS intent — make it visible to the model
             content = f"[shared a Durian post: {str(cap)[:200]}] {content}".strip()
         elif m.get("attachments") and m.get("message_type") in (0, "incoming"):
-            if _is_unviewable_media(m):
+            if m.get("id") in invoice_read or any(
+                    chat_invoice.is_document(a) for a in m.get("attachments") or []):
+                # A file / invoice: what was read, never "a photo" (ISS-858).
+                marker = chat_invoice.agent_marker(invoice_read.get(m.get("id")) or
+                                                   _stored_docs(ca, m.get("id")))
+            elif _is_unviewable_media(m):
                 marker = _ASK_FOR_SCREENSHOT
             elif config.PRODUCT_VISION_ENABLED:
                 marker = _PHOTO_LOOK
@@ -6718,6 +6803,22 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "detail": "Took out a request for details the customer already "
                                     f"gave; sent the rest. Draft was: {reply[:300]}"})
             reply = trimmed
+    if chat_invoice.CANT_READ_RE.search(reply or ""):
+        # Never tell a customer we can't read / open what they sent (ISS-858):
+        # drop that sentence; nothing else left and a complaint is raised here
+        # → say it is with the complaint team.
+        trimmed = chat_invoice.drop_cant_read(reply)
+        ticket = chat_invoice.open_ticket(
+            ca, lambda at: partnership_forward._recent(at, config.COMPLAINT_REFORWARD_DAYS))
+        if not says_something(trimmed) and ticket:
+            trimmed = chat_invoice.added_line(str(ticket.get("number") or ""),
+                                              reply_language(understood))
+        if says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "\"Can't read it\" removed",
+                          "detail": "Removed a line saying we can't read / open what the "
+                                    f"customer sent. Draft was: {reply[:300]}"})
+            reply = trimmed
     if surface != "comment":
         trimmed = drop_repeated_links(reply, all_messages, latest_message)
         if trimmed != reply and says_something(trimmed):
@@ -6920,6 +7021,11 @@ _HANDOFF_SENT_ATTR = "agent_handoff_sent_at"
 # "number", "paused", "reused"} — raises the Zoho Desk ticket for a complaint
 # hand-over. None (e.g. in isolated tests) → no ticket.
 complaint_ticket_hook = None
+# main registers these (ISS-858): read the invoices / bills in one chat message
+# (main.extract_and_store) and put files on the chat's complaint ticket
+# (main._add_files_to_complaint).
+document_reader_hook = None
+complaint_files_hook = None
 # Set with it when that hand-over also landed with a team (no agent-needed flag
 # then), so the line is still not re-sent; cleared when the conversation resolves.
 _HANDOFF_ROUTED_ATTR = "agent_handoff_routed"

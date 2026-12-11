@@ -957,7 +957,9 @@ def test_look_at_photo_failure_is_not_a_handover(monkeypatch):
     monkeypatch.setattr(sa, "_vision_verdict", failed)
     out = asyncio.run(sa.SKILLS["look_at_photo"]["handler"]({}))
     assert out["looked"] is False and "escalate" not in out
-    assert "do NOT ask them to resend" in out["note"]
+    assert "do not ask them to resend" in out["note"]
+    # never an echo-able "couldn't check it / won't guess" (ISS-858)
+    assert "never that it could not be checked" in out["note"] and "guess" not in out["note"]
     # vision switched off entirely still hands over, as before
     monkeypatch.setattr(sa.config, "PRODUCT_VISION_ENABLED", False)
     assert asyncio.run(sa.SKILLS["look_at_photo"]["handler"]({}))["escalate"] is True

@@ -51,6 +51,7 @@ import social_agent
 import whatsapp_fhc
 import retail_showrooms as retail
 import document_extractor
+import chat_invoice
 import summarizer
 import tracing
 import zoho
@@ -2462,6 +2463,48 @@ async def _agent_complaint_ticket(conv_id: int, conv: dict, details: str = "",
 social_agent.complaint_ticket_hook = _agent_complaint_ticket
 
 
+async def _add_files_to_complaint(ticket: dict, conv_id: int, docs: list,
+                                  attachments: list) -> bool:
+    """A file the customer sent in the chat after their complaint ticket was
+    raised goes onto that Zoho Desk ticket: the file itself, plus a comment
+    with what was read from it and a link to the chat (ISS-858). Registered as
+    social_agent.complaint_files_hook. True when the comment was added."""
+    ticket_id = str(ticket.get("id") or "")
+    if not ticket_id:
+        return False
+    uploaded = []
+    for att in attachments[:5]:
+        try:
+            data, mime = await document_extractor._download(att.get("data_url") or "")
+            if not data or len(data) > document_extractor.MAX_ATTACHMENT_BYTES:
+                continue
+            name = (att.get("file_name") or att.get("data_url") or "file").split("/")[-1]
+            name = name.split("?")[0] or "file"
+            await zoho.upload_ticket_attachment(ticket_id, name, data, mime or
+                                                "application/octet-stream")
+            uploaded.append(name)
+        except Exception as e:  # noqa: BLE001
+            print(f"[zoho] file upload to ticket {ticket_id} failed for conv {conv_id}: {e}")
+    read = "".join(f"<li>{html.escape(chat_invoice.facts(d))}</li>" for d in docs)
+    link = (f"{config.CHATWOOT_PUBLIC_URL.rstrip('/')}/app/accounts/"
+            f"{config.CHATWOOT_ACCOUNT_ID}/conversations/{conv_id}")
+    body = ("<p>The customer shared " + (f"{len(attachments)} file(s)" if attachments
+                                         else "a file") + " in the chat.</p>"
+            + (f"<ul>{read}</ul>" if read else "")
+            + (f"<p>Attached here: {html.escape(', '.join(uploaded))}</p>" if uploaded
+               else "<p>Open the chat to see the file.</p>")
+            + f'<p><a href="{link}">Open the conversation in ORM</a></p>')
+    try:
+        await zoho.add_comment_to_ticket(ticket_id, body)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[zoho] complaint file comment failed for conv {conv_id}: {e}")
+        return bool(uploaded)
+
+
+social_agent.complaint_files_hook = _add_files_to_complaint
+
+
 # ── BMS order lookup (existing_order_enquiry flow) ─────────────────────────
 # When a customer emails about an existing order, the bridge tries to fetch
 # their order(s) from BMS and DRAFTS everything for the agent — the order
@@ -4478,60 +4521,74 @@ async def _maybe_extract_documents(data: dict) -> None:
         if not has_media and not document_extractor.text_looks_billish(content):
             return
 
-        # Idempotency: source keys of everything already extracted on this
-        # conversation. Webhook payload may be stale, so refetch.
+        await extract_and_store(conv_id, message_id, content, attachments)
+    except Exception as e:  # noqa: BLE001 — fire-and-forget task, never raise
+        print(f"[docs] extraction task failed: {type(e).__name__}: {e}")
+
+
+async def extract_and_store(conv_id: int, message_id, content: str,
+                            attachments: list) -> list[dict]:
+    """Read the bills / invoices in one message, store them on the
+    conversation (extracted_documents) with a private note, and return every
+    document read from that message — new or already stored. Also the chat
+    agent's document_reader_hook (ISS-858): the email path used to be the only
+    caller."""
+    # Idempotency: source keys of everything already extracted on this
+    # conversation. Webhook payload may be stale, so refetch.
+    try:
+        conv_data = await chatwoot.get_conversation(conv_id)
+        existing_docs = (conv_data.get("custom_attributes") or {}) \
+            .get("extracted_documents") or []
+    except Exception:
+        existing_docs = []
+    seen_keys = {d.get("source_key") for d in existing_docs}
+
+    # Runs in a detached task, so nest via explicit ids (not OTel context).
+    _lf = tracing.message_parent(conv_id, message_id, name="document-extraction")
+    results = await document_extractor.extract_for_message(
+        content, attachments, message_id, seen_keys, lf_parent=_lf
+    )
+    earlier = [d for d in existing_docs if str(d.get("message_id")) == str(message_id)]
+    if not results:
+        return earlier
+
+    for doc in results:
+        doc["extracted_at"] = _now_iso()
+        doc["message_id"] = message_id
+
+    # Persist under the lock: re-read the authoritative array, drop any
+    # result another concurrent task already stored (webhook retries),
+    # then merge newest-first, deduped by source_key, capped — same
+    # shape discipline as zoho_tickets. The slow LLM work above stays
+    # OUTSIDE the lock; only the read-merge-write is serialised.
+    async with _EXTRACTION_WRITE_LOCK:
         try:
             conv_data = await chatwoot.get_conversation(conv_id)
             existing_docs = (conv_data.get("custom_attributes") or {}) \
                 .get("extracted_documents") or []
         except Exception:
-            existing_docs = (conv.get("custom_attributes") or {}) \
-                .get("extracted_documents") or []
-        seen_keys = {d.get("source_key") for d in existing_docs}
-
-        # Runs in a detached task, so nest via explicit ids (not OTel context).
-        _lf = tracing.message_parent(conv_id, message_id, name="document-extraction")
-        results = await document_extractor.extract_for_message(
-            content, attachments, message_id, seen_keys, lf_parent=_lf
-        )
+            pass  # keep the pre-extraction snapshot from above
+        stored_keys = {d.get("source_key") for d in existing_docs}
+        results = [r for r in results if r.get("source_key") not in stored_keys]
         if not results:
-            return
+            return earlier
+        merged = (results + existing_docs)[:MAX_TRACKED_DOCUMENTS]
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "extracted_documents": merged,
+        })
 
-        for doc in results:
-            doc["extracted_at"] = _now_iso()
-            doc["message_id"] = message_id
+    for doc in results:
+        try:
+            await chatwoot.post_private_note(conv_id, _format_document_note(doc))
+        except Exception as e:
+            print(f"[docs] private note failed for conv {conv_id}: {e}")
 
-        # Persist under the lock: re-read the authoritative array, drop any
-        # result another concurrent task already stored (webhook retries),
-        # then merge newest-first, deduped by source_key, capped — same
-        # shape discipline as zoho_tickets. The slow LLM work above stays
-        # OUTSIDE the lock; only the read-merge-write is serialised.
-        async with _EXTRACTION_WRITE_LOCK:
-            try:
-                conv_data = await chatwoot.get_conversation(conv_id)
-                existing_docs = (conv_data.get("custom_attributes") or {}) \
-                    .get("extracted_documents") or []
-            except Exception:
-                pass  # keep the pre-extraction snapshot from above
-            stored_keys = {d.get("source_key") for d in existing_docs}
-            results = [r for r in results if r.get("source_key") not in stored_keys]
-            if not results:
-                return
-            merged = (results + existing_docs)[:MAX_TRACKED_DOCUMENTS]
-            await chatwoot.merge_custom_attributes(conv_id, {
-                "extracted_documents": merged,
-            })
+    print(f"[docs] conv {conv_id}: extracted {len(results)} document(s) "
+          f"({', '.join(d.get('document_type') or '?' for d in results)})")
+    return results + earlier
 
-        for doc in results:
-            try:
-                await chatwoot.post_private_note(conv_id, _format_document_note(doc))
-            except Exception as e:
-                print(f"[docs] private note failed for conv {conv_id}: {e}")
 
-        print(f"[docs] conv {conv_id}: extracted {len(results)} document(s) "
-              f"({', '.join(d.get('document_type') or '?' for d in results)})")
-    except Exception as e:  # noqa: BLE001 — fire-and-forget task, never raise
-        print(f"[docs] extraction task failed: {type(e).__name__}: {e}")
+social_agent.document_reader_hook = extract_and_store
 
 
 # ── Handler: first incoming message → spam pipeline + classify + assign ───
