@@ -3,7 +3,9 @@
 # with the replacement the bridge suggests. Deals no longer fail on such owners
 # (the bridge swaps them at deal time), but a person still has to pick the
 # permanent owner. Recipients come from OWNER_SYNC_ALERT_RECIPIENTS; with none
-# set, or nothing to report, the job sends nothing.
+# set, or nothing to report, the job sends nothing. The same email reports a
+# failing store-list sync with durian.in (ISS-889), which keeps the last good
+# list until someone checks.
 class Reports::SendOwnerSyncAlertJob < ApplicationJob
   queue_as :scheduled_jobs
 
@@ -11,7 +13,7 @@ class Reports::SendOwnerSyncAlertJob < ApplicationJob
     return if recipients.empty?
 
     report = fetch_report
-    return if report.blank? || Array(report['problems']).empty?
+    return if report.blank? || (Array(report['problems']).empty? && Array(report['store_sync_problems']).empty?)
 
     Reports::OwnerSyncMailer.alert(recipients, report).deliver_now
   end

@@ -63,7 +63,7 @@ Claude / ChatGPT ──HTTPS──▶ Durian OS /mcp (168.144.81.194; the person
    never 401.
 10. **One log line** per AI request on Rails' stdout (`ai {...}`), refusals included, never the pass or the path; a
     write tool's line also says its outcome (`write`: `done`, `failed` or `refused`).
-11. **The tools.** 165 reads offered, 191 writes of which 26 offered to a Full connection and 165 listed and refused with a
+11. **The tools.** 165 reads offered, 192 writes of which 26 offered to a Full connection and 166 listed and refused with a
     reason, 414 browser-only: 770 registry entries.
 12. **The MCP server.** `mcp_server/` at the repository root (Content Studio's sidecar, with tools generated from
     `tools.json`), systemd `orm-mcp` on 127.0.0.1:8432, its own venv `/opt/orm-mcp/venv` and its own `.env` holding
@@ -360,7 +360,7 @@ YAML or Rails' environment.
   path and body arguments; every refused write has one of the six reasons and each reason is used; the writes that reach
   a customer, call a paid model or an outside system, are bulk or delete conversations or contacts are refused;
   the message route is pinned to `private: true` and named `add_private_note`;
-- the counts are pinned (165 reads, 12 of them POST, 191 writes: 26 offered and 165 refused, and the browser-only count
+- the counts are pinned (165 reads, 12 of them POST, 192 writes: 26 offered and 166 refused, and the browser-only count
   `bin/rails routes` gives);
 - `mcp_server/tools.json` is what the rake task makes, and this page names every read and write tool;
 - the AI middleware is the last in the stack.
@@ -436,7 +436,7 @@ browser session gets the same shape (`auth_kind` `session`, `client` and `ceilin
 
 ## 11. The tools
 
-**770 registry entries: 165 read tools (offered), 191 writes (26 offered to a Full connection, 165 listed and refused with a
+**771 registry entries: 165 read tools (offered), 192 writes (26 offered to a Full connection, 166 listed and refused with a
 reason) and 414 browser-only (147 in the signed-in API, 267 outside it).** The signed-in API part is `config/routes.rb` at 1e8454937
 (497 actions) plus MFA's 5 and the new `ai#me`. The part outside it (devise, Active Storage, Action Mailbox, mounts,
 widget, platform, super admin, webhooks) is exactly what `bin/rails routes` mounts with enterprise on; the spec pins
@@ -712,7 +712,7 @@ account.
 | `list_forwarded_email_categories` | List forwarded email categories | GET `{v1}/forwarded_email_report/categories` | Reports | The email categories the Forwarded Emails report covers, from the bridge's routing rules. |
 | `get_my_year_in_review` | Show my year in review | GET `{v2}/year_in_review` | Any member | The person's Year in Review for one year: conversations handled, busiest times and highlights. |
 
-### 11.3 Write tools (191: 26 offered, 165 refused)
+### 11.3 Write tools (192: 26 offered, 166 refused)
 
 A write is a tool only for a pass with Full access (`max_level` `administer`, a Full connection in Durian OS). On a lower pass
 the gate and the MCP server both refuse it in plain words (section 6) and `ai/me` does not list it. On a Full connection ORM
@@ -774,7 +774,7 @@ What each one does is its description in `mcp_registry.yml`. Notes on the ones w
   Zoho bridge raise a ticket decision card for an agent while its approval gate is on, as it does for a screen change) to a change exactly as they do for a screen
   change (for example a `conversation_updated` event to an account webhook).
 
-#### Refused (165), by reason
+#### Refused (166), by reason
 
 A refused write answers 403 `write_refused` with its reason's words, for every role and every pass:
 
@@ -795,7 +795,7 @@ A refused write answers 403 `write_refused` with its reason's words, for every r
 
 **deletion (4):** `delete_conversation`, `delete_message`, `delete_contact`, `delete_company`.
 
-**settings (84):** `update_account_settings`, `update_inbox_settings`, `delete_inbox`, `update_inbox_working_hours`, `create_team`, `update_team`, `delete_team`, `create_assignment_policy`, `update_assignment_policy`, `delete_assignment_policy`, `add_inbox_to_assignment_policy`, `remove_inbox_from_assignment_policy`, `set_inbox_assignment_policy`, `remove_inbox_assignment_policy`, `create_agent_capacity_policy`, `update_agent_capacity_policy`, `delete_agent_capacity_policy`, `add_agent_to_capacity_policy`, `remove_agent_from_capacity_policy`, `set_capacity_inbox_limit`, `update_capacity_inbox_limit`, `remove_capacity_inbox_limit`, `create_macro`, `update_macro`, `delete_macro`, `create_custom_attribute`, `update_custom_attribute`, `delete_custom_attribute`, `create_automation_rule`, `update_automation_rule`, `delete_automation_rule`, `copy_automation_rule`, `create_sla_policy`, `update_sla_policy`, `delete_sla_policy`, `create_dashboard_app`, `update_dashboard_app`, `delete_dashboard_app`, `create_offer`, `update_offer`, `delete_offer`, `create_whatsapp_template`, `update_whatsapp_template`, `delete_whatsapp_template`, `record_whatsapp_consent`, `publish_email_routing_rules`, `restore_email_routing_rules`, `publish_store_settings`, `restore_store_settings`, `publish_agent_prompts`, `restore_agent_prompts`, `publish_review_reply_categories`, `publish_crm_automation_rules`, `restore_crm_automation_rules`, `publish_product_catalog`, `update_product_catalog_sync`, `restore_product_catalog`, `update_captain_settings`, `create_captain_assistant`, `update_captain_assistant`, `delete_captain_assistant`, `connect_captain_assistant_inbox`, `disconnect_captain_assistant_inbox`, `create_captain_scenario`, `update_captain_scenario`, `delete_captain_scenario`, `create_captain_faq`, `update_captain_faq`, `delete_captain_faq`, `delete_captain_document`, `create_help_center_portal`, `update_help_center_portal`, `delete_help_center_portal`, `archive_help_center_portal`, `create_help_center_category`, `update_help_center_category`, `delete_help_center_category`, `reorder_help_center_categories`, `create_help_article`, `update_help_article`, `delete_help_article`, `reorder_help_articles`, `set_help_articles_status`, `set_follow_up_report_labels`.
+**settings (85):** `update_account_settings`, `update_inbox_settings`, `delete_inbox`, `update_inbox_working_hours`, `create_team`, `update_team`, `delete_team`, `create_assignment_policy`, `update_assignment_policy`, `delete_assignment_policy`, `add_inbox_to_assignment_policy`, `remove_inbox_from_assignment_policy`, `set_inbox_assignment_policy`, `remove_inbox_assignment_policy`, `create_agent_capacity_policy`, `update_agent_capacity_policy`, `delete_agent_capacity_policy`, `add_agent_to_capacity_policy`, `remove_agent_from_capacity_policy`, `set_capacity_inbox_limit`, `update_capacity_inbox_limit`, `remove_capacity_inbox_limit`, `create_macro`, `update_macro`, `delete_macro`, `create_custom_attribute`, `update_custom_attribute`, `delete_custom_attribute`, `create_automation_rule`, `update_automation_rule`, `delete_automation_rule`, `copy_automation_rule`, `create_sla_policy`, `update_sla_policy`, `delete_sla_policy`, `create_dashboard_app`, `update_dashboard_app`, `delete_dashboard_app`, `create_offer`, `update_offer`, `delete_offer`, `create_whatsapp_template`, `update_whatsapp_template`, `delete_whatsapp_template`, `record_whatsapp_consent`, `publish_email_routing_rules`, `restore_email_routing_rules`, `publish_store_settings`, `restore_store_settings`, `sync_stores_with_website`, `publish_agent_prompts`, `restore_agent_prompts`, `publish_review_reply_categories`, `publish_crm_automation_rules`, `restore_crm_automation_rules`, `publish_product_catalog`, `update_product_catalog_sync`, `restore_product_catalog`, `update_captain_settings`, `create_captain_assistant`, `update_captain_assistant`, `delete_captain_assistant`, `connect_captain_assistant_inbox`, `disconnect_captain_assistant_inbox`, `create_captain_scenario`, `update_captain_scenario`, `delete_captain_scenario`, `create_captain_faq`, `update_captain_faq`, `delete_captain_faq`, `delete_captain_document`, `create_help_center_portal`, `update_help_center_portal`, `delete_help_center_portal`, `archive_help_center_portal`, `create_help_center_category`, `update_help_center_category`, `delete_help_center_category`, `reorder_help_center_categories`, `create_help_article`, `update_help_article`, `delete_help_article`, `reorder_help_articles`, `set_help_articles_status`, `set_follow_up_report_labels`.
 
 **later (22):** `update_conversation`, `mark_conversation_unread`, `update_message_status`, `mark_ai_suggestion_sent`, `set_conversation_participants`, `save_my_conversation_draft`, `discard_my_conversation_draft`, `add_contact_to_inbox`, `remove_company_attributes`, `save_filter`, `update_saved_filter`, `delete_saved_filter`, `save_mail_draft`, `update_mail_draft`, `delete_mail_draft`, `mark_notification_read`, `delete_notification`, `mark_all_notifications_read`, `snooze_notification`, `mark_notification_unread`, `update_my_notification_settings`, `update_csat_review_notes`.
 

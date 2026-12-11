@@ -28,6 +28,7 @@ import config
 import config_store
 import pincode_resolver
 import store_maps
+import website_stores
 
 _REGISTRY = Path(__file__).parent / "data" / "store_registry.json"
 _floor_cache: list | None = None
@@ -410,8 +411,10 @@ def registry_ids() -> set:
 
 
 def floor_ids() -> set:
-    """Every store id an edit can target: the registry plus stores added in Settings."""
-    return registry_ids() | {s["id"] for s in _added_stores()}
+    """Every store id an edit can target: the registry, stores added in Settings
+    and stores that come only from durian.in."""
+    return registry_ids() | {s["id"] for s in _added_stores()} | \
+        {s["id"] for s in _merged() if s.get("from_website")}
 
 
 # A store added in Settings carries the editable fields plus its id and vertical.
@@ -441,9 +444,10 @@ def _added_stores(doc: dict | None = None) -> list:
 
 
 def all_stores() -> list:
-    """Floor merged with the active override — the effective store list the
-    Settings editor shows."""
-    return _stores()
+    """Every store the Settings editor shows — the ones switched off too (they
+    used to vanish from the list once saved, so they couldn't be switched back
+    on), each marked live / off and why, and whether durian.in lists it."""
+    return _merged()
 
 
 def store_for_owner(owner_id, owner_name: str = "") -> dict | None:
@@ -495,14 +499,38 @@ def _radius_km(vertical: str) -> float:
         return float(config.STORE_LOCATOR_RADIUS_KM.get(vertical, 150.0))
 
 
+# Override keys that are switches, not store fields.
+_SWITCHES = ("disabled", "keep_on")
+# Fields a store on durian.in fills when ours is empty.
+_WEB_FILL = ("address", "pincode", "phone", "manager", "timing", "lat", "lon")
+
+
 def _stores() -> list:
-    """Floor merged with the active per-store overrides; disabled stores dropped."""
+    """The stores customers are told about and deals are routed to."""
+    return [s for s in _merged() if s["live"]]
+
+
+def _merged() -> list:
+    """Every store, marked live or off (ISS-889). Settings → Stores decides
+    first (switched off; kept on; added there), then durian.in (a store it no
+    longer lists is off; one we don't have is added), then — with no website
+    list ever loaded — the registry as it is."""
     edits = _override_doc().get("stores") or {}
+    edits = edits if isinstance(edits, dict) else {}
+    snap = website_stores.snapshot()
+    web = (snap or {}).get("stores")
+    ours = _floor() + _added_stores()
+    matched = website_stores.match(ours, web) if web else {}
+    by_slug = {w["slug"]: w for w in web or []}
+    used = set(matched.values())
     out = []
-    for s in _floor() + _added_stores():
-        o = edits.get(s["id"]) if isinstance(edits, dict) else None
-        if isinstance(o, dict) and o.get("disabled"):
-            continue
+    for s in ours + [website_stores.as_store(w) for w in web or [] if w["slug"] not in used]:
+        o = edits.get(s["id"])
+        o = o if isinstance(o, dict) else {}
+        site = by_slug.get(matched.get(s["id"])) if not s.get("from_website") else None
+        on_site = None if web is None else bool(site or s.get("from_website"))
+        if site:
+            s = {**s, **{k: site[k] for k in _WEB_FILL if site.get(k) and not s.get(k)}}
         # The store's own Google listing link beats the sheet's (which reused one
         # link per building); a map_url set in Settings still wins over both.
         # A store added in Settings too (ISS-634: FHC Bikaner was given a
@@ -511,9 +539,16 @@ def _stores() -> list:
         gbp = store_maps.link_for(s)
         if gbp:
             s = {**s, "map_url": gbp}
-        if isinstance(o, dict):
-            s = {**s, **{k: v for k, v in o.items() if k != "disabled"}}
-        out.append(s)
+        s = {**s, **{k: v for k, v in o.items() if k not in _SWITCHES}}
+        if o.get("disabled"):
+            live, off = False, "settings"
+        elif o.get("keep_on") or s.get("added_in_settings") or on_site is not False:
+            live, off = True, ""
+        else:
+            live, off = False, "website"
+        out.append({**s, "live": live, "off_reason": off, "on_website": on_site,
+                    "keep_on": bool(o.get("keep_on")),
+                    "needs_owner": live and not str(s.get("crm_owner_id") or "").strip()})
     return out
 
 

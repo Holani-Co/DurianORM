@@ -54,8 +54,8 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(counts['write_refused'], len(refused))
         self.assertEqual(counts['web_only'], sum(len(keys) for keys in self.raw['web_only'].values()))
         self.assertEqual(counts['read'] + counts['write_offered'], len(EXPORT['tools']))
-        self.assertEqual(len(self.raw['write']), 191)
-        self.assertEqual(len(refused), 165)
+        self.assertEqual(len(self.raw['write']), 192)
+        self.assertEqual(len(refused), 166)
 
     def test_every_tool_stays_in_the_api(self):
         names = [t['name'] for t in EXPORT['tools']]

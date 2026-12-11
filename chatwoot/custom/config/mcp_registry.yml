@@ -1792,6 +1792,7 @@ write:
   - {name: refresh_zoho_users, action: api/v1/accounts/integrations/routing_config#owner_sync_run, route: "POST /api/v1/accounts/:account_id/integrations/routing_config/owner_sync_run", who: admin, refused: outside}
   - {name: publish_store_settings, action: api/v1/accounts/integrations/stores_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/publish", who: admin, refused: settings}
   - {name: restore_store_settings, action: api/v1/accounts/integrations/stores_config#rollback, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/rollback", who: admin, refused: settings}
+  - {name: sync_stores_with_website, action: api/v1/accounts/integrations/stores_config#website_sync, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/website_sync", who: admin, refused: settings}
   - {name: publish_agent_prompts, action: api/v1/accounts/integrations/agent_prompts_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/agent_prompts_config/publish", who: admin, refused: settings}
   - {name: restore_agent_prompts, action: api/v1/accounts/integrations/agent_prompts_config#rollback, route: "POST /api/v1/accounts/:account_id/integrations/agent_prompts_config/rollback", who: admin, refused: settings}
   - {name: publish_review_reply_categories, action: api/v1/accounts/integrations/review_categories_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/review_categories_config/publish", who: admin, refused: settings}

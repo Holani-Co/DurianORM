@@ -4,9 +4,9 @@ class Reports::OwnerSyncMailer < ApplicationMailer
     return if recipients.blank?
 
     @problems = Array(report['problems']).map { |p| row(p) }
+    @store_sync = Array(report['store_sync_problems'])
     @synced_at = report['synced_at'].to_s
-    send_mail_with_liquid(to: recipients,
-                          subject: "Durian ORM - #{@problems.size} deal owner(s) inactive in Zoho")
+    send_mail_with_liquid(to: recipients, subject: subject)
   end
 
   private
@@ -21,7 +21,13 @@ class Reports::OwnerSyncMailer < ApplicationMailer
     }
   end
 
+  def subject
+    return 'Durian ORM - store list sync with durian.in needs a check' if @problems.empty?
+
+    "Durian ORM - #{@problems.size} deal owner(s) inactive in Zoho"
+  end
+
   def liquid_locals
-    super.merge(problems: @problems, synced_at: @synced_at)
+    super.merge(problems: @problems, store_sync: @store_sync, synced_at: @synced_at)
   end
 end

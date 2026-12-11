@@ -18,6 +18,7 @@ const props = defineProps({
   verticals: { type: Array, default: () => [] },
   editableFields: { type: Array, default: () => [] },
   radiusDefaults: { type: Object, default: () => ({}) },
+  websiteSync: { type: Object, default: () => ({}) },
 });
 const emit = defineEmits(['published']);
 
@@ -186,13 +187,43 @@ const toggleDisabled = id => {
   editsFor(id).disabled = !isDisabled(id);
 };
 
+// durian.in decides which stores are open (ISS-889): a store it no longer
+// lists is hidden unless "keep showing" is ticked here.
+const isKeptOn = id => Boolean(storeEdits[id]?.keep_on);
+const toggleKeepOn = id => {
+  editsFor(id).keep_on = !isKeptOn(id);
+};
+const notOnWebsite = s => s.on_website === false && !s.added_in_settings;
+const isOff = s => isDisabled(s.id) || (notOnWebsite(s) && !isKeptOn(s.id));
+
+const syncing = ref(false);
+async function syncNow() {
+  if (syncing.value) return;
+  syncing.value = true;
+  try {
+    const { data } = await axios.post(
+      `/api/v1/accounts/${accountId.value}/integrations/stores_config/website_sync`
+    );
+    useAlert(
+      data.error
+        ? data.error
+        : t('STORES_CONFIG.WEBSITE.SYNCED', { count: data.count })
+    );
+    emit('published');
+  } catch (e) {
+    useAlert(t('STORES_CONFIG.WEBSITE.SYNC_FAILED'));
+  } finally {
+    syncing.value = false;
+  }
+}
+
 const buildDoc = () => {
   const stores = {};
   Object.entries(storeEdits).forEach(([id, edit]) => {
     const clean = {};
     Object.entries(edit).forEach(([k, v]) => {
-      if (k === 'disabled') {
-        if (v) clean.disabled = true;
+      if (k === 'disabled' || k === 'keep_on') {
+        if (v) clean[k] = true;
       } else if (typeof v === 'string' && v.trim() !== '') {
         clean[k] = v.trim();
       }
@@ -294,6 +325,48 @@ async function confirmGoLive() {
 
 <template>
   <div class="max-w-3xl">
+    <!-- open stores from durian.in -->
+    <div
+      v-if="websiteSync.enabled"
+      class="p-4 mb-5 border rounded-xl"
+      :class="websiteSync.error ? 'border-n-ruby-7' : 'border-n-weak'"
+    >
+      <div class="flex items-center justify-between gap-2 mb-1">
+        <div class="text-sm font-medium text-n-slate-12">
+          {{ t('STORES_CONFIG.WEBSITE.TITLE') }}
+        </div>
+        <button
+          type="button"
+          class="px-2 py-1 text-xs border rounded-lg border-n-weak text-n-slate-11 hover:bg-n-alpha-1 disabled:opacity-60"
+          :disabled="syncing"
+          @click="syncNow"
+        >
+          {{
+            syncing
+              ? t('STORES_CONFIG.WEBSITE.SYNCING')
+              : t('STORES_CONFIG.WEBSITE.SYNC_NOW')
+          }}
+        </button>
+      </div>
+      <p class="text-xs text-n-slate-11">
+        {{ t('STORES_CONFIG.WEBSITE.HINT') }}
+      </p>
+      <p v-if="websiteSync.fetched_at" class="mt-2 text-xs text-n-slate-11">
+        {{
+          t('STORES_CONFIG.WEBSITE.STATUS', {
+            count: websiteSync.count,
+            at: websiteSync.fetched_at,
+          })
+        }}
+      </p>
+      <p v-else class="mt-2 text-xs text-n-amber-11">
+        {{ t('STORES_CONFIG.WEBSITE.NEVER') }}
+      </p>
+      <p v-if="websiteSync.error" class="mt-2 text-xs text-n-ruby-11">
+        {{ websiteSync.error }}
+      </p>
+    </div>
+
     <!-- per-vertical radius -->
     <div class="p-4 mb-5 border rounded-xl border-n-weak">
       <div class="mb-1 text-sm font-medium text-n-slate-12">
@@ -531,7 +604,7 @@ async function confirmGoLive() {
         v-for="s in filtered"
         :key="s.id"
         class="border rounded-xl border-n-weak"
-        :class="isDisabled(s.id) ? 'opacity-60' : ''"
+        :class="isOff(s) ? 'opacity-60' : ''"
       >
         <button
           type="button"
@@ -560,6 +633,28 @@ async function confirmGoLive() {
             class="px-2 py-0.5 text-xs rounded-full bg-n-amber-3 text-n-amber-11"
           >
             {{ t('STORES_CONFIG.DISABLED') }}
+          </span>
+          <span
+            v-if="notOnWebsite(s)"
+            class="px-2 py-0.5 text-xs rounded-full bg-n-amber-3 text-n-amber-11"
+          >
+            {{
+              isKeptOn(s.id)
+                ? t('STORES_CONFIG.WEBSITE.KEPT_BADGE')
+                : t('STORES_CONFIG.WEBSITE.OFF_BADGE')
+            }}
+          </span>
+          <span
+            v-if="s.from_website"
+            class="px-2 py-0.5 text-xs rounded-full bg-n-teal-3 text-n-teal-11"
+          >
+            {{ t('STORES_CONFIG.WEBSITE.FROM_BADGE') }}
+          </span>
+          <span
+            v-if="s.needs_owner && !isOff(s)"
+            class="px-2 py-0.5 text-xs rounded-full bg-n-ruby-3 text-n-ruby-11"
+          >
+            {{ t('STORES_CONFIG.WEBSITE.NEEDS_OWNER') }}
           </span>
           <span class="ml-auto text-xs text-n-slate-10">
             {{
@@ -643,6 +738,21 @@ async function confirmGoLive() {
             />
             {{ t('STORES_CONFIG.DISABLE_LABEL') }}
           </label>
+          <template v-if="notOnWebsite(s)">
+            <label
+              class="flex items-center gap-2 mt-2 text-sm text-n-slate-11"
+            >
+              <input
+                type="checkbox"
+                :checked="isKeptOn(s.id)"
+                @change="toggleKeepOn(s.id)"
+              />
+              {{ t('STORES_CONFIG.WEBSITE.KEEP_ON_LABEL') }}
+            </label>
+            <p class="mt-1 text-xs text-n-slate-10">
+              {{ t('STORES_CONFIG.WEBSITE.KEEP_ON_HINT') }}
+            </p>
+          </template>
           <p class="mt-2 text-xs text-n-slate-10">
             {{ t('STORES_CONFIG.FIELD_HINT') }}
           </p>
