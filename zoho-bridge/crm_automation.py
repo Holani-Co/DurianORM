@@ -222,7 +222,7 @@ ENQUIRY_RULES = _enquiry_rules()
 # enquiry-registered message and nurture.
 STORE_TYPE_FIELD = "ORM_Owner_Store_Type"
 FB_CAMPAIGN_TEMPLATE = "durian_fb_campaign_store_visit"
-FB_CAMPAIGN_IMAGE = ""
+FB_CAMPAIGN_IMAGE = "https://orm.durianos.in/campaign/fb-campaign-store-visit.jpg"
 FB_CAMPAIGN_LINES = [
     {"id": "fb_campaign_furniture", "name": "FB campaign form · Furniture number (COCO stores)",
      "enabled": True, "inbox_id": 29,
@@ -237,7 +237,7 @@ def _fb_campaign_rules():
     for rid, label, stage, max_age in (("fb_campaign_qualified", "Qualified", _WS_STAGE_QUALIFIED, 3),
                                        ("fb_campaign_interested", "Interested", "Interested", 0)):
         rule = _rule(rid, "fb_campaign_furniture", f"FB campaign form · {label}", stage,
-                     FB_CAMPAIGN_TEMPLATE, [{"source": "contact_name", "fallback": "there"}],
+                     FB_CAMPAIGN_TEMPLATE, [],
                      language="en", still_in_stage=False, max_age_days=max_age,
                      once_per_phone_days=30, header_media_url=FB_CAMPAIGN_IMAGE,
                      match=[{"field": "Lead_Source", "op": "equals", "value": "FB Campaign Form"}]
