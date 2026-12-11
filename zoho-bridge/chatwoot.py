@@ -190,7 +190,9 @@ async def list_canned_responses() -> list[dict]:
 
 
 async def upsert_review_store_stat(store_label: str, title: str, average_rating,
-                                   total_review_count: int) -> None:
+                                   total_review_count: int, location_id: str = "",
+                                   vertical: str = "", store_type: str = "",
+                                   store_name: str = "", store_id: str = "") -> None:
     """Push a showroom's official Google aggregates (average rating + total
     review count) to Chatwoot so the showroom report can render them. The
     endpoint upserts on (account, store_label). Best-effort: a stats push must
@@ -202,7 +204,11 @@ async def upsert_review_store_stat(store_label: str, title: str, average_rating,
                 headers=_headers(),
                 json={"store_label": store_label, "title": title,
                       "average_rating": average_rating,
-                      "total_review_count": total_review_count},
+                      "total_review_count": total_review_count,
+                      # The listing's Google id (stable across renames) and what
+                      # it is in the Master store list — for the showroom report.
+                      "location_id": location_id, "vertical": vertical,
+                      "store_type": store_type, "store_name": store_name},
             )
             if r.status_code >= 300:
                 print(f"[chatwoot] upsert_review_store_stat non-2xx "

@@ -4,20 +4,30 @@ import WhatsappConsentsAPI from '../../api/whatsappConsents';
 
 export const state = {
   records: [],
+  // The account holds 70k+ consents — the list is fetched one page at a time.
+  meta: { count: 0, currentPage: 1, perPage: 25, inboxId: '' },
   uiFlags: { isFetching: false, isCreating: false, isImporting: false },
 };
 
 export const getters = {
   getConsents: currentState => currentState.records,
   getUIFlags: currentState => currentState.uiFlags,
+  getMeta: currentState => currentState.meta,
 };
 
 export const actions = {
-  get: async ({ commit }) => {
+  get: async ({ commit, state: currentState }, { page = 1, inboxId } = {}) => {
+    const inbox = inboxId ?? currentState.meta.inboxId;
     commit(types.SET_WHATSAPP_CONSENT_UI_FLAG, { isFetching: true });
     try {
-      const response = await WhatsappConsentsAPI.get();
-      commit(types.SET_WHATSAPP_CONSENTS, response.data);
+      const { data } = await WhatsappConsentsAPI.list({ page, inboxId: inbox });
+      commit(types.SET_WHATSAPP_CONSENTS, data.payload);
+      commit(types.SET_WHATSAPP_CONSENTS_META, {
+        count: data.meta.count,
+        currentPage: data.meta.current_page,
+        perPage: data.meta.per_page,
+        inboxId: inbox,
+      });
     } finally {
       commit(types.SET_WHATSAPP_CONSENT_UI_FLAG, { isFetching: false });
     }
@@ -53,6 +63,9 @@ export const mutations = {
     currentState.uiFlags = { ...currentState.uiFlags, ...data };
   },
   [types.SET_WHATSAPP_CONSENTS]: MutationHelpers.set,
+  [types.SET_WHATSAPP_CONSENTS_META](currentState, meta) {
+    currentState.meta = { ...currentState.meta, ...meta };
+  },
   [types.ADD_WHATSAPP_CONSENT]: MutationHelpers.create,
 };
 

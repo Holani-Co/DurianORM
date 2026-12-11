@@ -66,7 +66,14 @@ const MEDIA_FILE_TYPES = {
   VIDEO: ['video/mp4'],
   DOCUMENT: ['application/pdf'],
 };
-const MAX_MEDIA_FILE_SIZE = 16 * 1024 * 1024;
+// Meta's WhatsApp Cloud API limits per header type (a 6.4 MB PNG failed the test
+// send with "File too large" — refuse it here, before it is uploaded).
+const MB = 1024 * 1024;
+const MAX_MEDIA_FILE_SIZES = {
+  IMAGE: 5 * MB,
+  VIDEO: 16 * MB,
+  DOCUMENT: 100 * MB,
+};
 
 const languageLabel = computed(() => {
   return `${t('WHATSAPP_TEMPLATES.PARSER.LANGUAGE')}: ${props.template.language || DEFAULT_LANGUAGE}`;
@@ -225,9 +232,16 @@ const uploadMedia = async event => {
     );
     return;
   }
-  if (file.size > MAX_MEDIA_FILE_SIZE) {
+  const maxSize =
+    MAX_MEDIA_FILE_SIZES[headerComponent.value?.format] || 16 * MB;
+  if (file.size > maxSize) {
     mediaUploadError.value = t(
-      'WHATSAPP_TEMPLATES.PARSER.MEDIA_UPLOAD_SIZE_ERROR'
+      'WHATSAPP_TEMPLATES.PARSER.MEDIA_UPLOAD_SIZE_ERROR',
+      {
+        type: formatType.value,
+        max: Math.round(maxSize / MB),
+        size: (file.size / MB).toFixed(1),
+      }
     );
     return;
   }

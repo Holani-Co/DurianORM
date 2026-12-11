@@ -1784,7 +1784,10 @@ crm_owner_routing_doors:
 # with Category = Franchise/Dealership) — location-independent, and no
 # government/private question (a franchise enquiry is never govt procurement).
 # Drives BOTH the auto Contact+Note and the Create Deal owner.
+# ISS-172: the client named Ram Sai Doli (ram.sai@durian.in) as the franchise
+# deal owner — the same desk franchise emails are forwarded to (above). Was the
+# "Franchise Team" Zoho user (gautam.kumar@durian.in).
 crm_owner_routing_franchise:
-  owner_email: gautam.kumar@durian.in
-  owner_id: "3608871000143694172"
+  owner_email: ram.sai@durian.in
+  owner_id: "3608871000604984039"
   business_vertical: Furniture

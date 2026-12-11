@@ -42,6 +42,7 @@ const verticals = computed(() => data.value?.verticals || []);
 const editableFields = computed(() => data.value?.editable_fields || []);
 const radiusDefaults = computed(() => data.value?.radius_defaults || {});
 const enabled = computed(() => Boolean(data.value?.enabled));
+const websiteSync = computed(() => data.value?.website_sync || {});
 
 const tabs = computed(() => [
   { key: 'stores', label: t('STORES_CONFIG.TABS.STORES') },
@@ -119,6 +120,7 @@ const tabs = computed(() => [
         <StoresEditor
           :effective="effective"
           :override="override"
+          :website-sync="websiteSync"
           :verticals="verticals"
           :editable-fields="editableFields"
           :radius-defaults="radiusDefaults"

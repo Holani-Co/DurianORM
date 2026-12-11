@@ -140,6 +140,9 @@ ZOHO_CRM_BUSINESS_VERTICALS_FIELD = os.environ.get(
 # gate); email is the inbox sender's address.
 ZOHO_CRM_MOBILE_FIELD = os.environ.get("ZOHO_CRM_MOBILE_FIELD", "")
 ZOHO_CRM_CITY_FIELD   = os.environ.get("ZOHO_CRM_CITY_FIELD", "")
+# Deals "Sales Person" lookup (Sales_User), set from store_sales_persons.yaml
+# for stores that share one deal owner (ISS-654). Blank = never set.
+ZOHO_CRM_SALES_PERSON_FIELD = os.environ.get("ZOHO_CRM_SALES_PERSON_FIELD", "Sales_Person")
 ZOHO_CRM_EMAIL_FIELD  = os.environ.get("ZOHO_CRM_EMAIL_FIELD", "")
 
 # Blueprint selector for FHC Deals. Zoho does not let its API choose a
@@ -748,6 +751,11 @@ SOCIAL_AUTO_SEND_MIN_CONFIDENCE = int(os.environ.get("SOCIAL_AUTO_SEND_MIN_CONFI
 # covers them all). A newer message during the window restarts the timer. Set to
 # 0 to disable (revert to a reply per message, no redeploy needed).
 SOCIAL_DEBOUNCE_SECONDS = float(os.environ.get("SOCIAL_DEBOUNCE_SECONDS", "6"))
+# After we asked for their contact number / city and only part of it has come,
+# the quiet window stretches to this many seconds so the rest — usually typed
+# as separate messages — is answered in one reply (ISS-883). <= the window
+# above turns it off.
+SOCIAL_DETAILS_WAIT_SECONDS = float(os.environ.get("SOCIAL_DETAILS_WAIT_SECONDS", "15"))
 # Understand-then-decide gate: before the agent replies, one quick call reads
 # the customer's new message(s) in any language (Hindi, Hinglish, Devanagari),
 # writes its English meaning for the agent, and leaves out-of-scope messages
@@ -946,6 +954,9 @@ WHATSAPP_FHC_FLOW_ENABLED = _bool("WHATSAPP_FHC_FLOW_ENABLED", "false")
 # flips to switch the whole store-address experience onto the new vertical-scoped
 # engine; off → the legacy per-channel resolvers run as before. Dark-launched.
 STORE_LOCATOR_ENABLED = _bool("STORE_LOCATOR_ENABLED", "false")
+# Store questions ("JP Nagar showroom contact?") answered in code with the store
+# card before the AI runs (ISS-784, store_answer.py). Needs STORE_LOCATOR_ENABLED.
+STORE_FAST_PATH_ENABLED = _bool("STORE_FAST_PATH_ENABLED", "true")
 # Per-vertical serviceable radius (km): within it we send that store; beyond it
 # we tell the customer there's none nearby and capture the lead (never a far
 # store). Doors/FHC are sparse, so wider. Client-tunable (env JSON, or live in
@@ -1120,6 +1131,20 @@ FORWARD_CONFIRM_SENDERS = _csv("FORWARD_CONFIRM_SENDERS")
 # boot and then daily at this IST time — before the 9:15 owner-alert email.
 OWNER_SYNC_HOUR   = int(os.environ.get("OWNER_SYNC_HOUR", "8"))
 OWNER_SYNC_MINUTE = int(os.environ.get("OWNER_SYNC_MINUTE", "45"))
+
+# ── Open stores from durian.in (website_stores.py) ─────────────────────────
+# The website's own store locator decides which stores are open (ISS-889):
+# a store it no longer lists is not shown to customers or used for deals; one
+# it lists that we don't have is added. Settings → Stores still wins. A fetch
+# that fails or looks wrong (fewer than MIN_COUNT, or under MIN_RATIO of the
+# last good list) is not applied. Off → the built-in registry as before.
+WEBSITE_STORES_SYNC_ENABLED = _bool("WEBSITE_STORES_SYNC_ENABLED", "true")
+WEBSITE_STORES_URL = os.environ.get(
+    "WEBSITE_STORES_URL", "https://www.durian.in/backend/api/front/v1/store-locator/")
+WEBSITE_STORES_MIN_COUNT = int(os.environ.get("WEBSITE_STORES_MIN_COUNT", "40"))
+WEBSITE_STORES_MIN_RATIO = float(os.environ.get("WEBSITE_STORES_MIN_RATIO", "0.8"))
+WEBSITE_STORES_MATCH_KM = float(os.environ.get("WEBSITE_STORES_MATCH_KM", "0.5"))
+WEBSITE_STORES_HOUR = int(os.environ.get("WEBSITE_STORES_HOUR", "8"))
 
 # ── WhatsApp idle follow-up + auto-resolve (idle_followup.py) ──────────────
 # Chats the AI owns whose customer went quiet: ONE chat-aware follow-up ~N hours

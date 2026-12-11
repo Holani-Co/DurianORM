@@ -258,6 +258,8 @@ async def create_ticket(payload: dict, priority: str | None = None,
     details_html = ""
     if complaint_details:
         rows = []
+        if complaint_details.get("product"):
+            rows.append(f"<b>Product (item code):</b> {html.escape(str(complaint_details['product']))}")
         if complaint_details.get("order_id"):
             rows.append(f"<b>Order ID:</b> {html.escape(str(complaint_details['order_id']))}")
         if complaint_details.get("phone"):
@@ -533,6 +535,32 @@ async def search_open_tickets_by_email(email: str,
     if exclude_id is not None:
         results = [t for t in results if str(t.get("id")) != str(exclude_id)]
     return [_ticket_brief(t) for t in results[:limit]]
+
+
+# ── Upload a file to an existing ticket ───────────────────────────────────
+# A customer's invoice / bill sent in a chat after their complaint ticket was
+# raised goes onto that ticket (ISS-858).
+async def upload_ticket_attachment(ticket_id: str, filename: str, data: bytes,
+                                   mime: str = "application/octet-stream") -> dict:
+    """POST /api/v1/tickets/{id}/attachments (multipart). Raises on failure."""
+    async def _post(client, token):
+        return await client.post(
+            f"{config.ZOHO_DESK_URL}/api/v1/tickets/{ticket_id}/attachments",
+            params={"isPublic": "false"},
+            headers={"Authorization": f"Zoho-oauthtoken {token}",
+                     "orgId": config.ZOHO_ORG_ID},
+            files={"file": (filename, data, mime)})
+
+    token = await get_access_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await _post(client, token)
+        if r.status_code == 401:
+            _token_cache["value"] = None
+            r = await _post(client, await get_access_token())
+        if r.status_code >= 300:
+            raise RuntimeError(
+                f"Zoho upload_attachment failed [{r.status_code}]: {r.text[:300]}")
+        return r.json() if r.content else {}
 
 
 # ── Append a comment on an existing ticket ────────────────────────────────

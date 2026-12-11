@@ -46,7 +46,13 @@ import snapmint
 import social_store_templates
 import store_link_followup
 import store_locator
+import campaign_buttons
+import chat_invoice
 import website_search
+import item_codes
+import campaign_leads
+import order_status
+import store_answer
 import zoho_crm
 
 IST = profile_mod.IST
@@ -66,6 +72,13 @@ def set_deal_creator(fn) -> None:
 _locks: dict[int, asyncio.Lock] = {}
 _locks_guard = asyncio.Lock()
 _last_handled_msgid: dict[int, int] = {}
+# Re-runs of one turn while the customer keeps writing; after the last one a
+# draft that missed their newest message is dropped, never sent (ISS-883).
+_MAX_RERUNS = 3
+# The newest customer message id each conversation's last agent turn READ
+# (ISS-766): a message that arrived while a reply was being written is
+# still unread, even though that reply was posted after it.
+_seen_upto: dict[int, int] = {}
 
 # Debounce state (see maybe_handle_debounced): per-conversation generation
 # counter — every incoming DM bumps it; a scheduled turn only proceeds if its
@@ -611,11 +624,17 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
     "separately unless the customer asks or you are comparing. EMI exists on "
     "everything: a one-line 'EMI options available' needs no fetch, but any "
     "EMI figure requires get_emi_plans first. Empty products[] = not found: "
-    "rephrase and retry ONCE. A product the customer NAMED is never 'not "
-    "available' or 'not in our catalogue' — say the team will confirm its "
-    "availability and price, and ask for their name, contact number and city "
-    "or pincode. For an unnamed ask, say honestly what the range is. Never "
-    "invent. Follow the returned note when one is set.",
+    "rephrase and retry ONCE. A Durian product NAME the customer used (Quinn, "
+    "Matilda) is never 'not available' or 'not in our catalogue' — say the "
+    "team will confirm its availability and price, and ask for their name, "
+    "contact number and city or pincode. A product TYPE Durian doesn't make "
+    "comes back with not_sold set: say plainly that we don't offer it (never "
+    "that the team can source, confirm or check one) and offer the nearest "
+    "Durian range returned instead. For any other unnamed ask, say honestly "
+    "what the range is. category_pages = the durian.in page of each category "
+    "returned: when the customer asked for a TYPE of product, share that page "
+    "with the products so they can browse the whole range. Never invent. "
+    "Follow the returned note when one is set.",
     {"query": {"type": "string",
                "description": "the product name the customer used, if any "
                               "('Quinn recliner'), plus product nouns — no "
@@ -631,6 +650,10 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
                  "prices pre-formatted in Indian notation, quote them "
                  "verbatim; mrp present only when the price is a discount "
                  "off it",
+     "category_pages": "list of {category, link} — the category's own "
+                       "durian.in page",
+     "not_sold": "str — set when Durian doesn't make what was searched; the "
+                 "products are then the nearest Durian range",
      "note": "str — set when there is something to relay honestly"},
     ({"query": "centre table", "sort": "price_desc"},
      {"products": [{"title": "Marissa", "category": "Coffee & Center Tables",
@@ -640,6 +663,13 @@ async def _sk_product_details(ctx, product: str = "", **_) -> dict:
 )
 async def _sk_search_products(ctx, query: str = "", sort: str = "",
                               min_price=None, max_price=None, **_) -> dict:
+    # A product type Durian doesn't make (a diwan): search our nearest range
+    # instead and say so (ISS-768) — the model used to promise "our team can
+    # confirm suitable options" for it.
+    gap = not_sold(query)
+    asked = query
+    if gap:
+        query = gap["nearest_query"]
     try:
         found = await website_search.search(
             query or "", rows=6, sort=sort if sort in ("price_desc", "price_asc")
@@ -651,7 +681,7 @@ async def _sk_search_products(ctx, query: str = "", sort: str = "",
     # Off-category rows are misses, not suggestions: drop them in code, and when
     # nothing of the asked kind is left, look once more on the plain noun
     # ("recliner" for "fabric recliner chair" finds Avery, conv 12162).
-    kind = _query_kind(query)
+    kind = _query_kind(website_search.customer_query(query))
     if kind:
         noun, words = kind
         had_rows = bool(found)
@@ -690,12 +720,76 @@ async def _sk_search_products(ctx, query: str = "", sort: str = "",
         links = {r["link"] for r in rows}
         out = rows + [r for r in out if r["link"] not in links]
         notes += [note] if note else []
+    mapped = website_search.customer_query(asked)
+    if gap:
+        offer = ("by name and invite them to DM us (public comment: no links)"
+                 if ctx.get("surface") == "comment"
+                 else "with its page link and up to 3 of these products")
+        notes.insert(0, (
+            f"Durian doesn't make {gap['label']}s — tell the customer that plainly "
+            f"in one line (never that the team can source, confirm or check one), "
+            f"then offer our nearest range, {gap['nearest']}, {offer}; keep "
+            f"helping with the rest of their request"))
+    elif mapped.lower() != (asked or "").strip().lower() and out:
+        notes.insert(0, f"durian.in sells what the customer called "
+                        f"\u201c{asked.strip()}\u201d as {mapped}s — offer these as "
+                        f"the match (not 'no exact match'), with the category page")
     if not out and not notes:
         notes.append("no match — try different words once")
     res = {"products": out[:8]}
+    pages = _category_pages(found)
+    if pages and out:
+        res["category_pages"] = pages
+    if gap:
+        res["not_sold"] = gap["label"]
     if notes:
         res["note"] = "; ".join(notes)
     return res
+
+
+def _category_pages(rows, limit: int = 2) -> list[dict]:
+    """The durian.in listing page of each category among the search rows, in
+    result order — "all our Lounge Chairs" as one link (ISS-768)."""
+    pages, seen = [], set()
+    for r in rows or []:
+        cat, link = (r.get("category") or "").strip(), r.get("category_url") or ""
+        if cat and link and cat not in seen:
+            seen.add(cat)
+            pages.append({"category": cat, "link": link})
+    return pages[:limit]
+
+
+# Product types Durian doesn't make → the nearest Durian range to offer instead
+# (ISS-768, conv 15067: "grand father chair and one diwan set" was told "our
+# team can confirm suitable options" for the diwan). The client's rule: say we
+# don't sell it, and offer the nearest range we do sell. Add a row per item the
+# client names; "Diwan" alone is also a surname, so the transcript hint is
+# worded "if they want one".
+_NOT_SOLD = (
+    (re.compile(r"\b(?:diwans?|divans?|deewans?)\b|दीवान", re.I),
+     "diwan", "sofa cum bed", "Sofa Cum Beds"),
+)
+
+
+def not_sold(text: str) -> dict | None:
+    for pat, label, nearest_query, nearest in _NOT_SOLD:
+        if pat.search(text or ""):
+            return {"label": label, "nearest_query": nearest_query, "nearest": nearest}
+    return None
+
+
+def _not_sold_hint(texts) -> str:
+    """For the transcript: the customer's new message(s) name a product type
+    Durian doesn't make."""
+    gap = not_sold(" ".join(texts or []))
+    if not gap:
+        return ""
+    return (f"\n[for you only: the customer mentioned a {gap['label']} — Durian "
+            f"doesn't make {gap['label']}s. If they want one, say so plainly in one "
+            f"line (never that the team can source, confirm or check one) and offer "
+            f"our nearest range, {gap['nearest']}: call search_products with "
+            f"\"{gap['label']}\" and share the page link it returns. Keep helping "
+            f"with the rest of their request.]")
 
 
 @_skill(
@@ -740,25 +834,74 @@ async def _sk_get_emi_plans(ctx, sku: str = "", price=None, **_) -> dict:
                        "interest": inr(p["interest"])} for p in emi.get("plans") or []]}
 
 
+def _wide_pincode(r: dict) -> bool:
+    """The locator could not pick ONE store because the customer's pincode is
+    only placed approximately with several stores around it (ISS-739) — asking
+    for the pincode again would loop; ask which store is nearest instead."""
+    return (r or {}).get("reason") == "approximate_pincode"
+
+
+_WIDE_PINCODE_ASK = ("their pincode covers a wide area with several of our stores in it — "
+                     "do NOT pick one and do NOT ask for their pincode again. List ALL of "
+                     "these options and ask which one is nearest to them")
+
+
 # NOTE: a plain helper, deliberately NOT under the @_skill decorator below. The
 # dispatcher calls a skill as handler(ctx, **args); when this function sat between
 # the decorator and _sk_find_showrooms it stole the registration, so `ctx` (a dict)
 # landed in `vert` and every find_showrooms call crashed with
 # "unhashable type: 'dict'". test_skill_registry_handlers guards against this.
-def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
+_STORE_NEXT = ("customer wants the store details → paste the card's facts EXACTLY (name, "
+               "📍 address, 🕒 timing, 👤 manager, 📞 phone, 🗺️ map) in your own single "
+               "message. Do NOT ask for their name, number, pincode or what they are looking "
+               "for — a store answer registers nothing (ISS-784). You may close by offering to "
+               "book a store visit, or by answering what else they asked. Only if they also "
+               "want to BUY, call register_enquiry (it says what is missing).")
+
+
+async def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     """find_showrooms over the unified store_locator (STORE_LOCATOR_ENABLED).
     Vertical-scoped, so a doors/FHC enquiry can never surface a furniture store."""
+    label = {"doors": "Durian Doors",
+             "fhc": "Durian Full Home Customisation"}.get(vert, "a Durian")
+    # A small network (Durian Doors: 8 stores) is answered with the stores
+    # themselves, never with "share your pincode" (ISS-784, conv 17182).
+    net = store_locator.network(vert)
+    net_lines = [f"{n['card_name']} ({n.get('city') or ''})" for n in net]
+    net_note = (f"{label} has only these {len(net)} stores: " + "; ".join(net_lines)
+                + ". List them all, one short line each, and ask which one is nearest "
+                "to them — once they name one, call find_showrooms with that city / area "
+                "and paste its card. Do NOT ask for their pincode first.") if net else ""
+    if not (pincode or "").strip() and not (city or "").strip():
+        if net:
+            return {"resolved": True, "network": net_lines, "note": net_note}
+        return {"resolved": False, "need_location": True,
+                "note": "No location given yet — we DO have stores. Ask for their city "
+                        "or area pincode to find the nearest one. Never say there is "
+                        "no store near them."}
     r = store_locator.resolve(vert, pincode=pincode or None, city=city or None)
+    if r is None and city and not pincode:
+        # An area with no store of its own ("Lower Parel") → its pincode → the
+        # nearest store (Worli), instead of "share your pincode" (ISS-784).
+        near = store_locator.named_store(vert, city) and [store_locator.named_store(vert, city)] \
+            or await store_answer.area_store(vert, city, city)
+        if near:
+            return {"resolved": True, "showroom": " / ".join(n["card_name"] for n in near),
+                    "city": near[0].get("city") or "", "nearest_to": city,
+                    "address_message": "\n\n".join(store_locator.format_card(n) for n in near),
+                    "next": "the nearest store to " + city + ". " + _STORE_NEXT}
     if r is None and city and not pincode and not store_locator.knows_place(city):
         # A locality we cannot place ("Kandivali West") is not "no store nearby".
-        return {"resolved": False, "unknown_place": True,
-                "note": (f"We could not place '{city}' on our map — this does NOT mean there "
-                         "is no store. Call find_showrooms again with the CITY it is in "
-                         f"added (e.g. '{city}, Mumbai' for a Mumbai area), or ask for their "
-                         "area pincode. Never tell them there is no store near them.")}
+        out = {"resolved": False, "unknown_place": True,
+               "note": (f"We could not place '{city}' on our map — this does NOT mean there "
+                        "is no store. Call find_showrooms again with the CITY it is in "
+                        f"added (e.g. '{city}, Mumbai' for a Mumbai area), or ask for their "
+                        "area pincode. Never tell them there is no store near them.")}
+        if net:
+            out["network"] = net_lines
+            out["note"] += (" If it still can't be placed, don't ask again — " + net_note)
+        return out
     if r is None:
-        label = {"doors": "Durian Doors",
-                 "fhc": "Durian Full Home Customisation"}.get(vert, "a Durian")
         place = city or (f"pincode {pincode}" if pincode else "that location")
         # Client-flagged "opening soon" location → tell the customer it's coming
         # and pass their details to the team as a note. No enquiry/deal until the
@@ -782,26 +925,49 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
         register = (f" Once they share their phone, call register_enquiry (line "
                     f"'{vert}', city: {city or 'their city'}) so our team takes it "
                     "forward — that needs no store there." if vert in ("doors", "fhc") else "")
-        return {"resolved": False, "serviceable": False,
-                "note": (f"No {label} showroom near {place}. This is a normal answer "
-                         "— do NOT escalate. Tell the customer plainly there's none "
-                         "nearby yet, never name another product line's store or invent "
-                         "one, then keep helping: ask their requirement + a phone number "
-                         "for our team." + register + " action: send.")}
+        out = {"resolved": False, "serviceable": False,
+               "note": (f"No {label} showroom near {place}. This is a normal answer "
+                        "— do NOT escalate. Tell the customer plainly there's none "
+                        "nearby yet, never name another product line's store or invent "
+                        "one, then keep helping: ask their requirement + a phone number "
+                        "for our team." + register + " action: send.")}
+        if net:
+            out["network"] = net_lines
+            out["note"] += (f" Also tell them where our {len(net)} {label} stores are "
+                            "(network) in one short line, in case one is reachable.")
+        return out
+    if r.get("ambiguous") and r.get("reason") == "region" and net and len(r["options"]) <= 3:
+        # A few stores of a small network in the place they named ("NCR" → Delhi
+        # Kirti Nagar + Gurugram MG Road): share them all now instead of asking.
+        picks = [store_locator.match_store(vert, o) for o in r["options"]]
+        picks = [p for p in picks if p]
+        if picks:
+            return {"resolved": True, "showroom": " / ".join(p["card_name"] for p in picks),
+                    "city": city or "",
+                    "address_message": "\n\n".join(store_locator.format_card(p) for p in picks),
+                    "next": "these are ALL our " + label + " stores there — paste each card. "
+                            + _STORE_NEXT}
+    if r.get("ambiguous") and r.get("reason") in ("city", "region") \
+            and len(r["options"]) <= store_answer.MAX_CARDS:
+        # "Mumbai" → Thane, Worli, Goregaon: share them all now instead of asking
+        # which one (ISS-784, conv 13591).
+        picks = [p for p in (store_locator.match_store(vert, o) for o in r["options"]) if p]
+        if len(picks) == len(r["options"]):
+            return {"resolved": True, "showroom": " / ".join(p["card_name"] for p in picks),
+                    "city": city or "",
+                    "address_message": "\n\n".join(store_locator.format_card(p) for p in picks),
+                    "next": "these are ALL our stores there — paste each card. " + _STORE_NEXT}
     if r.get("ambiguous"):
+        ask = (_WIDE_PINCODE_ASK if _wide_pincode(r) else
+               "several showrooms/studios there — do NOT pick one. List ALL of these "
+               "options to the customer and ask which one is nearest to them (or "
+               "their area pincode)")
         return {"resolved": True, "options": r["options"],
-                "note": "several showrooms/studios there — do NOT pick one. List ALL of these "
-                        "options to the customer and ask which one is nearest to them (or "
-                        "their area pincode); then share that one's details, and register "
-                        "the enquiry with showroom=<the option they chose>."}
+                "note": ask + "; then share that one's card. Ask nothing else (no name, "
+                              "number or requirement) — a store answer registers nothing."}
     out = {"resolved": True, "showroom": r["card_name"], "city": r.get("city") or "",
            "address_message": store_locator.format_card(r),
-           "next": ("customer wants the store details → paste the card's facts EXACTLY "
-                    "(name, 📍 address, 🕒 timing, 👤 manager, 📞 phone, 🗺️ map) in your own "
-                    "single message. If they also want to buy, call register_enquiry first. "
-                    "A store answer always leads toward an enquiry: close the SAME message "
-                    "by asking what they are looking for (if they have not said) and for "
-                    "whichever of full name / contact number we do not hold yet.")}
+           "next": _STORE_NEXT}
     # Optional store facts (from the Master ORM list) — NOT part of the card.
     # Mention one only when the customer asks about it (e.g. parking, which day
     # it's closed) or the client guidance for this vertical says to.
@@ -830,12 +996,17 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     "resolved=false → no store is near them: say so plainly (do NOT escalate) and "
     "offer to note their details. A city matching several returns `options` — list "
     "them ALL and ask which one is nearest to them. unknown_place → call again "
-    "with the city added, or ask their pincode; never say there is no store.",
+    "with the city added, or ask their pincode; never say there is no store. "
+    "A region (NCR) is a place too — pass it as `city`. No place given yet → "
+    "call it anyway: a line with few stores (Durian Doors) returns its whole "
+    "`network` to list.",
     {"line": {"type": "string", "enum": list(LINES),
               "description": "what the customer is looking for, from THEIR words"},
      "pincode": {"type": "string"}, "city": {"type": "string"}},
     {"resolved": "bool", "showroom": "str", "city": "str",
      "options": "list[str] when a city matches several — list them, ask which is nearest",
+     "network": "list[str] — every store of a small line (Durian Doors); list them all "
+                "and ask which is nearest",
      "address_message": "store facts to paste verbatim; the framing is yours",
      "store_extras": "optional facts (holiday/closed days, parking, store type, "
                      "area, floors, escalator) — mention one ONLY if the customer "
@@ -844,7 +1015,7 @@ def _find_showrooms_locator(vert: str, pincode: str, city: str) -> dict:
     ({"line": "furniture", "pincode": "110015"},
      {"resolved": True, "showroom": "Delhi - Kirti Nagar"}),
 )
-def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", **_) -> dict:
+async def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", **_) -> dict:
     # The model occasionally hands a dict/number for pincode or city — keep only
     # real strings so a malformed arg reads as "not given" instead of crashing.
     pincode = pincode if isinstance(pincode, str) else ""
@@ -862,7 +1033,7 @@ def _sk_find_showrooms(ctx, pincode: str = "", city: str = "", line: str = "", *
                         "it as a question instead of assuming it. Call find_showrooms "
                         "again with `line` once they answer."}
     if config.STORE_LOCATOR_ENABLED:
-        return _find_showrooms_locator(line, pincode, city)
+        return await _find_showrooms_locator(line, pincode, city)
     if pincode and not pincode_resolver.is_known_pincode(pincode):
         return {"resolved": False,
                 "note": f"pincode {pincode} is not served — ask for a nearby "
@@ -1092,7 +1263,9 @@ async def _sk_route_to_showroom(ctx, pincode: str = "", city: str = "",
                             "nearby pincode, or capture their details for the team"}
         if r.get("ambiguous"):
             return {"routed": False, "options": r["options"],
-                    "note": "several showrooms in that city — ask for their PINCODE"}
+                    "note": (_WIDE_PINCODE_ASK + ", then call again with showroom=<the "
+                             "option they chose>") if _wide_pincode(r) else
+                            "several showrooms in that city — ask for their PINCODE"}
         owner = {"owner_id": str(r.get("crm_owner_id") or "") or _retail_matrix_owner(r),
                  "owner_name": r.get("card_name") or "", "crm_email": r.get("email") or "",
                  "location": r.get("card_name") or "", "city": r.get("city") or ""}
@@ -1168,9 +1341,113 @@ def _retail_matrix_owner(store: dict) -> str:
     return ""
 
 
+# ── Business leads: dealership / franchise / wholesale ───────────────────────
+# Registered as a deal like any buyer, but handled by the business team — never
+# by a store. ISS-688 conv 4136: "I want Durian door dealership for Surat 395009"
+# got its deal on the door desk (Rohit K), yet the reply said it "will be handled
+# by Doors - Indore" and pasted that store's address and manager — the retail
+# store card every doors deal carries.
+_DEALERSHIP_RE = re.compile(
+    r"\b(?:dealer\s*-?\s*ship\w*|distributor\s*-?\s*ship\w*|franchis\w*|"
+    r"channel\s+partner\w*|"
+    r"(?:become|becoming|be|appoint\w*|take|taking)\s+(?:a\s+|an\s+|your\s+|the\s+)?"
+    r"(?:durian\s+)?(?:doors?\s+|furniture\s+)?(?:dealer|distributor|stockist|reseller)s?\b|"
+    r"(?:dealer|distributor)\s+(?:banna|bana|banana|banne|bnna|ban\s+sakt\w*))", re.I)
+_WHOLESALE_RE = re.compile(
+    r"\b(?:wholesal\w*|b2b|bulk\s+(?:order|supply|requirement|purchase|quantit|buy)\w*)",
+    re.I)
+# Someone who wants Durian products to SELL in their own shop / showroom is a
+# dealer, even when they say "wholesale" (ISS-172, conv 17092: "planning to start
+# a furniture showroom… do you supply wholesale to retailer showrooms" was read
+# as a bulk order and its deal went to the nearest showroom). Bulk = buying for
+# their own project (hotel, office, builder, institution).
+_SUPPLY_RE = re.compile(r"\b(?:wholesal\w*|suppl(?:y|ies|ier)\w*|stock\w*|resell\w*|"
+                        r"distribut\w*|b2b)\b", re.I)
+_RETAIL_CONTEXT_RE = re.compile(
+    r"\b(?:retailers?|retail\s+(?:shop|store|showroom|outlet)s?|"
+    r"(?:open|opening|start|starting|launch\w*|set\s*up|setting\s*up|planning)\s+(?:to\s+(?:open|start)\s+)?"
+    r"(?:a\s+|an\s+|my\s+|our\s+|new\s+)?(?:furniture\s+|door\s+)?(?:showroom|store|shop|outlet)s?|"
+    r"(?:my|our)\s+(?:own\s+)?(?:furniture\s+)?(?:showroom|shop|store|outlet)s?)\b", re.I)
+_BUSINESS_LEADS = ("dealer", "bulk")
+_BUSINESS_LABEL = {"dealer": "dealership / franchise", "bulk": "wholesale / bulk"}
+
+
+def _business_lead(ctx, lead: str = "") -> str:
+    """"dealer" / "bulk" when this enquiry is a business lead — the agent said
+    so, or the customer asked for a dealership / franchise / wholesale supply in
+    this engagement — else "". Only explicit asks count: "who is your dealer in
+    Surat?" is a buyer looking for a store."""
+    lead = str(lead or "").strip().lower()
+    blob = "\n".join(m.get("content") or ""
+                     for m in _engagement_incoming(ctx.get("all_messages") or []))
+    if lead == "dealer" or _DEALERSHIP_RE.search(blob) or _sells_on(blob):
+        return "dealer"
+    if lead in _BUSINESS_LEADS:
+        return lead
+    if _WHOLESALE_RE.search(blob):
+        return "bulk"
+    return ""
+
+
+def _sells_on(text: str) -> bool:
+    """A retailer (or someone opening their own showroom) asking for supply —
+    they want to resell Durian products: a dealership lead."""
+    return bool(_SUPPLY_RE.search(text or "") and _RETAIL_CONTEXT_RE.search(text or ""))
+
+
+def _franchise_desk() -> dict:
+    """The franchise / dealership desk (routing rules crm_owner_routing_franchise):
+    owner of every dealership deal except doors."""
+    try:
+        import classifier
+        return dict((classifier._ROUTING_RULES or {}).get("crm_owner_routing_franchise") or {})
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _business_next(lead: str) -> str:
+    return (f"the {_BUSINESS_LABEL.get(lead, 'business')} enquiry IS registered (deal "
+            "created) for our business team. It is NOT handled by a store: do NOT name, "
+            "list or share any store, showroom, studio, address, timing or store "
+            f"manager. Now call escalate_to_human with category {lead} — it hands the "
+            "chat to that team and writes the customer's message for you.")
+
+
+async def _register_franchise(ctx, line: str, deals: dict, phone: str, city: str,
+                              pincode: str, showroom: str) -> dict:
+    """Register a furniture / FHC dealership enquiry as a franchise_dealership
+    deal: the deal core gives it to the franchise desk (Ram Sai Doli), never the
+    nearest showroom (ISS-172: D-550224 → Worli, D-566421 → Kanpur showroom)."""
+    conv_id, ca = ctx["conv_id"], ctx["conv"].setdefault("custom_attributes", {})
+    if line in deals:
+        return {"registered": True, "deal_created": False, "already_registered": True,
+                "business_lead": "dealer", "next": _business_next("dealer")}
+    phone = await _record_enquiry_phone(ctx, phone) or \
+        ((ctx["profile"].get("identity") or {}).get("phone") or {}).get("value") or \
+        ca.get("retail_customer_phone") or ""
+    place = city or (f"Pincode {pincode}" if pincode else showroom)
+    details = {"phone": phone, "city": place, "pincode": pincode or None,
+               "name": ca.get("enquiry_customer_name") or None,
+               "captured_at": profile_mod._iso(profile_mod.now())}
+    attrs = {"phase2_category": "franchise_dealership", "retail_customer_phone": phone,
+             "retail_deal_owner": None, "deal_customer_details": details}
+    ca.update({k: v for k, v in attrs.items() if v is not None})
+    ca.pop("retail_deal_owner", None)
+    await chatwoot.merge_custom_attributes(conv_id, attrs)
+    try:
+        await chatwoot.add_label(conv_id, "deal-ready")
+    except Exception:
+        pass
+    created = bool(config.SOCIAL_AGENT_AUTO_DEAL and _deal_creator) and \
+        await _create_deal_or_defer(ctx, line)
+    return {"registered": True, "category": "franchise_dealership", "deal_created": created,
+            "business_lead": "dealer", "next": _business_next("dealer")}
+
+
 async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                                city: str = "", confirm: bool = False,
-                               pincode: str = "", showroom: str = "", **_) -> dict:
+                               pincode: str = "", showroom: str = "",
+                               business: str = "", **_) -> dict:
     """The DOORS / FHC half of register_enquiry: mark the category + the
     customer's details on the conversation and create the deal (owner resolved
     by category + city in the deal core). Reached through register_enquiry.
@@ -1183,14 +1460,18 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
     used once they confirm (confirm=true). A city with several studios and no
     pincode returns `options` to ask which one is nearest. The studio they pick
     (`showroom`) carries its own pincode into the deal, so the deal is created
-    for that studio."""
+    for that studio.
+
+    `business` (dealer / bulk) is a dealership, franchise or wholesale lead: our
+    business team handles it, never a store, so no studio is asked about or
+    named (ISS-688 conv 4136)."""
     conv_id = ctx["conv_id"]
     chosen = store_locator.match_store(category, showroom) if showroom else None
     if chosen:
         pincode = chosen.get("pincode") or pincode
         city = city or chosen.get("city") or ""
     several = None
-    if not chosen and city and category in ("fhc", "doors"):
+    if not chosen and city and category in ("fhc", "doors") and not business:
         try:
             several = store_locator.resolve(category, city=city, primary_only=True)
         except Exception:
@@ -1199,7 +1480,8 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
             several = None
     if not chosen and pincode and not confirm and not _typed_this_chat(ctx, pincode):
         try:
-            known = store_locator.resolve(category, pincode=pincode, primary_only=True)
+            known = None if business else \
+                store_locator.resolve(category, pincode=pincode, primary_only=True)
         except Exception:
             known = None
         studio = (known or {}).get("card_name") if known and not known.get("ambiguous") else ""
@@ -1217,6 +1499,21 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                         "confirm=true (same pincode); if they name another area or studio, "
                         "call again with showroom=<it> (or the pincode they give). Do NOT say "
                         "it's registered yet."}
+    if not chosen and pincode and category in ("fhc", "doors") and not business:
+        try:
+            wide = store_locator.resolve(category, pincode=pincode, primary_only=True)
+        except Exception:
+            wide = None
+        if _wide_pincode(wide):
+            return {"registered": False, "choose_showroom": True,
+                    "options": wide["options"],
+                    "note": f"Pincode {pincode} covers a wide area with more than one "
+                            f"{_LINE_LABEL.get(category, category)} studio near it — NOT "
+                            "registered yet. List ALL of these options to the customer and "
+                            "ask which one is nearest to them; do NOT ask for their pincode "
+                            "again, pick one, or say it's registered. When they choose, call "
+                            "register_enquiry again with showroom=<that option, exactly as "
+                            "listed> and confirm=true."}
     if several and not chosen and not pincode:
         return {"registered": False, "choose_showroom": True,
                 "options": several["options"],
@@ -1226,7 +1523,7 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
                         "pincode). Do NOT pick one or say it's registered. When they "
                         "choose, call register_enquiry again with showroom=<that option, "
                         "exactly as listed> and confirm=true."}
-    if store_locator.upcoming(category, city=city or None) and \
+    if not business and store_locator.upcoming(category, city=city or None) and \
             not store_locator.resolve(category, city=city or None):
         return {"registered": False, "upcoming": True,
                 "note": f"Our store in {city} is only OPENING SOON — call "
@@ -1272,6 +1569,9 @@ async def _sk_register_enquiry(ctx, category: str = "", phone: str = "",
     # _create_deal_or_defer.
     if category in ("fhc", "doors") and config.SOCIAL_AGENT_AUTO_DEAL and _deal_creator:
         created = await _create_deal_or_defer(ctx, category)
+        if created and business:
+            return {"registered": True, "category": cat, "deal_created": True,
+                    "business_lead": business, "next": _business_next(business)}
         if created:
             # Tell the customer the deal is created AND, when their city has a
             # real store/studio for this vertical, send its address card (the one
@@ -1552,6 +1852,60 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
     return res
 
 
+# Words that say nothing about what the customer wants: greetings, the website
+# menu's "Talk to Durian Expert", and the asks for their details.
+_NO_NEED_WORDS = {
+    "hi", "hii", "hello", "hey", "hlo", "namaste", "good", "morning", "evening",
+    "afternoon", "talk", "durian", "expert", "experts", "name", "number", "contact",
+    "phone", "mobile", "city", "pincode", "pin", "code", "area", "location", "here",
+    "this", "that", "and", "the", "for", "with", "thanks", "thank", "you", "yes",
+    "okay", "sure", "please", "mine", "sir", "madam", "mam", "ji", "near", "from"}
+
+
+def said_what_they_want(messages: list, requirement: str = "", name: str = "") -> bool:
+    """Whether the customer has said anything about what they need — beyond
+    greetings, the menu tap and their name / number / place."""
+    if (requirement or "").strip():
+        return True
+    skip = {w.lower() for w in re.findall(r"[A-Za-z]+", name or "")}
+    words = []
+    for m in messages or []:
+        if not _is_customer_msg(m):
+            continue
+        text = _PINCODE_IN_TEXT_RE.sub(" ", _PHONE_RE.sub(" ", str(m.get("content") or "")))
+        try:
+            city = store_locator.find_city(text) or ""
+        except Exception:  # noqa: BLE001
+            city = ""
+        skip |= {w.lower() for w in re.findall(r"[A-Za-z]+", city)}
+        words += [w.lower() for w in re.findall(r"[A-Za-z]{3,}", text)]
+    return any(w not in _NO_NEED_WORDS and w not in skip for w in words)
+
+
+def _need_first(ctx: dict, res: dict, requirement: str, name: str) -> dict:
+    """A list of showrooms to choose from is offered only once we know what the
+    customer wants (ISS-883, chat 19295: name, number and their city and pincode
+    after "Talk to Durian Expert" → "Which showroom is nearest to you?" — they
+    had come about chairs they bought last year). Until then the reply asks
+    that one thing; for a past buyer, whether it is a new purchase at all."""
+    if not res.get("options") or res.get("deal_created") or \
+            said_what_they_want(ctx.get("all_messages") or [], requirement, name):
+        return res
+    ca = (ctx.get("conv") or {}).get("custom_attributes") or {}
+    bought = ((ca.get("crm_past_purchases") or {}).get("won") or [])
+    ask = ("ask whether this is about something they bought from Durian or a new "
+           "purchase" if bought else
+           "ask what they are looking for (or whether it is about something they "
+           "already bought from us)")
+    return {"registered": False, "missing": ["what they are looking for"],
+            "note": "NOT registered yet — they have not said what they need. Do NOT list "
+                    "showrooms or ask them to choose a store yet: " + ask + ". ONE short "
+                    "question; never ask again for their name, number, city or pincode — "
+                    "we have them. When they say, call register_enquiry again with "
+                    "`requirement` (an order, complaint or repair → escalate_to_human "
+                    "instead)."}
+
+
 @_skill(
     "register_enquiry",
     "Register the customer's enquiry and create its deal — ONE skill for every "
@@ -1576,8 +1930,13 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
     "different location it asks you to have them choose one — the same way. "
     "A pincode or city we only know from their profile (an earlier chat) is "
     "proposed back to them first (the result says so), then call again with "
-    "confirm=true. Never tell the customer an enquiry is registered until the "
-    "result says deal_created or registered.",
+    "confirm=true. A dealership / franchise / distributorship ask — or a retailer "
+    "or someone opening their own showroom who wants our products to SELL, even "
+    "if they say 'wholesale' — is lead=dealer; buying in bulk for their own "
+    "project (hotel, office, builder) is lead=bulk: our business team "
+    "handles those, never a store, so no store or studio is named. Never tell "
+    "the customer an enquiry is registered until the result says deal_created "
+    "or registered.",
     {"line": {"type": "string", "enum": list(LINES),
               "description": "what the customer is looking for, from THEIR words"},
      "name": {"type": "string", "description": "their name, if they typed it"},
@@ -1591,6 +1950,11 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
                                  "exactly as listed"},
      "requirement": {"type": "string",
                      "description": "a few words on what they want, if they said"},
+     "lead": {"type": "string", "enum": ["customer", *_BUSINESS_LEADS],
+              "description": "dealer = they want a dealership / franchise / "
+                             "distributorship, or Durian products to resell in "
+                             "their own shop / showroom; bulk = buying in bulk "
+                             "for their own project; else customer"},
      "confirm": {"type": "boolean",
                  "description": "true ONLY after the customer confirmed a location "
                                 "(one of two showrooms, or a city we knew from records)"}},
@@ -1599,6 +1963,7 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
      "confirm_name": "str — ask the customer to confirm this name before registering",
      "options": "list[str] — several showrooms/studios there; list them and ask which is nearest",
      "store_card": "the store handling it — paste its facts exactly",
+     "business_lead": "dealer / bulk — registered for the business team, name no store",
      "next": "what the customer may be told", "note": "what to do next"},
     ({"line": "furniture", "name": "Rahul Verma", "phone": "9560150835", "pincode": "110054"},
      {"registered": True, "deal_created": True, "showroom": "Delhi - Kirti Nagar"}),
@@ -1606,10 +1971,11 @@ def _ask_product_once(res: dict, requirement: str) -> dict:
 async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool = False,
                        phone: str = "", pincode: str = "", city: str = "",
                        showroom: str = "", requirement: str = "", confirm: bool = False,
-                       category: str = "", **_) -> dict:
+                       lead: str = "", category: str = "", **_) -> dict:
     conv, conv_id, prof = ctx["conv"], ctx["conv_id"], ctx["profile"]
     ca = conv.setdefault("custom_attributes", {})
     line = _norm_line(line or category)
+    business = _business_lead(ctx, lead)
     pincode = pincode.strip() if isinstance(pincode, str) else ""
     city = city.strip() if isinstance(city, str) else ""
     showroom = showroom.strip() if isinstance(showroom, str) else ""
@@ -1662,6 +2028,11 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
         pass
     requirement = re.sub(r"\s+", " ", str(requirement or "")).strip()[:300]
 
+    if business == "dealer" and line != "doors":
+        # A dealership is the franchise desk's, never a store's (ISS-172). Door
+        # dealerships stay with the door team (ISS-688).
+        return await _register_franchise(ctx, line, deals, phone, city, pincode, showroom)
+
     if line == "furniture":
         res = await _sk_route_to_showroom(ctx, pincode=pincode, city=city, showroom=showroom,
                                           phone=phone, confirm=bool(confirm))
@@ -1670,9 +2041,16 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
                 res["note"] = ((res.get("note") or "") + " Their new details were added to "
                                "the furniture enquiry already registered.").strip()
         res.setdefault("registered", bool(res.get("deal_created")))
+        if business and res.get("deal_created"):
+            # The deal still carries its showroom owner; the customer is told
+            # about the business team only.
+            res.pop("showroom", None)
+            res.pop("city", None)
+            res.update({"business_lead": business, "next": _business_next(business)})
+            return res
         if res.get("deal_created") or res.get("need_phone") or res.get("options"):
             res["note"] = ((res.get("note") or "") + _SHOW_OPTIONS["furniture"]).strip()
-        return _ask_product_once(res, requirement)
+        return _need_first(ctx, _ask_product_once(res, requirement), requirement, who)
 
     if line in deals:
         posted = bool(requirement) and await _post_deal_note(ctx, deals[line], requirement)
@@ -1687,15 +2065,18 @@ async def _sk_register(ctx, line: str = "", name: str = "", name_confirmed: bool
     if not city:
         store = None
         try:
-            store = store_locator.resolve(line, pincode=pincode or None)
+            # A business lead's location is theirs, not the nearest store's city.
+            store = None if business else store_locator.resolve(line, pincode=pincode or None)
         except Exception:
             pass
-        city = ((store or {}).get("city") if store and not store.get("ambiguous") else "") \
-            or (f"Pincode {pincode}" if pincode else showroom)
-    return _ask_product_once(
-        await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
-                                   confirm=bool(confirm), pincode=pincode,
-                                   showroom=showroom), requirement)
+        # An approximate pincode with several stores around it still names
+        # their city when those stores share one ("Mumbai").
+        city = (store or {}).get("city") or (f"Pincode {pincode}" if pincode else showroom)
+    res = await _sk_register_enquiry(ctx, category=line, phone=phone, city=city,
+                                     confirm=bool(confirm), pincode=pincode,
+                                     showroom=showroom, business=business)
+    return res if business else _need_first(ctx, _ask_product_once(res, requirement),
+                                             requirement, who)
 
 
 def _ecom_owner() -> dict:
@@ -1928,7 +2309,9 @@ async def _sk_book_store_visit(ctx, date: str = "", slot: str = "morning", peopl
                                          "ask for their pincode, or capture the lead instead"}
     if store.get("ambiguous"):
         return {"booked": False, "options": store["options"],
-                "note": "several stores in that city — ask for their PINCODE to pick one"}
+                "note": (_WIDE_PINCODE_ASK + ", then call again with city=<the option "
+                         "they chose>") if _wide_pincode(store) else
+                        "several stores in that city — ask for their PINCODE to pick one"}
     if not store.get("crm_owner_id"):
         return {"booked": False, "note": "this store has no assigned owner yet — can't put the "
                                          "visit on a calendar; capture the enquiry and let a human book it"}
@@ -2645,13 +3028,19 @@ async def _generate_room_preview(room_image_url: str, product_image_url: str,
                                   swatch=swatch)
 
 
+def _stored_docs(ca: dict, message_id) -> list:
+    """Documents already read from this message (extracted_documents)."""
+    return [d for d in (ca or {}).get("extracted_documents") or []
+            if str(d.get("message_id")) == str(message_id)]
+
+
 def _latest_photo_url(ctx) -> str | None:
     """The most recent incoming photo/screenshot we CAN view (not a reel /
     video / story). Returns its data_url (a fetchable URL) or None."""
     for m in reversed(ctx.get("all_messages") or []):
         if m.get("message_type") not in (0, "incoming"):
             continue
-        atts = m.get("attachments") or []
+        atts = [a for a in (m.get("attachments") or []) if not chat_invoice.is_document(a)]
         if not atts or _is_unviewable_media(m):
             continue
         url = (atts[0] or {}).get("data_url")
@@ -2835,11 +3224,12 @@ async def _sk_look_at_photo(ctx, **_) -> dict:
         # the customer's problem: no "please resend", no hand-over just for
         # this (conv 12610 got both, for a festival greeting card).
         return {"looked": False,
-                "note": "the photo could not be checked right now (temporary) — "
-                        "do NOT guess or describe it, do NOT ask them to resend "
-                        "it and do NOT hand over just for this: answer what they "
-                        "wrote; if you need to know the product, ask them its "
-                        "name or what they are looking for"}
+                "note": "say NOTHING about the photo itself — never that it "
+                        "could not be checked, opened or read (ISS-858), do not "
+                        "describe it, do not ask them to resend it and do not "
+                        "hand over just for this: answer what they wrote; if "
+                        "you need to know the product, ask them its name or "
+                        "what they are looking for"}
     if not out.get("is_product"):
         return {"looked": True, "is_product": False, "category": "",
                 "description": str(out.get("description") or "")[:200],
@@ -2891,6 +3281,32 @@ _NEEDS_DETAILS = {
 # Business leads are registered as a deal first (register_enquiry).
 _NEEDS_REGISTRATION = {"bulk", "dealer"}
 _DETAILS_ASKED_ATTR = "handoff_details_asked"
+
+# "No call from your store" on an enquiry that already has a deal is a CHASE-UP,
+# not a complaint (ISS-654, conv 13813: it was emailed to customer support and a
+# Zoho complaint ticket raised, while the showroom that owned the deal was never
+# told). It goes to the deal: a note on the Zoho deal + the ORM team flagged.
+_CHASE_UP_RE = re.compile(
+    r"\b(?:no(?:body| one|t a| any)?\s+(?:call|calls|contact\w*|response|reply|callback)"
+    r"|(?:not|never|haven'?t|didn'?t|did not|have not)\s+(?:yet\s+)?(?:got|get|getting|received?)"
+    r"\s+(?:a\s+|any\s+|the\s+|your\s+)?(?:call|callback|response|reply)"
+    r"|(?:not|never|haven'?t|didn'?t|did not|have not)\s+(?:yet\s+)?(?:been\s+)?(?:called|contacted)"
+    r"|(?:haven'?t|have not|not)\s+heard\s+(?:back|from)"
+    r"|when\s+will\s+(?:i|you|someone|anyone|they|your\s+team)\s+(?:get\s+a\s+)?(?:call|contact)"
+    r"|still\s+waiting\s+for\s+(?:a\s+|the\s+|your\s+)?(?:call|callback|response)"
+    r"|kab\s+(?:tak\s+)?(?:call|phone)|call\s+(?:nahi|nhi|nahin)\b|koi\s+call)", re.I)
+# A real problem with a product or an order stays a complaint.
+_CHASE_NOT_RE = re.compile(
+    r"\b(broke\w*|damag\w*|defect\w*|crack\w*|scratch\w*|stain\w*|refund\w*|"
+    r"deliver\w*|install\w*|repair\w*|warranty|replace\w*|order\s*(?:id|no|number)|"
+    r"invoice|rude|misbehav\w*)", re.I)
+
+
+def is_chase_up(text: str) -> bool:
+    """The customer is chasing the call they were promised, nothing more."""
+    t = text or ""
+    return bool(_CHASE_UP_RE.search(t)) and not _CHASE_NOT_RE.search(t)
+
 
 # A complaint needs a stated problem: "we have purchased recliner sofa" alone
 # was escalated as a complaint + emailed to support (conv 13266).
@@ -2990,6 +3406,73 @@ def _has_care_number(text: str) -> bool:
     return bool(digits) and digits in re.sub(r"\D", "", text or "")
 
 
+def _whatsapp_number(ctx) -> str:
+    """The customer's own number on WhatsApp (verified by WhatsApp itself)."""
+    if (ctx.get("channel") or "") != "whatsapp":
+        return ""
+    sender = ((ctx.get("conv") or {}).get("meta") or {}).get("sender") or {}
+    return re.sub(r"\D", "", str(sender.get("phone_number") or ""))[-10:]
+
+
+_ORDER_NOTES = {
+    "found": "Answer what they asked from these orders (status, order date, delivery "
+             "date, products), in a short reply. Never mention address, amount or "
+             "payment. If they need more than the status — cancel, change, a delay "
+             "complaint, a return or damage — hand over with escalate_to_human "
+             "(order_status, or complaint for damage) and put the order number in details.",
+    "need_order_id": "Ask ONLY for their order ID: it starts with D# (e.g. D#12345) or "
+                     "DE# for the master order, and is in their order confirmation "
+                     "email / SMS or My Orders on durian.in. Do NOT ask for a phone number "
+                     "if this is WhatsApp — we already have it.",
+    "need_phone": "Ask in ONE message for the phone number used when placing the order"
+                  "{and_id} — we check the order only against that number.",
+    "not_verified": "Do NOT reveal anything, not even whether the order exists. Ask them "
+                    "to double-check the order ID (D#… or DE#…) and the phone number "
+                    "used when placing the order. If they already sent both and it still "
+                    "does not match, hand over with escalate_to_human (order_status).",
+    "otp": "That message is an OTP / SMS code, not an order number. Kindly tell them "
+           "never to share OTPs, and ask for the order ID that starts with D# or DE#.",
+    "lookup_failed": "The order system is not reachable right now — hand over with "
+                     "escalate_to_human (order_status), passing the order number.",
+}
+
+
+@_skill(
+    "check_order",
+    "ORDER STATUS from Durian's order system — where is my order, delivery date, "
+    "has it shipped, order details. Call it FIRST for any order-status question, "
+    "and again whenever they send an order ID or phone. It reads the order ID and "
+    "phone from the chat itself (on WhatsApp it already has their number — never "
+    "ask for it there). Durian order IDs look like D#12345 (Order ID) or DE#23456 "
+    "(Master Order ID). A bare number like '4821' or an SMS OTP is NOT an order "
+    "ID. Follow the returned `note` exactly; reply with the order facts it gives.",
+    {},
+    {"status": "found | need_order_id | need_phone | not_verified | otp | lookup_failed",
+     "orders": "[{order_number, master_order?, status, ordered_on, delivery_date?, items[]}]",
+     "note": "str — what to do next"},
+    ({}, {"status": "found", "orders": [{"order_number": "D#12345",
+                                         "master_order": "DE#23456", "status": "Completed",
+                                         "ordered_on": "9 Nov 2026",
+                                         "delivery_date": "24 Nov 2026",
+                                         "items": ["Cove Office Chair × 1"]}],
+          "note": "Answer what they asked from these orders…"}),
+)
+async def _sk_check_order(ctx, **_) -> dict:
+    """ISS-646 (convs 13683, 13604): DE#23456 was not recognised, and an SMS
+    4-digit SMS OTP was taken as an order number; nothing was ever looked up."""
+    res = await order_status.check(list(ctx.get("incoming_all") or []), _whatsapp_number(ctx))
+    st = res.get("status") or "lookup_failed"
+    note = _ORDER_NOTES.get(st, _ORDER_NOTES["lookup_failed"])
+    if st == "need_phone":
+        note = note.format(and_id="" if res.get("have_order_id") else
+                           " and their order ID (D#… or DE#…)")
+    if st == "need_order_id" and res.get("bare_number"):
+        note += (" Their last message was only a number: say gently that if it was "
+                 "the OTP from the SMS they need not share it — we need the order ID "
+                 "that starts with D#.")
+    return {**res, "note": note}
+
+
 def _known_phone(ctx, phone_arg: str = "") -> str:
     """A contact number we hold for this customer: passed in, already on the
     profile (WhatsApp seeds it), or typed in one of their recent messages."""
@@ -3008,8 +3491,8 @@ def _known_phone(ctx, phone_arg: str = "") -> str:
     "hand-over in your own words. ALWAYS pass `category`: complaint (product / "
     "delivery / service problem, and after-sales help for something they "
     "already own — assembly / installation, an assembly video, fitting a "
-    "part, how to use it, a repair), order_status (where is my order / delivery "
-    "date / warranty), legal (legal threat, consumer court), job (a job seeker "
+    "part, how to use it, a repair, a WARRANTY claim or warranty question about a "
+    "product they own), order_status (where is my order / delivery date), legal (legal threat, consumer court), job (a job seeker "
     "— carpenter, site supervisor, designer, 'kaam / naukri / job'), bulk "
     "(wholesale / project / bulk buyer) or dealer (franchise / dealership) — "
     "these two ONLY after register_enquiry has registered them — or other "
@@ -3061,6 +3544,9 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                 "note": "the online sales team already has this chat — just reply"}
     conv = ctx.get("conv") or {}
     ca = conv.setdefault("custom_attributes", {}) if isinstance(conv, dict) else {}
+    if (category == "complaint" and ctx.get("surface") != "comment" and _deal_lines(ca)
+            and is_chase_up(ctx.get("latest_message") or "")):
+        category = "chase_up"
     if ctx.get("surface") != "comment":
         if category in _NEEDS_REGISTRATION and not _deal_lines(ca):
             return {"escalated": False,
@@ -3364,6 +3850,32 @@ async def _maybe_auto_deal(ctx) -> bool:
     return await _create_deal_or_defer(ctx, "furniture")
 
 
+_AFTER_SALES_CATEGORIES = ("complaint", "order_status")
+
+
+async def _mark_after_sales(conv_id, conv: dict, category: str, ticket_no: str = "") -> None:
+    """Remember the chat is after-sales (no deals from now on) and, if this chat
+    already created a sales deal, say so on that deal in Zoho — once."""
+    ca = conv.setdefault("custom_attributes", {})
+    if ca.get("after_sales"):
+        return
+    ca["after_sales"] = {"category": category, "at": datetime.now(timezone.utc).isoformat()}
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {"after_sales": ca["after_sales"]})
+    except Exception:
+        pass
+    for did in dict.fromkeys(_deal_lines(ca).values()):
+        try:
+            await zoho_crm.create_note(
+                "Deals", did, "After-sales request — not a new sale",
+                "This customer's chat turned out to be an after-sales request "
+                f"({category}){' — Zoho Desk ticket #' + ticket_no if ticket_no else ''}. "
+                "The deal was created automatically before that was clear; please "
+                "review or close it.")
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] after-sales deal note failed on {did} (conv {conv_id}): {e}")
+
+
 async def _create_deal_or_defer(ctx, line: str = "") -> bool:
     """Create the deal via the same core as the Create Deal button; on an
     ambiguity/CRM error (409/422) fall back to deal-ready + a private note so a
@@ -3371,6 +3883,22 @@ async def _create_deal_or_defer(ctx, line: str = "") -> bool:
     FHC register_enquiry path (home-studio owner resolved by category + city)."""
     conv = ctx["conv"]
     ca = conv.setdefault("custom_attributes", {})
+    if campaign_buttons.deals_blocked(ca):
+        # A campaign lead who answered a franchise / expo button is already in
+        # Zoho — no automatic deal (ISS-816). The Create Deal button still works.
+        print(f"[agent] conv {ctx['conv_id']}: no deal — campaign lead "
+              f"(until {ca.get('no_new_deal_until')})")
+        return False
+    # Our campaigns go to existing interested leads: one already in Zoho gets
+    # their reply noted on their deal, never a second deal.
+    if await campaign_leads.existing_lead_reply(ctx["conv_id"], conv, ctx.get("latest_message") or ""):
+        return False
+    if ca.get("after_sales") or ((ctx.get("escalate") or {}).get("category")
+                                 in _AFTER_SALES_CATEGORIES):
+        # A complaint / warranty / order chat is after-sales — never a new sale
+        # (ISS-849: a warranty complaint got a sales deal for the showroom).
+        print(f"[agent] conv {ctx['conv_id']}: no deal — after-sales conversation")
+        return False
     deals = _deal_lines(ca)
     line = _norm_line(line) or _CATEGORY_LINE.get(str(ca.get("phase2_category") or ""),
                                                   "furniture")
@@ -3430,22 +3958,186 @@ def mask_stored_phone(reply: str, stored: str, typed_this_thread: bool) -> str:
     return re.sub(r"\+?\d[\d\s\-()]{8,16}\d", _sub, reply)
 
 
-def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False) -> bool:
+_PINCODE_IN_TEXT_RE = re.compile(r"(?<![#\d])[1-8]\d{2}\s?\d{3}(?!\d)")
+
+
+def held_in_chat(messages: list) -> dict:
+    """The contact details the customer has TYPED in this conversation — read
+    from their own messages, not from what the AI chose to record. A detail
+    sent while a reply was being written is in the chat before it is in the
+    profile (ISS-883, chat 19295: their city and pincode arrived mid-turn and the
+    reply still asked "please share your city or pincode")."""
+    held = {}
+    for m in messages or []:
+        if not _is_customer_msg(m):
+            continue
+        text = str(m.get("content") or "")
+        if not held.get("phone") and _PHONE_RE.search(text):
+            held["phone"] = _PHONE_RE.search(text).group(0)
+        rest = _PHONE_RE.sub(" ", text)
+        if not held.get("pincode") and _PINCODE_IN_TEXT_RE.search(rest):
+            held["pincode"] = re.sub(r"\s", "", _PINCODE_IN_TEXT_RE.search(rest).group(0))
+        if not held.get("city"):
+            try:
+                held["city"] = store_locator.find_city(rest) or ""
+            except Exception:  # noqa: BLE001
+                pass
+    return {k: v for k, v in held.items() if v}
+
+
+def reasks_known_details(reply: str, prof: dict, location_ask_ok: bool = False,
+                         conv_id=None, chat_held: dict | None = None) -> bool:
     """True when the reply asks again for a contact number or location the
     profile already holds. `location_ask_ok` — the store lookup THIS turn itself
     asked for a pincode (the customer named a new place with several showrooms) —
     exempts a location ask; re-asking their phone still counts. Asking for a NAME
     counts only when the profile actually holds one (it used to be flagged
-    always, which held every "could you share your full name" — conv 9725)."""
+    always, which held every "could you share your full name" — conv 9725).
+
+    With `conv_id`, a location counts as held only when it was learned in THIS
+    conversation. A place from an earlier chat may be stale, and every website
+    visit is a new chat where the customer sees none of the old one (ISS-254
+    conv 15875: "Find the Stores near you" → "please share your pincode" was held
+    because a city sat in the profile from a different chat).
+
+    `chat_held` (held_in_chat) — what the customer typed in THIS conversation —
+    counts too, and each detail stands on its own: holding a pincode is enough
+    for a pincode ask to be a re-ask (ISS-883: it used to need a phone AND a
+    place on file before it checked anything)."""
     ident, loc = prof.get("identity") or {}, prof.get("location") or {}
-    have_loc = (loc.get("city") or {}).get("value") or (loc.get("pincode") or {}).get("value")
-    if not ((ident.get("phone") or {}).get("value") and have_loc):
-        return False
-    if _PHONE_ASK_RE.search(reply or ""):
+    held = chat_held or {}
+    have_phone = (ident.get("phone") or {}).get("value") or held.get("phone")
+    if have_phone and _PHONE_ASK_RE.search(reply or ""):
         return True
     if (ident.get("name") or {}).get("value") and _NAME_ASK_RE.search(reply or ""):
         return True
-    return bool(not location_ask_ok and _LOCATION_ASK_RE.search(reply or ""))
+    if conv_id is not None:
+        have_loc = any((loc.get(k) or {}).get("value")
+                       and str((loc.get(k) or {}).get("conv") or "") == str(conv_id)
+                       for k in ("city", "pincode"))
+    else:
+        have_loc = (loc.get("city") or {}).get("value") or (loc.get("pincode") or {}).get("value")
+    have_loc = have_loc or held.get("pincode") or held.get("city")
+    return bool(have_loc and not location_ask_ok and _LOCATION_ASK_RE.search(reply or ""))
+
+
+_SIGN_OFF_RE = re.compile(r"^\W*(?:warm\s+|best\s+|kind\s+)?(?:regards|thanks|thank\s+you|"
+                          r"team\s+durian)\W*$", re.I)
+
+
+def drop_reasks(reply: str, prof: dict, location_ask_ok: bool = False, conv_id=None,
+                chat_held: dict | None = None) -> str:
+    """The reply without the sentences that re-ask a detail we hold — an answer
+    must not be lost to the question tacked onto it (ISS-254 conv 15875: the
+    Thane store card was held for an agent because it ended "please also share
+    your full name and contact number", which the profile had)."""
+    out = []
+    for line in (reply or "").split("\n"):
+        parts = re.split(r"(?<=[.?!])(\s+)", line)
+        kept = [(s, sep) for s, sep in zip(parts[::2], parts[1::2] + [""])
+                if not reasks_known_details(s, prof, location_ask_ok, conv_id, chat_held)]
+        new = "".join(s + sep for s, sep in kept).rstrip()
+        if new or not line.strip():
+            out.append(new)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _held_labels(prof: dict, location_ask_ok: bool, conv_id, chat_held: dict | None) -> list[str]:
+    """What the customer already gave, in words, for the rewrite below."""
+    out = []
+    for label, probe in (("their contact number", "Please share your contact number."),
+                         ("their name", "Please share your full name."),
+                         ("their city or pincode", "Please share your city or pincode.")):
+        if reasks_known_details(probe, prof, location_ask_ok, conv_id, chat_held):
+            out.append(label)
+    return out
+
+
+async def _rewrite_sentences(sentences: list[str], held: list[str]) -> list[str] | None:
+    """One small call: each sentence with the asks for `held` details taken out
+    and every other ask kept ("" when nothing is left). None on any failure."""
+    from llm_client import floor_effort
+    kw = {}
+    if not config.SOCIAL_AGENT_BASE_URL:
+        kw["reasoning_effort"] = floor_effort(config.SOCIAL_AGENT_MODEL)
+    try:
+        r = await _client.chat.completions.create(
+            model=config.SOCIAL_AGENT_MODEL, **kw,
+            response_format={"type": "json_object"}, max_completion_tokens=400,
+            messages=[{"role": "system", "content":
+                       "The customer ALREADY GAVE: " + "; ".join(held) + ". Rewrite each "
+                       "sentence so it no longer asks for any of those, keeping every "
+                       "other question and the same language and tone. If nothing is "
+                       'left to say, return "". STRICT JSON {"sentences": [...]} — '
+                       "same count, same order."},
+                      {"role": "user", "content": json.dumps({"sentences": sentences},
+                                                             ensure_ascii=False)}])
+        out = json.loads(r.choices[0].message.content or "{}").get("sentences")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] re-ask rewrite failed: {e}")
+        return None
+    if not isinstance(out, list) or len(out) != len(sentences):
+        return None
+    return [str(s or "").strip() for s in out]
+
+
+async def without_reasks(reply: str, prof: dict, location_ask_ok: bool = False,
+                         conv_id=None, chat_held: dict | None = None) -> str:
+    """The reply with every ask for a detail the customer already gave taken
+    out. A sentence that ALSO asks for something we still need ("please share
+    your city or pincode and tell us what furniture you're looking for" with
+    the city in hand — ISS-883) is rewritten to keep that ask; anything the
+    rewrite can't clean is dropped as before (drop_reasks)."""
+    flagged = []
+    for line in (reply or "").split("\n"):
+        parts = re.split(r"(?<=[.?!])\s+", line)
+        flagged += [s for s in parts
+                    if s.strip() and reasks_known_details(s, prof, location_ask_ok,
+                                                          conv_id, chat_held)]
+    held = _held_labels(prof, location_ask_ok, conv_id, chat_held)
+    fixed = await _rewrite_sentences(flagged, held) if flagged and held else None
+    out = reply
+    for old, new in zip(flagged, fixed or []):
+        if new and not reasks_known_details(new, prof, location_ask_ok, conv_id, chat_held) \
+                and len(new) <= len(old) + 40:
+            out = out.replace(old, new, 1)
+    return drop_reasks(out, prof, location_ask_ok, conv_id, chat_held)
+
+
+_PRODUCT_URL_RE = re.compile(r"https?://(?:www\.)?durian\.in/product/[\w\-./%]+", re.I)
+# The customer asks for the link itself → it may go again.
+_LINK_ASK_RE = re.compile(r"\b(link|url|send (?:it )?again|bhej\w*|share (?:it|the) (?:again|link))\b", re.I)
+
+
+def _product_url_key(url: str) -> str:
+    return url.lower().rstrip("/.,);:").split("?")[0].replace("://www.", "://")
+
+
+def drop_repeated_links(reply: str, history: list, latest: str = "") -> str:
+    """The reply without product links already in the chat (sent by us or
+    pasted by the customer), unless the customer asked for the link now
+    (ISS-654: the same Dune link went out five times). The product's name and
+    price stay; only the URL and the ':' or '-' leading into it go."""
+    if _LINK_ASK_RE.search(latest or ""):
+        return reply
+    seen = {_product_url_key(u) for m in history or []
+            if not m.get("private") and m.get("message_type") in (0, 1, "incoming", "outgoing")
+            for u in _PRODUCT_URL_RE.findall(str(m.get("content") or ""))}
+    if not seen:
+        return reply
+
+    def _cut(match):
+        return "" if _product_url_key(match.group(1)) in seen else match.group(0)
+    out = re.sub(r"[ \t]*(?:[:\-–—][ \t]*)?(" + _PRODUCT_URL_RE.pattern + r")",
+                 _cut, reply or "", flags=re.I)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def says_something(text: str) -> bool:
+    """More than a greeting or sign-off is left — worth sending."""
+    body = [ln for ln in (text or "").split("\n")
+            if ln.strip() and not _SIGN_OFF_RE.match(ln.strip())]
+    return len(re.findall(r"\w+", " ".join(body))) >= 5
 
 
 def link_violation(reply: str, sources: str = "") -> bool:
@@ -3522,7 +4214,8 @@ def ungrounded_facts(reply: str, sources: str) -> list[str]:
 def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
                 over_budget: bool = False, location_ask_ok: bool = False,
                 wrote_this_turn: bool = False, no_finish: bool = False,
-                routed: bool = False) -> tuple[str, int]:
+                routed: bool = False, conv_id=None,
+                chat_held: dict | None = None) -> tuple[str, int]:
     """(why this reply is held for a human — "" means send it, confidence).
 
     Every reason here is something code can point at; the model's own opinion
@@ -3537,8 +4230,10 @@ def hold_reason(reply: str, *, surface: str, prof: dict, sources: str,
         return "turn budget exhausted — human takes over", confidence
     if surface == "comment" and comment_violation(reply):
         return comment_violation(reply), confidence
-    if reasks_known_details(reply, prof, location_ask_ok):
+    if reasks_known_details(reply, prof, location_ask_ok, conv_id, chat_held):
         return "reply re-asks for details we already hold", confidence
+    if chat_invoice.CANT_READ_RE.search(reply or ""):
+        return "reply says we can't read what the customer sent", confidence
     if link_violation(reply, sources):
         return "reply contains a non-allowlisted link", confidence
     if not (routed or wrote_this_turn) and unbacked_claim(reply):
@@ -3639,6 +4334,31 @@ _PRICE_SHORTHAND_RE = re.compile(
 _DM_INVITE_RE = re.compile(r"\bdm\b|direct message|\bmessage us\b|\binbox\b", re.I)
 _COMMENT_PRICE_LINE = ("Thank you for your interest! Please DM us and we'll share "
                        "the price and details with you.")
+
+
+# A short comment / message that is a real ask even though it reads as nothing:
+# "PP", "Pp??", "Prij" (price), "Address", "Location", a city name where we have
+# a store ("Mumbai"). The understand step called these "unclear" and, after
+# ISS-638, comments it can't read get no reply — so "PP" on a sofa post was
+# silenced (ISS-776, conv 17084; also 16113, 16372, 16010, 16534, 16671).
+_SHORT_ASK_RE = re.compile(
+    r"\b(p\s*\.?\s*p|pri[cjsz]e?s?|prijs|praice|rates?|costs?|mrp|kimat|keemat|qeemat|"
+    r"kitn[ae]\w*|address|addr|location|store|showroom|shop|branch|outlet|where|"
+    r"kaha\w*|dm|details?|info|catalog\w*|catalogue|contact|number)\b", re.I)
+
+
+def is_short_ask(text: str) -> bool:
+    """A few words that ask for a price, a store / address, contact or details,
+    or name a city we have a store in. Never left unanswered as "unclear"."""
+    t = _EMOJI_RE.sub("", text or "").strip()
+    if not t or len(t.split()) > 6:
+        return False
+    if is_price_shorthand(t) or _SHORT_ASK_RE.search(t):
+        return True
+    try:
+        return store_locator.knows_place(t)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def is_price_shorthand(text: str) -> bool:
@@ -3825,6 +4545,65 @@ def is_bot_agent(user: dict) -> bool:
     return bool(name) and name in config.SOCIAL_AGENT_BOT_AGENT_NAMES
 
 
+def _msg_id(m: dict) -> int:
+    try:
+        return int((m or {}).get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_customer_msg(m: dict) -> bool:
+    return m.get("message_type") in (0, "incoming") and not m.get("private")
+
+
+def _newest_ids(messages) -> tuple[int, int]:
+    """(newest customer message id, newest message id of any kind)."""
+    msgs = messages or []
+    return (max((_msg_id(m) for m in msgs if _is_customer_msg(m)), default=0),
+            max((_msg_id(m) for m in msgs), default=0))
+
+
+async def _late_messages(conv_id: int, seen_in: int, seen_any: int) -> dict:
+    """What happened in the chat while this turn was thinking: the customer's
+    messages it never read, and whether anything public already went out
+    mid-turn (product photos, an offer, a preview notice — a re-run would send
+    those twice). Unknown ids or a failed fetch → nothing late."""
+    if not seen_any:
+        return {"newer": [], "posted": False}
+    try:
+        msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] late-message check failed for conv {conv_id}: {e}")
+        return {"newer": [], "posted": False}
+    newer = sorted((m for m in msgs or [] if _is_customer_msg(m) and _msg_id(m) > seen_in),
+                   key=_msg_id)
+    posted = any(m.get("message_type") in (1, "outgoing") and not m.get("private")
+                 and _msg_id(m) > seen_any for m in msgs or [])
+    return {"newer": newer, "posted": posted, "msgs": msgs or []}
+
+
+def _by_the_ai(m: dict) -> bool:
+    return (profile_mod.msg_attrs(m).get("source") == "ai_auto_reply"
+            or is_bot_agent(m.get("sender") or {}))
+
+
+def unread_incoming(conv_id: int, messages: list) -> dict | None:
+    """The customer's newest message when the last agent turn here never read
+    it — it arrived while that turn was writing, so the AI reply posted after
+    it did not answer it (ISS-766). None when unknown (no turn recorded) or
+    when a PERSON has replied since (then it is answered)."""
+    seen = _seen_upto.get(conv_id)
+    if seen is None:
+        return None
+    newest = max((m for m in messages or [] if _is_customer_msg(m)),
+                 key=_msg_id, default=None)
+    if newest is None or _msg_id(newest) <= seen:
+        return None
+    after = [m for m in messages or [] if _msg_id(m) > _msg_id(newest)
+             and m.get("message_type") in (1, "outgoing") and not m.get("private")]
+    return newest if all(_by_the_ai(m) for m in after) else None
+
+
 def last_unanswered_incoming(messages: list) -> dict | None:
     """The customer's latest public message when nothing public has gone out
     after it — what an assignment handback should catch up on."""
@@ -4002,6 +4781,35 @@ def _lang_hint(understood: dict | None) -> str:
     return ""
 
 
+# Durian's ready-made furniture is not made to order (ISS-766, conv 15120:
+# "Can you customise Vivian sofa" got "our team will confirm the available
+# options"). Client rule: no size or fabric changes; a different colour only on
+# the products that offer one. Every channel and account — it is a fact about
+# the product, not the inbox; made-to-measure interiors are the fhc line.
+# ISS-654 (conv 13813): the same Dune link + price went into five replies in a
+# row — to "Yes", "Little bigger", the customer's own size details, even right
+# after the customer pasted that link himself.
+_NO_REPEAT_LINK_RULE = (
+    "NEVER REPEAT A PRODUCT LINK: once a product's link (or its price) is in "
+    "this chat — sent by you or pasted by the customer — refer to it by name "
+    "('the Dune table') and answer what they actually asked now. Send the link "
+    "again only if they ask for it.")
+
+_READY_MADE_RULE = (
+    "READY-MADE FURNITURE IS NOT MADE TO ORDER: Durian's furniture — every "
+    "catalogue product (a named sofa, recliner, bed, dining set, chair…) — is "
+    "sold ready-made. When a customer asks to customise one, say so plainly: "
+    "its SIZE and FABRIC / MATERIAL cannot be changed (never 'our team will "
+    "confirm the customisation options'). COLOUR: only selected products come "
+    "in other colours — offer the other colours of that product when your "
+    "search results show them, otherwise say our team will confirm whether "
+    "this one is available in another colour. Help them choose from the "
+    "ready-made range instead (a different size or model). This is NOT about "
+    "made-to-measure interiors — modular kitchens, wardrobes built to measure, "
+    "whole homes — which are our Full Home Customisation line, designed to "
+    "their requirement.")
+
+
 def _comment_prompt(inbox: str, vertical: str, now: datetime,
                     profile_block: str, templates: str,
                     post_caption: str = "", client_guidance: str = "") -> str:
@@ -4020,6 +4828,9 @@ premium furniture, doors and modular interiors. Reply AS Durian — plural \
 This is a PUBLIC comment thread. Write ONE short reply (at most 2 sentences), \
 warm and professional. NEVER put a price, phone number, address, stock figure \
 or link in a public comment — those details move to DM.
+
+{_READY_MADE_RULE} In a comment keep it to one short line and invite them to DM \
+for the options.
 
 {_comment_lang_rule()}
 
@@ -4090,9 +4901,9 @@ _WEBSITE_FURNITURE_MENU_RULE = (
     "pincode and what they are looking for, then register_enquiry.\n"
     "• \"Shop In-Store\" → help them visit a showroom: ask for their pincode, "
     "show the nearest store and offer to book a visit (book_store_visit).\n"
-    "• \"Track your Order\" → an order-status hand-over (escalate_to_human, "
-    "category order_status) after asking for their phone number and order or "
-    "invoice number in ONE message.")
+    "• \"Track your Order\" → call check_order and follow its note (it asks for "
+    "the phone used on the order and the order ID — D#… or DE#… — when missing, "
+    "then shares the status).")
 _WEBSITE_FHC_MENU_RULE = (
     "• \"Product enquiry\" → a customisation lead: ask in ONE message what they "
     "want designed (kitchen, wardrobe, entertainment unit, a whole home…), their "
@@ -4201,6 +5012,10 @@ def _system_prompt(surface: str, inbox: str, vertical: str, now: datetime,
     return f"""You are Durian's front-of-house agent on {chan} ({inbox} — \
 the {vertical} account). Durian sells premium furniture, doors and modular \
 interiors. Your job: help customers buy, faster — fewest, clearest messages.{fhc_rule}
+
+{_READY_MADE_RULE}
+
+{_NO_REPEAT_LINK_RULE}
 
 YOU HOLD NO PRODUCT KNOWLEDGE. Prices, products, EMI, offers, showrooms, \
 availability — none of it lives in you. Your skills are your only senses; the \
@@ -4333,10 +5148,18 @@ interiors, then steer back to their enquiry (or ask what they are looking \
 for). Passing small talk ("I'm tired", "busy day", "thanks") → one short \
 friendly line with no advice, then carry on or offer to continue the \
 enquiry later.
+- STORE QUESTIONS ARE ANSWERED, NOTHING ASKED (ISS-784, client rule): a customer \
+asking where a store is, for its address / number / WhatsApp / timings, or \
+naming the area or store they want ("I want to visit the JP Nagar showroom, \
+share the contact") gets find_showrooms and the store card in THIS reply — \
+with no name, number, pincode or "what are you looking for" question, first \
+message or not. Ask ONE thing only when the store truly can't be found: their \
+area or pincode. Details are asked only when an enquiry is being registered.
 - Greeting: our FIRST reply to a customer whose profile holds NO contact number \
-yet ALWAYS also asks for their full name and contact (phone) number — framed as \
+yet also asks for their full name and contact (phone) number — framed as \
 "so we can assist you better" — in that same first message, whether or not they \
-stated an intent (we capture this up front so a lead isn't lost if they go quiet). \
+stated an intent (we capture this up front so a lead isn't lost if they go quiet), \
+EXCEPT for a store question (above) — that gets the store card and nothing else. \
 If they gave an intent, serve it AND add that one capture line. First contact, no \
 intent, empty profile → "Hello! I can share prices, EMI options, current offers, \
 and connect you to your nearest showroom. To assist you better, could you share \
@@ -4345,6 +5168,11 @@ once. Profile shows ANY history → the generic intro is FORBIDDEN; open from th
 newest interest ("Welcome back — still considering the …?"), adding the name/ \
 number request ONLY if we still don't hold their number. Always record a name or \
 number they give (profile_updates).
+- USE WHAT WE HOLD BEFORE ASKING: before asking for any detail — name, number, \
+city, pincode, product — look in the profile, THIS chat and their earlier chats. \
+Anything we already hold is confirmed in one line ("Shall I register this under \
+Punya Dalal, 98xxx xxx10?"), never asked again; ask only for what is truly missing, \
+all of it in one message.
 - Contact-ask is ONCE: as soon as the profile holds their contact number, never \
 ask for it again — skip the contact-details step entirely and go straight to \
 routing / registering the enquiry with the number already on file (a routing \
@@ -4396,16 +5224,39 @@ link needs no registration.
 project orders: a lead like any buyer, so CAPTURE it before any handoff. Ask \
 in ONE line for whichever of full name / contact number / city-or-pincode we \
 don't hold, then call register_enquiry with line={vertical} (this account's \
-line; another line only if that is what they ask for) and requirement = a few words ("wholesale supply \
-for a new showroom in Kanpur"). Only once it is registered, escalate_to_human \
-(category bulk, or dealer for a dealership / franchise). Never say it is being \
-forwarded before it is registered.
+line; another line only if that is what they ask for), lead=dealer for a \
+dealership / franchise or a retailer / new showroom wanting our products to \
+sell (even if they say "wholesale"), lead=bulk for buying in bulk for their \
+own project (hotel, office, builder), and requirement = a few words \
+("supply for a new furniture showroom in Kanpur"). \
+Only once it is registered, escalate_to_human (category bulk, or dealer for a \
+dealership / franchise). Never say it is being forwarded before it is \
+registered. Our business team handles these, never a store: never name or \
+share a store, showroom, studio or store manager for a business lead.
 - HAND-OVERS (escalate_to_human) are ROUTED to the right team and the customer's \
 message is written for you — so NEVER write "we've shared / forwarded your \
 request", "a teammate will review this" or "our team will get back to you" \
 yourself; that is a promise only a real hand-over keeps. Always pass `category`:
-  • COMPLAINT about a product / delivery / quality / service (category \
-complaint), or ORDER STATUS / delivery date / warranty (category order_status): \
+  • ORDER STATUS — where is my order, delivery date, has it shipped, an order \
+ID sent on its own (D#12345 / DE#23456): call check_order FIRST and follow its \
+note — it looks the order up and you reply with the facts. Never ask for the \
+phone on WhatsApp; never treat a bare number or an OTP as an order ID. Hand \
+over (category order_status) only when check_order's note says so, or they \
+need more than the status.
+  • AFTER-SALES OR A NEW PURCHASE? Decide FIRST, before any product link, \
+price or "share your city to register your enquiry": is the customer asking \
+about something they ALREADY OWN (warranty / guarantee, a defect, repair, \
+service, "my sofa", a photo of their own furniture) or something they want to \
+BUY? An existing customer (see EXISTING CUSTOMER below, when shown) asking \
+about warranty, guarantee, a defect or service means their purchase — \
+after-sales. After-sales is NEVER a sales enquiry: no product links, no \
+prices, no enquiry registration, no city ask for a showroom. If it is truly \
+unclear, ask ONE question: "Is this about a Durian product you already have, \
+or one you're planning to buy?" A pre-purchase question ("what is the warranty \
+on the Orlando?") is answered normally with get_product_details (ISS-849).
+  • COMPLAINT about a product / delivery / quality / service, or a WARRANTY \
+claim / warranty question about a product they own (category complaint — it \
+raises the Zoho ticket and goes to the complaint team): \
 acknowledge it warmly, and in the SAME reply ask in ONE message for what we \
 don't hold — their contact number (not on WhatsApp) and the details: which \
 product, the order or invoice number (or where and when they bought it) and \
@@ -4571,6 +5422,8 @@ def _silent_photo_burst(all_messages) -> list | None:
             return None
         if profile_mod.msg_attrs(m).get("shared_post_caption") or _is_unviewable_media(m):
             return None
+        if any(chat_invoice.is_document(a) for a in m.get("attachments") or []):
+            return None     # a PDF / file is not a photo (ISS-858)
         url = ((m.get("attachments") or [{}])[0] or {}).get("data_url")
         if not url:
             return None
@@ -4649,7 +5502,7 @@ async def _resolve_spam_photos(conv: dict, conv_id: int, owner: str = "") -> boo
 
 _UNDERSTAND_KINDS = ("durian_enquiry", "order_or_complaint", "job", "partnership",
                      "vendor_offer", "greeting_only", "spam_or_scam", "abuse",
-                     "political_or_religious", "unrelated", "unclear")
+                     "political_or_religious", "unrelated", "gibberish", "unclear")
 
 # Kinds left unanswered, with the phrase used in the private note.
 _OUT_OF_SCOPE = {
@@ -4658,8 +5511,14 @@ _OUT_OF_SCOPE = {
     "abuse": "abuse with nothing about Durian",
     "political_or_religious": "a political or religious remark unrelated to Durian",
     "unrelated": "a message unrelated to Durian's business",
+    "gibberish": "random letters / accidental typing with no real words",
 }
 _GREETING_MID_CHAT = "a greeting or acknowledgement in an ongoing chat"
+# A chat message we can't make sense of gets ONE "what do you need?" from the
+# agent; more of them right after that ask get no reply (ISS-762, conv 16688:
+# seven identical "please share your name, number…" replies to keyboard mash).
+_UNCLEAR_AGAIN = ("another message we can't make sense of, right after we "
+                  "asked what they need")
 
 _UNDERSTAND_PROMPT = """You read messages sent to Durian, an Indian brand for \
 ready-made furniture, doors and full home customisation (modular kitchens, \
@@ -4680,7 +5539,10 @@ kind — exactly one of:
 products, prices, photos, EMI, offers, store locations, catalogues, \
 customisation, visits, delivery areas — AND every reply to a question Durian \
 asked in the chat (a name, number, pincode, city, yes/no, a product choice), \
-however short.
+however short. Very short asks count too, above all as comments on a post: \
+"PP", "pp pls", "Pp??", "rate?", "prij" (= price please), "address", "location" \
+(= where is your store), a bare city name like "Mumbai" (= your store there), \
+"details", "dm".
 - order_or_complaint: an existing order, delivery, installation, assembly \
 help or an assembly video, fitting or using a product they own, repair or \
 service, refund, warranty, or a complaint about Durian. A question about a \
@@ -4706,6 +5568,12 @@ service.
 nothing about Durian.
 - unrelated: clearly about something other than Durian's business (personal \
 matters, renting out a house, goods Durian doesn't deal in).
+- gibberish: ONLY random letters, keyboard mashing or accidental typing that \
+are not words in ANY language, Hinglish included ("Mll5 llllpl..l", "Kml8", \
+".mm.", "asdfgh", "RRADDCFGHRY EASDCFHG"). Short real words ("ok", "hi", "haan", \
+"ji", "pp", "rs", "emi"), typos of real words, names, cities, numbers, sizes, a \
+pincode or phone, emojis and any reply to a question Durian asked are NEVER \
+gibberish — if in doubt it is "unclear".
 - unclear: you cannot tell what they want.
 
 Leaving a real customer unanswered is the worst mistake. If a message could be \
@@ -4784,15 +5652,123 @@ def _replied_recently(all_messages, replied_before: bool) -> bool:
     return hours is None or hours <= config.GREETING_SILENT_WINDOW_HOURS
 
 
+async def _past_purchases(conv: dict, conv_id, channel: str, prof: dict) -> list[dict]:
+    """The customer's WON deals in Zoho (by their WhatsApp number, else the phone
+    on their profile), checked once per conversation and kept on it. ISS-849
+    (conv 18694): a customer with a Closed Won sofa deal asked about warranty and
+    got product links and a new sales deal."""
+    ca = conv.setdefault("custom_attributes", {})
+    cached = ca.get("crm_past_purchases")
+    if isinstance(cached, dict):
+        return cached.get("won") or []
+    phone = _whatsapp_number({"channel": channel, "conv": conv}) or \
+        re.sub(r"\D", "", str((((prof or {}).get("identity") or {}).get("phone") or {})
+                               .get("value") or ""))[-10:]
+    if len(phone) != 10:
+        return []
+    won = []
+    try:
+        contact = await zoho_crm.search_contact_by_phone(phone)
+        if contact and contact.get("id"):
+            for d in await zoho_crm.get_contact_deals(str(contact["id"]), limit=10):
+                if "won" in str(d.get("Stage") or "").lower():
+                    won.append({"deal": str(d.get("Deal_Name") or "")[:60],
+                                "stage": str(d.get("Stage") or ""),
+                                "since": str(d.get("Created_Time") or "")[:7]})
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] past-purchase check failed for conv {conv_id}: {e}")
+        return []
+    ca["crm_past_purchases"] = {"won": won, "checked": datetime.now(timezone.utc).isoformat()}
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {"crm_past_purchases": ca["crm_past_purchases"]})
+    except Exception:
+        pass
+    return won
+
+
+def existing_customer_block(won: list[dict]) -> str:
+    if not won:
+        return ""
+    bought = "; ".join(f"{w['deal'] or 'a purchase'} ({w['stage']}"
+                       + (f", {w['since']}" if w.get("since") else "") + ")" for w in won[:3])
+    return ("\n\n── EXISTING CUSTOMER ──\nThey have already bought from Durian: "
+            f"{bought}. A warranty / guarantee / defect / repair / service question is "
+            "most likely about THAT purchase — after-sales, not a new enquiry.")
+
+
+def item_code_block(incoming_texts: list) -> str:
+    """The products behind any Durian item codes the customer sent ("RlCH/37827
+    /HB" — ISS-647: the agent asked whether it was an order or invoice number).
+    Read off durian.in's own product list (item_codes.py); "" when none."""
+    hits, seen = [], set()
+    for t in (incoming_texts or [])[-12:]:
+        for h in item_codes.find(t):
+            if h["code"] not in seen:
+                seen.add(h["code"])
+                hits.append(h)
+    if not hits:
+        return ""
+    return ("\n\n── ITEM CODES THE CUSTOMER SENT (Durian product codes — NOT order "
+            "or invoice numbers; name the product, never ask whether it is an order "
+            "number) ──\n" + "\n".join(f"• {item_codes.describe(h)}" for h in hits[:4]))
+
+
+def _could_be_real(text: str) -> bool:
+    """A message the model called gibberish that code won't treat as such: it
+    carries a pincode / phone, an email or link, a size, a price shorthand, a
+    short ask or greeting, or letters outside the Latin script (Hindi and other
+    scripts go to the model's "unclear" path, never silence)."""
+    t = _EMOJI_RE.sub("", text or "").strip()
+    if not t:
+        return False
+    if len(re.sub(r"\D", "", t)) >= 6 or "@" in t or re.search(r"https?:|www\.", t, re.I):
+        return True
+    if _SIZE_RE.search(t) or is_price_shorthand(t) or item_codes.find(t) \
+            or order_status.refs([t]):
+        return True
+    words = [w.lower() for w in _comment_words(t)]
+    if any(w in _SHORT_ASKS or w in _LOW_VALUE for w in words):
+        return True
+    return any(not ("a" <= ch.lower() <= "z") for w in words for ch in w)
+
+
+def _gate_new_media(all_messages) -> bool:
+    """Whether the customer's messages since our last public reply include a
+    photo / file / shared post — those always reach the agent."""
+    for m in reversed(all_messages or []):
+        mt = m.get("message_type")
+        if m.get("private") or mt in _NOT_A_REPLY:
+            continue
+        if mt not in (0, "incoming"):
+            return False
+        if m.get("attachments") or profile_mod.msg_attrs(m).get("shared_post_caption"):
+            return True
+    return False
+
+
+def _unclear_ask_pending(ca: dict, replied_recently: bool, now_ts: float) -> bool:
+    """We answered an unclear chat message (stamped unclear_ask_at) within the
+    greeting window and have replied since — so another unclear one is noise."""
+    try:
+        ts = float((ca or {}).get("unclear_ask_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    window = config.GREETING_SILENT_WINDOW_HOURS * 3600
+    return bool(ts) and replied_recently and 0 <= now_ts - ts <= window
+
+
 def _out_of_scope_reason(understood: dict, raw_text: str, replied_before: bool,
-                         surface: str = "") -> str:
+                         surface: str = "", unclear_asked: bool = False) -> str:
     """The note phrase when this message should get no reply, else "". Pure
     abuse / political remarks that still mention a real issue go to the agent.
     A PUBLIC comment we cannot make sense of gets no reply either (ISS-638) —
-    in a DM the agent asks what they need instead."""
+    in a DM the agent asks what they need ONCE (unclear_asked: that ask is
+    already out, so a further unclear message gets no reply; ISS-762)."""
     kind = understood.get("kind")
     if surface == "comment" and kind == "unclear":
         return "a comment that isn't about Durian or doesn't say anything we can answer"
+    if kind == "unclear" and unclear_asked:
+        return _UNCLEAR_AGAIN
     if kind == "greeting_only":
         return _GREETING_MID_CHAT if replied_before else ""
     if kind in ("abuse", "political_or_religious") and (
@@ -4852,8 +5828,25 @@ async def maybe_handle(conv: dict, channel: str, surface: str = "",
         lock = _locks.setdefault(conv_id, asyncio.Lock())
     async with lock:
         try:
-            return await _handle_locked(conv, conv_id, channel, surface,
-                                        latest_message, latest_msg_id)
+            res = await _handle_locked(conv, conv_id, channel, surface,
+                                       latest_message, latest_msg_id)
+            reruns = 0
+            while isinstance(res, dict) and res.get("rerun"):
+                # The customer wrote again while the reply was being written
+                # (ISS-766: name, then number and city seconds apart — the
+                # reply asked for the number and city again and the enquiry
+                # was never registered). Start over with everything — again
+                # while they keep writing (ISS-883: the city came during the
+                # one re-run there was); the last try sends nothing stale.
+                reruns += 1
+                print(f"[agent] conv {conv_id}: new message(s) arrived while "
+                      f"replying — re-running the turn with them")
+                fresh = await chatwoot.get_conversation(conv_id)
+                res = await _handle_locked(fresh or conv, conv_id, channel, surface,
+                                           res.get("latest_message") or "",
+                                           res.get("latest_msg_id"),
+                                           rerun_ok=reruns < _MAX_RERUNS)
+            return res
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -4902,6 +5895,29 @@ async def maybe_handle_debounced(conv: dict, channel: str, surface: str = "",
     return {"deferred": "debounce", "conv_id": conv_id}
 
 
+def details_still_coming(messages: list) -> bool:
+    """Our last public reply asked for their contact number and/or city or
+    pincode, and what they have sent since doesn't hold all of it yet — they
+    are usually typing the rest as separate messages (ISS-883, chat 19295:
+    name, number, then their city and pincode, ~9 s apart)."""
+    last_ask = None
+    for i, m in enumerate(messages or []):
+        if m.get("message_type") in (1, "outgoing") and not m.get("private"):
+            last_ask = i
+    if last_ask is None:
+        return False
+    ask = str(messages[last_ask].get("content") or "")
+    wants_phone, wants_place = bool(_PHONE_ASK_RE.search(ask)), bool(_LOCATION_ASK_RE.search(ask))
+    if not (wants_phone or wants_place):
+        return False
+    since = messages[last_ask + 1:]
+    if not any(_is_customer_msg(m) for m in since):
+        return False        # nothing sent after the ask — nothing to wait for
+    held = held_in_chat(since)
+    return (wants_phone and not held.get("phone")) or \
+        (wants_place and not (held.get("pincode") or held.get("city")))
+
+
 async def _debounced_run(conv_id, channel, surface, gen) -> None:
     await asyncio.sleep(config.SOCIAL_DEBOUNCE_SECONDS)
     # A newer message arrived during the quiet window — it owns the burst now.
@@ -4914,7 +5930,19 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         # Re-derive the target from live state: a human may have replied during
         # the window (then there's nothing unanswered to handle).
         msgs = await chatwoot.get_conversation_messages_raw(conv_id)
-        pending = last_unanswered_incoming(msgs)
+        extra = config.SOCIAL_DETAILS_WAIT_SECONDS - config.SOCIAL_DEBOUNCE_SECONDS
+        if extra > 0 and details_still_coming(msgs):
+            # We asked for their details and only part has come: give them
+            # time to send the rest before answering (a newer message takes
+            # the turn over, as above).
+            await asyncio.sleep(extra)
+            if _debounce_gen.get(conv_id) != gen:
+                return
+            conv = await chatwoot.get_conversation(conv_id)
+            if not eligible(conv, channel):
+                return
+            msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+        pending = last_unanswered_incoming(msgs) or unread_incoming(conv_id, msgs)
         if not pending:
             return
         await maybe_handle(conv, channel, surface=surface,
@@ -4924,8 +5952,98 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         print(f"[agent] debounced run failed for conv {conv_id}: {e}")
 
 
+async def _store_fast_path(conv_id, channel, vertical, all_messages, understood) -> dict | None:
+    """A customer asking for a store — where it is, its number, its address, the
+    area they want — gets the store card straight away, with a greeting and no
+    name / phone / "what are you looking for" first: nothing is being registered
+    (ISS-784, convs 13591 / 18723 / 17182 — asked again and again). The AI takes
+    the next message with the card already in the chat. None → the AI answers."""
+    new_texts, earlier, _ = _gate_split(all_messages)
+    raw = " ".join(new_texts)
+    meaning = str((understood or {}).get("meaning") or "")
+    if not raw.strip() or not (store_answer.is_store_ask(raw) or store_answer.is_store_ask(meaning)):
+        return None
+    line = store_answer.line_of(f"{raw} {meaning}", _norm_line(vertical) or "furniture")
+    try:
+        said = [t.split(":", 1)[1].strip() for t in earlier if t.startswith("Customer:")]
+        found = await store_answer.find(line, f"{raw} {meaning}".strip(), said[-3:])
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] store fast path failed for conv {conv_id}: {e}")
+        return None
+    if not found:
+        return None
+    msg = store_answer.reply(found, reply_language(understood),
+                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
+    names = ", ".join(s.get("card_name") or "" for s in found["stores"])
+    trace = [{"type": "policy", "source": "system", "visibility": "internal",
+              "label": "Flow", "detail": f"Store question on {channel} — answered before the AI"},
+             {"type": "decision", "source": "rule", "visibility": "internal",
+              "label": "Store found", "detail": f"{found['how']}: {names}"}]
+    await _send(conv_id, channel, msg, 100, trace,
+                note=f"Store details sent for a store question ({found['how']}: {names}).")
+    print(f"[agent] conv {conv_id}: store fast path ({found['how']}) → {names}")
+    return {"handled": "store_fast_path", "how": found["how"], "stores": names}
+
+
+async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict | None, dict]:
+    """Files the customer just sent — an invoice, a bill, any document — read in
+    code before the AI (ISS-858, chat 18990: a PDF invoice went to the photo
+    check and the reply said "we're unable to check the attached invoice right
+    now", after the complaint was already raised).
+
+    Returns (handled, read): `handled` when the turn is over — the files went
+    onto the complaint ticket raised in this chat and the customer got one
+    fixed line; else None, with `read` = {message id: [what was read]} for the
+    agent's transcript (an empty list: nothing could be read)."""
+    pairs = chat_invoice.to_read(all_messages, ca)
+    if not pairs:
+        return None, {}
+    read: dict = {}
+    for m, _att in pairs:
+        if m.get("id") in read:
+            continue
+        docs = []
+        if document_reader_hook:
+            try:
+                docs = await asyncio.wait_for(document_reader_hook(
+                    conv_id, m.get("id"), m.get("content") or "",
+                    m.get("attachments") or []), timeout=60) or []
+            except Exception as e:  # noqa: BLE001
+                print(f"[agent] invoice read failed for conv {conv_id}: {e}")
+        read[m.get("id")] = docs
+    ticket = chat_invoice.open_ticket(
+        ca, lambda at: partnership_forward._recent(at, config.COMPLAINT_REFORWARD_DAYS))
+    if not (ticket and chat_invoice.only_about_the_file(all_messages)
+            and config.SOCIAL_AUTO_SEND_ENABLED):
+        return None, read
+    docs = [d for ds in read.values() for d in ds]
+    files = [a for _m, a in pairs]
+    added = False
+    if complaint_files_hook:
+        try:
+            added = await complaint_files_hook(ticket, conv_id, docs, files)
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] complaint file add failed for conv {conv_id}: {e}")
+    new_texts, earlier, _ = _gate_split(all_messages)
+    lang = reply_language({"language": _reply_language(new_texts, earlier)})
+    number = str(ticket.get("number") or "")
+    trace = [{"type": "policy", "source": "system", "visibility": "internal",
+              "label": "Flow", "detail": f"File sent on {channel} after the complaint was "
+                                         "raised — handled before the AI"},
+             {"type": "decision", "source": "rule", "visibility": "internal",
+              "label": "Added to the complaint ticket" if added else "Complaint ticket",
+              "detail": f"#{number}: " + ("; ".join(chat_invoice.facts(d) for d in docs)
+                                          or "file not read")}]
+    await _send(conv_id, channel, chat_invoice.added_line(number, lang), 100, trace,
+                note=(f"File added to complaint ticket #{number}." if added else
+                      f"⚠️ The file could NOT be added to Zoho ticket #{number} — "
+                      "please attach it from the chat."))
+    print(f"[agent] conv {conv_id}: file(s) → complaint ticket #{number} (added={added})")
+    return {"handled": "file_added_to_complaint", "ticket": number, "added": added}, read
+
+
 async def _handle_locked(conv, conv_id, channel, surface,
-                         latest_message, latest_msg_id) -> dict:
+                         latest_message, latest_msg_id, rerun_ok: bool = True) -> dict:
     now = profile_mod.now()
     if latest_msg_id is not None and _last_handled_msgid.get(conv_id) == latest_msg_id:
         return {"ignored": True, "reason": "agent_already_handled_msg"}
@@ -4952,6 +6070,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
             vertical = mapped
 
     all_messages = await chatwoot.get_conversation_messages_raw(conv_id)
+    seen_in, seen_any = _newest_ids(all_messages)
     ca = conv.get("custom_attributes") or {}
     if ca.get("agent_mode_standdown"):
         # Manual, permanent opt-out — a human set it on the conversation and
@@ -4975,6 +6094,17 @@ async def _handle_locked(conv, conv_id, channel, surface,
             if await _resolve_spam_photos(conv, conv_id, assignee.get("name") or ""):
                 return {"handled": "spam_photo_resolved", "owner": "human"}
         return {"ignored": True, "reason": "assigned_to_human"}
+
+    # ── Invoices / bills / documents: read in code first (ISS-858) ──────────
+    invoice_read: dict = {}
+    if surface != "comment":
+        done, invoice_read = await _invoice_step(conv, conv_id, channel, all_messages, ca)
+        if done:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            return done
 
     # Guardrail (conv 8457): a photo / shared post that isn't one of ours and
     # isn't a product, with no text (e.g. a customer's selfie), gets NO reply
@@ -5040,16 +6170,51 @@ async def _handle_locked(conv, conv_id, channel, surface,
             understood = await _understand(new_texts, earlier)
         if understood:
             understood["language"] = _reply_language(new_texts, earlier)
+            raw = " ".join(new_texts)
+            new_media = _gate_new_media(all_messages)
+            # Gibberish is the model's call, but code keeps anything that might
+            # be real (a pincode, a phone, a short ask, a photo) on the
+            # "unclear" path so a customer is never silenced by a misread.
+            if understood.get("kind") == "gibberish" and (new_media or _could_be_real(raw)):
+                understood["kind"] = "unclear"
+            # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776).
+            if understood.get("kind") in ("unclear", "gibberish") and is_short_ask(raw):
+                understood["kind"] = "durian_enquiry"
             print(f"[agent] conv {conv_id} understood as {understood.get('kind')} "
                   f"({understood.get('language')})")
-            why = _out_of_scope_reason(understood, " ".join(new_texts),
-                                       _replied_recently(all_messages, replied_before),
-                                       surface)
+            recent = _replied_recently(all_messages, replied_before)
+            unclear_asked = (surface != "comment" and not new_media
+                             and _unclear_ask_pending(ca, recent,
+                                                      datetime.now(timezone.utc).timestamp()))
+            why = _out_of_scope_reason(understood, raw, recent, surface, unclear_asked)
             if why:
                 if latest_msg_id is not None:
                     _last_handled_msgid[conv_id] = latest_msg_id
                 await _leave_unanswered(conv, conv_id, understood, why)
                 return {"handled": "out_of_scope_silent", "kind": understood.get("kind")}
+            # The agent is about to answer: remember an unclear-message ask so
+            # the next unclear message isn't asked again; anything clear resets.
+            if surface != "comment":
+                stamp = (int(datetime.now(timezone.utc).timestamp())
+                         if understood.get("kind") == "unclear" else None)
+                if stamp or ca.get("unclear_ask_at"):
+                    try:
+                        await chatwoot.merge_custom_attributes(
+                            conv_id, {"unclear_ask_at": stamp})
+                        ca["unclear_ask_at"] = stamp
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[agent] unclear stamp failed for conv {conv_id}: {e}")
+
+    # ── Store questions: answered in code, before the AI (ISS-784) ──────────
+    if surface != "comment" and config.STORE_FAST_PATH_ENABLED \
+            and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED:
+        fast = await _store_fast_path(conv_id, channel, vertical, all_messages, understood)
+        if fast:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            return fast
 
     # ── Profile: load or cold-start, ingest this conversation's new events ──
     prof = None
@@ -5106,7 +6271,12 @@ async def _handle_locked(conv, conv_id, channel, surface,
         if cap:      # a shared post IS intent — make it visible to the model
             content = f"[shared a Durian post: {str(cap)[:200]}] {content}".strip()
         elif m.get("attachments") and m.get("message_type") in (0, "incoming"):
-            if _is_unviewable_media(m):
+            if m.get("id") in invoice_read or any(
+                    chat_invoice.is_document(a) for a in m.get("attachments") or []):
+                # A file / invoice: what was read, never "a photo" (ISS-858).
+                marker = chat_invoice.agent_marker(invoice_read.get(m.get("id")) or
+                                                   _stored_docs(ca, m.get("id")))
+            elif _is_unviewable_media(m):
                 marker = _ASK_FOR_SCREENSHOT
             elif config.PRODUCT_VISION_ENABLED:
                 marker = _PHOTO_LOOK
@@ -5141,6 +6311,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
         # conv 12162: "Recliner / Assembly / Video … how to fix mobile holder"
         # got a lounge-chair pitch and three registration asks.
         transcript += _AFTER_SALES_HINT
+    if transcript and surface != "comment":
+        transcript += _not_sold_hint(_gate_split(all_messages)[0] or [latest or ""])
     if not transcript:
         return {"ignored": True, "reason": "no_customer_message"}
     n_customer = _engagement_incoming_count(all_messages)
@@ -5196,13 +6368,17 @@ async def _handle_locked(conv, conv_id, channel, surface,
     reply_to = latest or (incoming_texts[-1] if incoming_texts else '')
     if surface == "comment" and is_price_shorthand(reply_to):
         reply_to += '\n(This means "price please" — a price question.)'
-    user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}\n\n"
+    codes_block = item_code_block(incoming_texts) if surface != "comment" else ""
+    if surface != "comment":
+        codes_block += existing_customer_block(
+            await _past_purchases(conv, conv_id, channel, prof))
+    user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}{codes_block}\n\n"
             f"── REPLY NOW TO ──\n{reply_to}")
 
     ctx = {"conv": conv, "conv_id": conv_id, "profile": prof,
            "vertical": vertical, "channel": channel, "surface": surface, "escalate": None,
            "all_messages": all_messages, "incoming_all": incoming_texts,
-           "latest_msg_id": latest_msg_id}
+           "latest_msg_id": latest_msg_id, "latest_message": latest_message}
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
               "label": "Flow",
               "detail": f"Agent mode ({surface or 'dm'}) on {channel} — "
@@ -5370,8 +6546,36 @@ async def _handle_locked(conv, conv_id, channel, surface,
             await profile_mod.consolidate(prof, _consolidate_llm)
         await profile_mod.save(contact_id, prof)
 
+    # ── Did the customer write while this turn was thinking? ────────────────
+    # A reply written without their newest messages re-asks what they just
+    # sent and leaves those messages unhandled (ISS-766). Nothing has gone out
+    # yet: drop this draft and re-run once with everything. If something
+    # public already went out mid-turn, a re-run would repeat it — reply now
+    # and let the follow-up turn (unread_incoming) answer the newer messages.
+    late = await _late_messages(conv_id, seen_in, seen_any)
+    if late["newer"] and not late["posted"]:
+        newest = late["newer"][-1]
+        if rerun_ok:
+            return {"rerun": True, "latest_message": newest.get("content") or "",
+                    "latest_msg_id": newest.get("id")}
+        # They are still typing after every re-run: this draft was written
+        # without their newest message, so it is never sent (ISS-883, chat
+        # 19295: their city and pincode arrived during the re-run and the reply
+        # still asked for the city). The turn queued for that newest message
+        # answers everything — nothing is marked handled here.
+        print(f"[agent] conv {conv_id}: customer still writing — draft dropped, "
+              f"the turn for their newest message answers")
+        if seen_in:
+            _seen_upto[conv_id] = seen_in
+        return {"deferred": "newer_messages", "latest_msg_id": newest.get("id")}
+    # Everything the customer has typed in this chat, late messages included —
+    # the re-ask guard below reads it, not only what the profile recorded.
+    chat_held = held_in_chat(late.get("msgs") or all_messages)
+
     # ── Outcome: escalation / guardrails / send / card ──────────────────────
     _last_handled_msgid[conv_id] = latest_msg_id
+    if seen_in:
+        _seen_upto[conv_id] = seen_in
     typed = bool(phone_val) and any(
         re.sub(r"\D", "", phone_val)[-10:] in re.sub(r"\D", "", t)
         for t in incoming_texts if t)
@@ -5421,6 +6625,16 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                          + (" (already raised in this chat)" if tk.get("reused")
                                             else " created") if tk.get("number")
                                          else "possible duplicate — paused for an agent decision")})
+        chase = {}
+        if category == "chase_up":
+            chase = await _chase_up_note(conv_id, conv, channel, latest_message)
+            trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                          "label": "Chase-up, not a complaint",
+                          "detail": ("reminder note on the Zoho deal" if chase.get("noted")
+                                     else "no deal note could be added") +
+                                    " — no ticket, not emailed to support (ISS-654)"})
+        if category in _AFTER_SALES_CATEGORIES and surface != "comment":
+            await _mark_after_sales(conv_id, conv, category, str(tk.get("number") or ""))
         # A dealership goes to the team of the line it was registered for (a door
         # dealership → door team, ISS-688), else the account's line.
         route_vertical = vertical
@@ -5434,8 +6648,13 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "label": "Routed", "detail": f"{category} → team '{team}'"})
         routed = bool(team) or bool(ctx.get("keep_team")) or bool(fwd.get("forwarded"))
         lang = reply_language(understood) if surface != "comment" else "english"
+        desk_email = (_franchise_desk().get("owner_email") or "") \
+            if category == "dealer" and route_vertical != "doors" else ""
         line = (esc.get("customer_message") or "") if ctx.get("keep_team") else \
+            localize_line(_CHASE_UP_LINES[1 if chase.get("noted") else 0], lang) \
+            if category == "chase_up" else \
             _job_hr_line(hr.get("recipient"), lang) if hr.get("forwarded") else \
+            _franchise_line(desk_email, lang) if desk_email and surface != "comment" else \
             localize_line(_handoff_line(category, surface, routed,
                                         esc.get("customer_message") or ""), lang)
         if line and tk.get("number"):
@@ -5570,13 +6789,51 @@ async def _handle_locked(conv, conv_id, channel, surface,
         tr.get("name") in ("find_showrooms", "register_enquiry")
         and isinstance(tr.get("result"), dict) and tr["result"].get("options")
         for tr in tool_results)
+    # A question re-asking what we hold is dropped, not allowed to hold back the
+    # answer it rides on (ISS-254: the Thane store card + "please share your
+    # name and number" sat as a draft with agent-needed). Only when the reply
+    # still says something without it; a reply that is nothing but the re-ask
+    # is held as before.
+    if surface != "comment" and reasks_known_details(reply, prof, location_ask_ok, conv_id,
+                                                     chat_held):
+        trimmed = await without_reasks(reply, prof, location_ask_ok, conv_id, chat_held)
+        if trimmed != reply and says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Re-ask removed",
+                          "detail": "Took out a request for details the customer already "
+                                    f"gave; sent the rest. Draft was: {reply[:300]}"})
+            reply = trimmed
+    if chat_invoice.CANT_READ_RE.search(reply or ""):
+        # Never tell a customer we can't read / open what they sent (ISS-858):
+        # drop that sentence; nothing else left and a complaint is raised here
+        # → say it is with the complaint team.
+        trimmed = chat_invoice.drop_cant_read(reply)
+        ticket = chat_invoice.open_ticket(
+            ca, lambda at: partnership_forward._recent(at, config.COMPLAINT_REFORWARD_DAYS))
+        if not says_something(trimmed) and ticket:
+            trimmed = chat_invoice.added_line(str(ticket.get("number") or ""),
+                                              reply_language(understood))
+        if says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "\"Can't read it\" removed",
+                          "detail": "Removed a line saying we can't read / open what the "
+                                    f"customer sent. Draft was: {reply[:300]}"})
+            reply = trimmed
+    if surface != "comment":
+        trimmed = drop_repeated_links(reply, all_messages, latest_message)
+        if trimmed != reply and says_something(trimmed):
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Repeated product link dropped",
+                          "detail": "Removed a product link already in this chat "
+                                    f"(ISS-654). Draft was: {reply[:300]}"})
+            reply = trimmed
     # Send or hold is decided by code, from things it can point at (see
     # hold_reason) — never from the model's opinion of its own reply. What the
     # turn may legitimately quote: this turn's skill results, the approved
     # templates, client guidance, and the conversation itself.
     hold, confidence = hold_reason(
         reply, surface=surface, prof=prof, over_budget=over_budget,
-        location_ask_ok=location_ask_ok,
+        location_ask_ok=location_ask_ok, conv_id=conv_id, chat_held=chat_held,
         wrote_this_turn=_wrote_this_turn(reply, tool_results),
         no_finish=bool(finish.get("_no_finish")),
         routed=_already_routed(conv),
@@ -5764,6 +7021,11 @@ _HANDOFF_SENT_ATTR = "agent_handoff_sent_at"
 # "number", "paused", "reused"} — raises the Zoho Desk ticket for a complaint
 # hand-over. None (e.g. in isolated tests) → no ticket.
 complaint_ticket_hook = None
+# main registers these (ISS-858): read the invoices / bills in one chat message
+# (main.extract_and_store) and put files on the chat's complaint ticket
+# (main._add_files_to_complaint).
+document_reader_hook = None
+complaint_files_hook = None
 # Set with it when that hand-over also landed with a team (no agent-needed flag
 # then), so the line is still not re-sent; cleared when the conversation resolves.
 _HANDOFF_ROUTED_ATTR = "agent_handoff_routed"
@@ -5811,6 +7073,12 @@ _DM_HANDOFF_LINES = {
              "they'll be in touch with you shortly."),
 }
 _DM_HANDOFF_LINES["dealer"] = _DM_HANDOFF_LINES["bulk"]
+# Chase-up (ISS-654): (no reminder could be added, reminder added to the deal).
+_CHASE_UP_LINES = (
+    "Sorry for the wait. A member of our team will follow up on your enquiry "
+    "shortly.",
+    "Sorry for the wait. We've sent a reminder to the showroom team handling "
+    "your enquiry, and they'll call you soon.")
 _DM_OTHER_LINE = "Thank you — a member of our team will reply to you here shortly."
 
 _COMMENT_COMPLAINT_LINE = ("We're really sorry to hear this. Please DM us your "
@@ -5833,6 +7101,36 @@ def _handoff_team_name(category: str, vertical: str) -> str:
     return teams.get(f"{category}@{vertical}") or teams.get(category) or ""
 
 
+async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
+    """The customer is waiting for the call their registered enquiry promised:
+    a reminder note on each open Zoho deal of this chat (its owner sees it),
+    and a private note for the ORM team. {"noted": bool, "store": str}."""
+    ca = (conv or {}).get("custom_attributes") or {}
+    store = str((ca.get("retail_deal_owner") or {}).get("location") or "")
+    deals = _deal_lines(ca)
+    body = (f"The customer wrote on {channel or 'chat'}: \u201c{(text or '').strip()[:300]}\u201d\n"
+            f"Their enquiry was registered{' with ' + store if store else ''} and they "
+            "are still waiting for a call. Please call them.")
+    noted = []
+    for did in dict.fromkeys(deals.values()):
+        try:
+            await zoho_crm.create_note("Deals", did, "Customer waiting for a call", body)
+            noted.append(did)
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] chase-up note failed on deal {did} (conv {conv_id}): {e}")
+    try:
+        await chatwoot.post_private_note(
+            conv_id, "📞 **Chase-up — the customer is waiting for a call** (not a "
+            "complaint: no ticket, not emailed to support). "
+            + (f"Reminder note added to the Zoho deal{'s' if len(noted) > 1 else ''} "
+               f"({', '.join(noted)}){' — ' + store if store else ''}. "
+               if noted else "Could not add a note to the Zoho deal. ")
+            + "Please make sure the showroom calls them.")
+    except Exception:
+        pass
+    return {"noted": bool(noted), "store": store}
+
+
 async def _route_handoff(conv_id, category: str, vertical: str) -> str:
     """Assign the category's team. Returns the team name when it was assigned,
     "" when there is no team for the category or it couldn't be assigned."""
@@ -5848,6 +7146,22 @@ async def _route_handoff(conv_id, category: str, vertical: str) -> str:
     except Exception as e:
         print(f"[agent] handoff routing to {name!r} failed for conv {conv_id}: {e}")
     return ""
+
+
+def _franchise_line(email: str, lang: str = "english") -> str:
+    """A dealership / franchise lead's line: registered with the franchise team,
+    and the address to write to (ISS-172: the client asked for the franchise
+    desk's email in the acknowledgement)."""
+    if lang == "hinglish":
+        return ("Dhanyavaad — aapki dealership / franchise enquiry hamari franchise team ke "
+                f"paas register ho gayi hai, aur woh jaldi hi aapse sampark karenge. Aap {email} "
+                "par bhi email kar sakte hain.")
+    if lang == "hindi":
+        return ("धन्यवाद — आपकी डीलरशिप / फ्रैंचाइज़ी पूछताछ हमारी फ्रैंचाइज़ी टीम के पास दर्ज हो गई "
+                f"है, और वे जल्द ही आपसे संपर्क करेंगे। आप {email} पर ईमेल भी कर सकते हैं।")
+    return ("Thank you — your dealership / franchise enquiry is registered with our "
+            f"franchise team, and they'll be in touch with you shortly. You can also "
+            f"email them at {email}.")
 
 
 def _job_hr_line(hr_email: str, lang: str = "english") -> str:
@@ -5870,6 +7184,15 @@ def _job_hr_line(hr_email: str, lang: str = "english") -> str:
 # match the customer's language — conv 15622 "Aapke yahan job mil jaega" got
 # the English HR line). Keyed by the English line; anything not here stays as is.
 _LINE_TRANSLATIONS = {
+    _CHASE_UP_LINES[0]: (
+        "Intezaar ke liye maafi chahte hain. Hamari team ka koi sadasya jaldi hi aapki "
+        "enquiry par follow up karega.",
+        "इंतज़ार के लिए क्षमा करें। हमारी टीम का कोई सदस्य जल्द ही आपकी पूछताछ पर फ़ॉलो-अप करेगा।"),
+    _CHASE_UP_LINES[1]: (
+        "Intezaar ke liye maafi chahte hain. Humne aapki enquiry dekh rahi showroom team ko "
+        "reminder bhej diya hai, aur woh jaldi hi aapko call karenge.",
+        "इंतज़ार के लिए क्षमा करें। हमने आपकी पूछताछ देख रही शोरूम टीम को रिमाइंडर भेज दिया है, "
+        "और वे जल्द ही आपको कॉल करेंगे।"),
     _DM_HANDOFF_LINES["complaint"][0]: (
         "Humein batane ke liye dhanyavaad. Hamari customer support team jaldi hi aapse sampark karegi.",
         "हमें बताने के लिए धन्यवाद। हमारी कस्टमर सपोर्ट टीम जल्द ही आपसे संपर्क करेगी।"),

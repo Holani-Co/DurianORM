@@ -7,7 +7,9 @@
 # A daily snapshot of Zoho's users (active + deactivated) lets the bridge:
 #   1. swap a dead owner at deal time for a live one (live_owner) — a same-named
 #      successor ("Delhi Private Project_" → "Delhi Private Project"), else the
-#      dead user's reporting manager, else the caller's vertical fallback;
+#      caller's fallback: Customer Support - Marketing Team (ISS-849 — the client
+#      asked for it over the reporting manager, whom a Tirupati showroom deal
+#      reached as the Franchise Team);
 #   2. list every dead owner with its suggested successor (audit) for the
 #      Settings → Routing config panel and the daily alert email.
 # Read-only in Zoho, and it never rewrites the routing or stores config — a
@@ -155,8 +157,9 @@ def contact(owner_id) -> dict:
 
 def successor(owner_id) -> dict | None:
     """A live replacement for a dead owner, or None: the one active user with the
-    same name (Zoho admins hand the role name to the new user), else the dead
-    user's reporting manager when that manager is active."""
+    same name (Zoho admins hand the role name to the new user). Not the reporting
+    manager any more — a dead showroom's deals go to the fallback owner,
+    Customer Support - Marketing Team (ISS-849)."""
     s, oid = _load(), str(owner_id or "")
     active = s.get("active") or {}
     name = _norm_name(user(oid)["name"])
@@ -164,9 +167,6 @@ def successor(owner_id) -> dict | None:
         same = [u for u in active.values() if _norm_name(u["name"]) == name]
         if len(same) == 1:
             return {**same[0], "reason": "same Zoho user name"}
-    mgr = ((s.get("inactive") or {}).get(oid) or {}).get("reports_to")
-    if mgr and mgr in active:
-        return {**active[mgr], "reason": "their reporting manager"}
     return None
 
 
@@ -185,8 +185,10 @@ def live_owner(owner: dict, fallback: dict) -> tuple[dict, str]:
         new = {**owner, "owner_id": nxt["id"], "owner_email": nxt["email"]}
         return new, (f"Deal owner {who} is {st} in Zoho — assigned to {nxt['name']} "
                      f"({nxt['email']}, {nxt['reason']}).")
-    return fallback, (f"Deal owner {who} is {st} in Zoho — assigned to the fallback "
-                      f"owner {fallback.get('owner_email') or fallback.get('owner_id')}.")
+    fb = user(fallback.get("owner_id"))
+    fb_who = fb["name"] or fallback.get("owner_email") or fallback.get("owner_id")
+    return fallback, (f"Deal owner {who} is {st} in Zoho — assigned to {fb_who} "
+                      "(the fallback owner).")
 
 
 # ── What the ORM references ────────────────────────────────────────────────

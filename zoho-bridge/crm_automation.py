@@ -746,6 +746,32 @@ def _is_lead(record: dict) -> bool:
     return record.get("_module") == "Leads"
 
 
+COMPLAINT_PAUSE_DAYS = 30
+
+
+async def _complaint_open(conv_id) -> bool:
+    """A complaint / after-sales hand-over or a complaint ticket in this chat in
+    the last COMPLAINT_PAUSE_DAYS: no nurture messages to that customer (ISS-849,
+    conv 18694: "We're crafting experiences…" arrived 20 minutes after a formal
+    complaint)."""
+    try:
+        ca = (await chatwoot.get_conversation(conv_id)).get("custom_attributes") or {}
+    except Exception:
+        return False
+    since = datetime.now(timezone.utc) - timedelta(days=COMPLAINT_PAUSE_DAYS)
+
+    def recent(iso) -> bool:
+        try:
+            t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+            return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)) >= since
+        except ValueError:
+            return False
+    if recent((ca.get("after_sales") or {}).get("at")):
+        return True
+    return any("complaint" in str(t.get("source") or "") and recent(t.get("created_at"))
+               for t in ca.get("zoho_tickets") or [])
+
+
 async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
                     test: bool = False) -> dict:
     """Send one rule's template for this deal. Returns {status, detail, phone,
@@ -793,6 +819,10 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         if not test and await chatwoot.latest_whatsapp_consent(_contact_id, inbox_id) == "OPTED_OUT":
             return {"status": "skipped", "phone": phone, "conv_id": conv_id,
                     "detail": "customer opted out (replied STOP)"}
+        if not test and await _complaint_open(conv_id):
+            return {"status": "skipped", "phone": phone, "conv_id": conv_id,
+                    "detail": "the customer has an open complaint in this chat — "
+                              "no automated message (ISS-849)"}
         coupon = None
         if coupon_at and not test:
             coupon = crm_coupons.assign(

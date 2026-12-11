@@ -447,6 +447,7 @@ Rails.application.routes.draw do
                 get  :version
                 post :rollback
                 get  :zoho_owners
+                post :website_sync
               end
             end
             resource :agent_prompts_config, controller: 'agent_prompts_config', only: [:show] do

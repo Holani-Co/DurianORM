@@ -70,18 +70,22 @@ async def list_account_ids() -> list[str]:
 
 
 async def list_locations(account_name: str) -> list[dict]:
-    """Return locations under an account. Each: {id, title}. Handles paging."""
+    """Return locations under an account. Each: {id, title, pincode, locality}.
+    Handles paging."""
     out, page_token = [], None
     async with httpx.AsyncClient(timeout=20) as client:
         while True:
-            params = {"readMask": "name,title", "pageSize": 100}
+            params = {"readMask": "name,title,storefrontAddress", "pageSize": 100}
             if page_token:
                 params["pageToken"] = page_token
             data = await _get(client, f"{BUSINESS_INFO}/{account_name}/locations", params)
             for loc in data.get("locations", []):
                 # loc["name"] looks like "locations/123" → keep the bare id too
                 loc_id = loc["name"].split("/")[-1]
-                out.append({"id": loc_id, "name": loc["name"], "title": loc.get("title", loc_id)})
+                addr = loc.get("storefrontAddress") or {}
+                out.append({"id": loc_id, "name": loc["name"], "title": loc.get("title", loc_id),
+                             "pincode": str(addr.get("postalCode") or "").strip(),
+                             "locality": addr.get("locality") or ""})
             page_token = data.get("nextPageToken")
             if not page_token:
                 break

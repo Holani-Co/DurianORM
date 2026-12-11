@@ -6,10 +6,9 @@ import { ref, computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useMapGetter } from 'dashboard/composables/store';
 import { useAlert } from 'dashboard/composables';
-import {
-  downloadCsvFile,
-  generateFileName,
-} from 'dashboard/helper/downloadHelper';
+import format from 'date-fns/format';
+import fromUnixTime from 'date-fns/fromUnixTime';
+import { downloadCsvFile } from 'dashboard/helper/downloadHelper';
 import V4Button from 'dashboard/components-next/button/Button.vue';
 import ReportHeader from './components/ReportHeader.vue';
 import ReportFilters from './components/ReportFilters.vue';
@@ -54,10 +53,9 @@ const downloadReport = async () => {
       `/api/v1/accounts/${accountId.value}/reviews_report`,
       { params: { since: range.value.from, until: range.value.to } }
     );
-    const fileName = generateFileName({
-      type: 'google-reviews',
-      to: range.value.to,
-    });
+    // Both ends of the range in the name (it used to carry only the end date).
+    const day = ts => format(fromUnixTime(ts), 'dd-MM-yyyy');
+    const fileName = `google-reviews-report-${day(range.value.from)}-to-${day(range.value.to)}.csv`;
     downloadCsvFile(fileName, data);
   } catch {
     useAlert(t('REVIEWS_REPORTS.DOWNLOAD_ERROR'));

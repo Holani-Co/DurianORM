@@ -129,6 +129,22 @@
       "AUDIT_TITLE": "Activity log",
       "AUDIT_PUBLISH": "published",
       "AUDIT_ROLLBACK": "restored"
+    },
+    "WEBSITE": {
+      "TITLE": "Open stores from durian.in",
+      "HINT": "The bot only tells customers about, and sends deals to, stores that durian.in lists. A store removed from the website is hidden here automatically, and a new store on the website is added. A store switched off here stays off, and one added here always shows.",
+      "STATUS": "{count} open stores on durian.in · last updated {at}",
+      "NEVER": "The durian.in store list hasn't loaded yet, so the built-in store list is in use.",
+      "SYNC_NOW": "Check durian.in now",
+      "SYNCING": "Checking…",
+      "SYNCED": "durian.in checked: {count} open stores.",
+      "SYNC_FAILED": "Could not check durian.in. The last good store list is still in use.",
+      "OFF_BADGE": "Not on durian.in · hidden",
+      "KEPT_BADGE": "Not on durian.in · shown anyway",
+      "FROM_BADGE": "From durian.in",
+      "NEEDS_OWNER": "Needs CRM owner",
+      "KEEP_ON_LABEL": "Keep showing this store even though durian.in doesn't list it",
+      "KEEP_ON_HINT": "Only for a store that is open but missing from the website. Leave it unticked for a closed store."
     }
   },
   "WHATSAPP_BILLING": {

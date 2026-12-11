@@ -28,13 +28,16 @@ import os
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import httpx
+import yaml
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from langfuse import get_client
 
 import bms
+import item_codes
 import config
 import chatwoot
 import classifier
@@ -48,6 +51,7 @@ import social_agent
 import whatsapp_fhc
 import retail_showrooms as retail
 import document_extractor
+import chat_invoice
 import summarizer
 import tracing
 import zoho
@@ -58,6 +62,8 @@ import info_routing
 import deal_stage_sync
 import idle_followup
 import store_link_followup
+import campaign_buttons
+import campaign_leads
 import owner_sync
 import review_reply
 import reviews_poller
@@ -71,6 +77,7 @@ import catalog_import
 import catalog_sync
 import crm_automation
 import store_locator
+import website_stores
 import store_maps
 
 crm_state.init()     # round-robin counters for govt/bulk owner rotation
@@ -168,6 +175,31 @@ async def _maybe_tag_whatsapp_campaign(conv: dict, conv_id: int, text: str,
     return True
 
 
+async def _send_campaign_button_reply(conv_id: int, button: dict) -> dict:
+    """The fixed reply to a campaign button tap (campaign_buttons). The chat is
+    stamped so no automatic deal is opened for it (these leads are already in
+    Zoho) and labelled so the team can see who answered."""
+    await chatwoot.send_outgoing_message(
+        conv_id, button["reply"],
+        content_attributes={"source": "campaign_button_reply", "button": button["button"]})
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "campaign_button": button["button"],
+            "no_new_deal_until": campaign_buttons.no_deal_until(button)})
+        if button.get("label"):
+            await chatwoot.add_label(conv_id, button["label"])
+        await chatwoot.post_private_note(
+            conv_id, f"📣 Campaign button “{button['button']}” — "
+                     f"{button.get('note') or 'fixed reply sent'}. Durian's reply was sent; "
+                     "the AI stays out and no deal is created from this chat.")
+    except Exception as e:  # noqa: BLE001
+        print(f"[campaign] conv {conv_id}: button reply bookkeeping failed ({e})")
+    # An existing lead's tap goes on their Zoho deal as a note.
+    await campaign_leads.existing_lead_reply(conv_id, None, button["button"])
+    print(f"[campaign] conv {conv_id}: button reply sent for {button['button']!r}")
+    return {"handled": "campaign_button_reply", "button": button["button"]}
+
+
 async def _capture_whatsapp_campaign_lead(conv: dict, conv_id: int, text: str) -> dict | None:
     """Every campaign lead on an agent-run FHC WhatsApp inbox becomes a CRM deal
     on its FIRST message — leads that never reply again are still captured. The
@@ -188,7 +220,12 @@ async def _capture_whatsapp_campaign_lead(conv: dict, conv_id: int, text: str) -
         print(f"[campaign] conv {conv_id}: could not read conversation ({e}) — no deal")
         return
     ca = full.get("custom_attributes") or {}
-    if ca.get("crm_deal_id") or (ca.get("crm_deals") or {}).get("fhc"):
+    if ca.get("crm_deal_id") or (ca.get("crm_deals") or {}).get("fhc") \
+            or campaign_buttons.deals_blocked(ca):
+        return
+    # A reply to our own campaign from someone already in Zoho is an existing
+    # lead answering — noted on their deal, no new deal.
+    if await campaign_leads.existing_lead_reply(int(conv_id), full, text):
         return
     sender = (full.get("meta") or {}).get("sender") or {}
     phone = str(sender.get("phone_number") or "")
@@ -354,6 +391,11 @@ async def _start_reviews_poller():
     # Daily Zoho user snapshot — swaps deactivated/deleted deal owners at deal
     # time and lists them in Settings → Routing config (owner_sync.py).
     asyncio.create_task(owner_sync.run_forever())
+    # Durian item codes (Workspaces + main range) from durian.in, daily — so a
+    # code like RICH/37827/HB is read as a product, not an order (ISS-647).
+    asyncio.create_task(item_codes.run_forever())
+    # Which stores are open, from durian.in's own store locator, daily (ISS-889).
+    asyncio.create_task(website_stores.run_forever())
 
 
 @app.on_event("shutdown")
@@ -977,6 +1019,10 @@ async def _surface_ticket_in_chatwoot(
     # Permanent marker so every ticket-raising conversation is filterable — the
     # ORM Overview report's "Tickets raised" tile drills into this label.
     await _label_conversation(conv_id, ZOHO_TICKET_LABEL)
+    # A ticket now exists: stop waiting for complaint details (the team raised
+    # it by hand, or via the dedup decision panel), so no second ticket later.
+    if conv_id:
+        await _end_complaint_wait(conv_id, f"ticket raised ({source})")
 
 
 # ── Ticket dedup: pause auto-create when contact has open ticket ──────────
@@ -1458,6 +1504,16 @@ async def _post_category_decision(conv_id: int, category_result: dict,
         ]
         if pending.get("sector_reason"):
             lines.append(f"_{pending['sector_reason']}_")
+    elif category_result.get("failed") or not suggested:
+        # The classifier itself failed (AI down / bad answer): there is no
+        # guess to confirm (ISS-796 showed "Best guess: **** (0% confident)").
+        lines = [
+            "⚠️ **The AI couldn't read this email — choose the category**",
+            "",
+            "The email classifier did not answer (AI service error), so nothing "
+            "has been sent or forwarded yet. Pick the category in the panel and "
+            "it will be routed as usual.",
+        ]
     else:
         lines = [
             "🤔 **Low-confidence classification — needs your confirmation**",
@@ -2385,11 +2441,21 @@ async def _agent_complaint_ticket(conv_id: int, conv: dict, details: str = "",
             return {**out, "number": str(head.get("number") or ""), "reused": True}
         sender = (conv.get("meta") or {}).get("sender") or {}
         phone = phone or sender.get("phone_number") or ""
+        # The product behind any item code the customer sent (ISS-647).
+        product = ""
+        try:
+            said = "\n".join(str(m.get("content") or "")
+                             for m in await chatwoot.get_conversation_messages(conv_id)
+                             if m.get("message_type") in (0, "incoming"))
+            product = "; ".join(item_codes.describe(h) for h in item_codes.find(f"{said}\n{details}"))
+        except Exception:
+            pass
         _lines, paused, ticket = await _maybe_create_complaint_ticket(
             conv_id, sender.get("name") or "", sender.get("email") or "",
             subject="", body=details or "", sender_phone=phone,
             contact_id=sender.get("id"),
-            details={"phone": phone, "reason": (details or "")[:500]})
+            details={"phone": phone, "reason": (details or "")[:500],
+                     **({"product": product} if product else {})})
     except Exception as e:  # noqa: BLE001
         print(f"[zoho] agent complaint ticket failed for conv {conv_id}: {e}")
         return out
@@ -2398,6 +2464,48 @@ async def _agent_complaint_ticket(conv_id: int, conv: dict, details: str = "",
 
 
 social_agent.complaint_ticket_hook = _agent_complaint_ticket
+
+
+async def _add_files_to_complaint(ticket: dict, conv_id: int, docs: list,
+                                  attachments: list) -> bool:
+    """A file the customer sent in the chat after their complaint ticket was
+    raised goes onto that Zoho Desk ticket: the file itself, plus a comment
+    with what was read from it and a link to the chat (ISS-858). Registered as
+    social_agent.complaint_files_hook. True when the comment was added."""
+    ticket_id = str(ticket.get("id") or "")
+    if not ticket_id:
+        return False
+    uploaded = []
+    for att in attachments[:5]:
+        try:
+            data, mime = await document_extractor._download(att.get("data_url") or "")
+            if not data or len(data) > document_extractor.MAX_ATTACHMENT_BYTES:
+                continue
+            name = (att.get("file_name") or att.get("data_url") or "file").split("/")[-1]
+            name = name.split("?")[0] or "file"
+            await zoho.upload_ticket_attachment(ticket_id, name, data, mime or
+                                                "application/octet-stream")
+            uploaded.append(name)
+        except Exception as e:  # noqa: BLE001
+            print(f"[zoho] file upload to ticket {ticket_id} failed for conv {conv_id}: {e}")
+    read = "".join(f"<li>{html.escape(chat_invoice.facts(d))}</li>" for d in docs)
+    link = (f"{config.CHATWOOT_PUBLIC_URL.rstrip('/')}/app/accounts/"
+            f"{config.CHATWOOT_ACCOUNT_ID}/conversations/{conv_id}")
+    body = ("<p>The customer shared " + (f"{len(attachments)} file(s)" if attachments
+                                         else "a file") + " in the chat.</p>"
+            + (f"<ul>{read}</ul>" if read else "")
+            + (f"<p>Attached here: {html.escape(', '.join(uploaded))}</p>" if uploaded
+               else "<p>Open the chat to see the file.</p>")
+            + f'<p><a href="{link}">Open the conversation in ORM</a></p>')
+    try:
+        await zoho.add_comment_to_ticket(ticket_id, body)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[zoho] complaint file comment failed for conv {conv_id}: {e}")
+        return bool(uploaded)
+
+
+social_agent.complaint_files_hook = _add_files_to_complaint
 
 
 # ── BMS order lookup (existing_order_enquiry flow) ─────────────────────────
@@ -2880,6 +2988,29 @@ We'll take it forward as soon as we receive these.
 Regards,
 Team Durian"""
 
+# One detail missing: ask for that one only. (ISS-799: the fallback always asked
+# for both, so a customer whose phone was in his signature was asked for it.)
+_DEAL_DETAILS_FALLBACK_ASK_ONE = """Dear {customer_name},
+
+Thank you for your interest in Durian.
+
+To register your enquiry and connect you with the right team, could you please share {detail}?
+
+We'll take it forward as soon as we receive it.
+
+Regards,
+Team Durian"""
+
+
+def _deal_details_fallback_ask(name: str, have_phone: bool, have_city: bool) -> str:
+    if have_phone and not have_city:
+        return _DEAL_DETAILS_FALLBACK_ASK_ONE.format(
+            customer_name=name, detail="the city you are in")
+    if have_city and not have_phone:
+        return _DEAL_DETAILS_FALLBACK_ASK_ONE.format(
+            customer_name=name, detail="a phone number we can reach you on")
+    return _DEAL_DETAILS_FALLBACK_ASK.format(customer_name=name)
+
 # Sent (auto) once BOTH phone + city are in hand — the enquiry is registered and
 # the agent can create the deal. Kept simple/fixed (the "not template" rule was
 # for the ASK; this confirmation isn't asking for anything).
@@ -2932,7 +3063,8 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
     none), and — when phone and/or city is still missing — draft a warm reply
     asking for the missing detail(s) plus their requirement. Returns
     {"city": str, "ask_reply": str}; ask_reply is "" when nothing is missing.
-    Best-effort — returns empties on any failure so the flow never breaks."""
+    Best-effort — returns empties on any failure so the flow never breaks, with
+    "failed": True so the gate knows the AI did not read the message."""
     from llm_client import client
     schema = {
         "name": "deal_details_gate", "strict": True,
@@ -2947,8 +3079,10 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
         "/ door enquiry.\n"
         "Return two fields:\n"
         "1. city — the city or town the customer EXPLICITLY mentions as theirs "
-        "(delivery/location/where they are). Empty string if they did not "
-        "clearly state a city. Never guess from area codes or names.\n"
+        "(delivery/location/where they are). A city in their email signature "
+        "or postal address counts (\"MG Road, Gurgaon, Haryana\" → Gurgaon). "
+        "Empty string if they did not clearly state a city. Never guess from "
+        "area codes or names.\n"
         "2. ask_reply — to register the enquiry we REQUIRE the customer's phone "
         "number AND city. 'Already have phone' below tells you if the phone is "
         "present. If the phone is missing OR the city is empty, write a short, "
@@ -2973,7 +3107,7 @@ async def _deal_details_gate_llm(customer_name: str, text: str,
                 "ask_reply": (parsed.get("ask_reply") or "").strip()}
     except Exception as e:
         print(f"[deal-gate] LLM gate failed: {e}")
-        return {"city": "", "ask_reply": ""}
+        return {"city": "", "ask_reply": "", "failed": True}
 
 
 async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: str,
@@ -3013,7 +3147,10 @@ async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: s
             # CUSTOMER is; owner-routing handles which store services it.
             resolved = pincode_resolver.resolve(pin, "furniture")
             city = (resolved or {}).get("store") or f"Pincode {pin}"
-    city = city or prior.get("city") or ""
+    # A plain lookup of our store cities (signature/address included), so the
+    # city is still found when the AI is down (ISS-799: "Gurgaon, Haryana" in
+    # the signature, asked for the city twice during the 4 Dec OpenAI outage).
+    city = city or store_locator.find_city(text) or prior.get("city") or ""
     have_city = bool(city)
 
     if have_phone and have_city:
@@ -3047,7 +3184,20 @@ async def _run_deal_details_gate(conv_id: int, sender_name: str, sender_email: s
         await _flag_agent_needed(conv_id, channel)
         print(f"[deal-gate] conv {conv_id}: ask cap ({attempt}) — leaving to agent")
         return [f"📝 Deal details ({missing}) still missing after {attempt} ask(s) — left to the team."]
-    ask = gate.get("ask_reply") or _DEAL_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    if gate.get("failed") and attempt >= 1:
+        # The AI could not read the customer's reply, so the fixed ask would
+        # just repeat the one already sent (ISS-799). Hand the chat to the team;
+        # pending_deal_details stays so a later reply still goes through the gate.
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "pending_deal_details": {"attempts": attempt, "asked_at": prior.get("asked_at"),
+                                     "category": category, "channel": channel,
+                                     "phone": phone or None, "city": city or None,
+                                     "pincode": pincode or None}})
+        await _flag_agent_needed(conv_id, channel)
+        print(f"[deal-gate] conv {conv_id}: AI unavailable — not repeating the ask for {missing}")
+        return [f"📝 Deal details ({missing}) still missing and the AI could not read the "
+                f"reply — the ask was NOT sent again; left to the team."]
+    ask = gate.get("ask_reply") or _deal_details_fallback_ask(name, have_phone, have_city)
     # `channel` rides in pending_deal_details so the reply resumes on the same
     # channel (the reply webhook only knows the conversation, not how we reached
     # them). phone/city carry the detail(s) already gathered so the next reply
@@ -3479,6 +3629,50 @@ Regards,
 Team Durian"""
 
 
+_COMPLAINT_ASK_ITEMS = {
+    "order id": "Your order ID (online orders) or invoice/bill number (store purchases)",
+    "phone": "The phone number the order was registered with",
+    "reason": "A brief description of the issue",
+}
+
+
+def _complaint_fallback_ask(name: str, missing: list) -> str:
+    """The fixed ask (used when the AI is down), listing ONLY what is missing.
+    (ISS-796: it always asked for all three, including the description the
+    customer had already written.)"""
+    if len(missing) == len(_COMPLAINT_ASK_ITEMS):
+        return _COMPLAINT_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    items = "\n".join(f"{i}. {_COMPLAINT_ASK_ITEMS[m]}" for i, m in enumerate(missing, 1))
+    return (f"Dear {name},\n\nThank you for registering your complaint, and we're truly "
+            "sorry for the trouble.\n\nSo we can escalate this to the right team quickly, "
+            f"could you please share:\n{items}\n\nAs soon as we have "
+            f"{'these' if len(missing) > 1 else 'this'}, we'll raise it with our support "
+            "team right away.\n\nRegards,\nTeam Durian")
+
+
+def _complaint_text_reason(text: str) -> str:
+    """When the AI is down: the customer's own words as the complaint reason,
+    if they wrote more than a line ("mirror found broken in a sealed pack").
+    A bare greeting or "very bad service" stays empty and is asked for."""
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    return flat[:140] if len(re.findall(r"[A-Za-z]{2,}", flat)) >= 12 else ""
+
+
+async def _end_complaint_wait(conv_id: int, why: str) -> None:
+    """The team raised the ticket or forwarded the complaint themselves: stop
+    waiting for complaint details, so a later customer reply does not forward
+    it again and raise a SECOND ticket (ISS-796, conv 17375)."""
+    try:
+        attrs = (await chatwoot.get_conversation(conv_id)).get("custom_attributes") or {}
+        if not attrs.get("pending_complaint_details"):
+            return
+        await chatwoot.merge_custom_attributes(conv_id, {"pending_complaint_details": None})
+        await chatwoot.remove_label(conv_id, COMPLAINT_DETAILS_NEEDED_LABEL)
+        print(f"[complaint-gate] conv {conv_id}: wait ended ({why})")
+    except Exception as e:
+        print(f"[complaint-gate] conv {conv_id}: could not end the wait ({why}): {e}")
+
+
 async def _complaint_gate_llm(customer_name: str, text: str,
                               have_phone: bool) -> dict:
     """One LLM call for the complaint gate: judge whether the message states a
@@ -3511,7 +3705,9 @@ async def _complaint_gate_llm(customer_name: str, text: str,
         "is how the customer identifies their purchase: an order id for online "
         "orders OR an invoice/bill number for offline store purchases. Empty "
         "string if none is provided. Do NOT treat a GST number, a quantity "
-        "(e.g. '8342 hg'), a price/amount, a pincode, or a 10-digit phone number "
+        "(e.g. '8342 hg'), a price/amount, a pincode, a 10-digit phone number, "
+        "or a Durian PRODUCT ITEM CODE (letters/number/letters, e.g. "
+        "'RICH/37826/HB', 'ADILON/CT' — it names the product, not the order) "
         "as an order_ref.\n"
         "3. ask_reply — to escalate we REQUIRE (a) an order id OR invoice/bill "
         "number, (b) the registered phone, and (c) a clear reason. The reference "
@@ -3541,7 +3737,7 @@ async def _complaint_gate_llm(customer_name: str, text: str,
                 "ask_reply": (parsed.get("ask_reply") or "").strip()}
     except Exception as e:
         print(f"[complaint-gate] LLM gate failed: {e}")
-        return {"reason": "", "order_ref": "", "ask_reply": ""}
+        return {"reason": "", "order_ref": "", "ask_reply": "", "failed": True}
 
 
 async def _run_complaint_details_gate(conv_id: int, sender_name: str,
@@ -3561,19 +3757,28 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
     name = _resolve_customer_name(sender_name, sender_email)
 
     gate = await _complaint_gate_llm(name, text, have_phone)
-    reason = gate.get("reason") or ""
+    ai_failed = bool(gate.get("failed"))
+    # AI down: the customer's own description is the reason (ISS-796 — a clear
+    # "mirror cracked in a sealed pack" email was treated as having none).
+    reason = gate.get("reason") or (_complaint_text_reason(body) if ai_failed else "")
     have_reason = bool(reason)
     # Order reference: prefer the keyword/D#-matched regex value; otherwise
     # accept the bare order id / invoice-bill number the LLM pulled from the
     # message — so a customer who just replies "83452 HG" (no keyword) is
     # recognised, and an offline invoice/bill number counts too.
     order_ref = order_ids[0] if order_ids else (gate.get("order_ref") or "").strip()
+    # A product item code is not an order / invoice number (ISS-647: the agent
+    # asked whether "RICH/37827/HB" was an order reference).
+    if order_ref and item_codes.resolve(order_ref):
+        order_ref = ""
     have_order = bool(order_ref)
+    product = "; ".join(item_codes.describe(h) for h in item_codes.find(text))
 
     def _capture(partial: bool) -> dict:
         return {"order_id": order_ref,
                 "phone": phones[0] if phones else "",
                 "reason": reason, "captured_at": _now_iso(),
+                **({"product": product} if product else {}),
                 **({"partial": True} if partial else {})}
 
     if have_order and have_phone and have_reason:
@@ -3586,9 +3791,10 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
         return ["🎫 Complaint details complete (order id + phone + reason) — "
                 "forwarding + ticketing."], True
 
-    missing = ", ".join(x for x in ("order id" if not have_order else "",
-                                    "phone" if not have_phone else "",
-                                    "reason" if not have_reason else "") if x)
+    missing_list = [x for x in ("order id" if not have_order else "",
+                                "phone" if not have_phone else "",
+                                "reason" if not have_reason else "") if x]
+    missing = ", ".join(missing_list)
     if attempt >= config.COMPLAINT_DETAILS_MAX_ASKS:
         # Never lose a complaint: proceed with whatever we have, flagged partial.
         await chatwoot.merge_custom_attributes(conv_id, {
@@ -3597,7 +3803,16 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
         return [f"🎫 Complaint details ({missing}) still missing after {attempt} "
                 f"ask(s) — forwarding + ticketing anyway."], True
 
-    ask = gate.get("ask_reply") or _COMPLAINT_DETAILS_FALLBACK_ASK.format(customer_name=name)
+    if ai_failed:
+        # A person must look whenever the AI could not read the complaint.
+        await _flag_agent_needed(conv_id, "email")
+        if attempt >= 1:
+            # Repeating the fixed ask would only send the same email again;
+            # stay waiting (a later reply still goes through the gate).
+            print(f"[complaint-gate] conv {conv_id}: AI unavailable — not repeating the ask for {missing}")
+            return [f"🎫 Complaint details ({missing}) still missing and the AI could not read "
+                    f"the reply — the ask was NOT sent again; flagged for the team."], False
+    ask = gate.get("ask_reply") or _complaint_fallback_ask(name, missing_list)
     await chatwoot.merge_custom_attributes(conv_id, {
         "pending_complaint_details": {"attempts": attempt + 1, "asked_at": _now_iso()}})
     if sender_email:
@@ -4309,60 +4524,74 @@ async def _maybe_extract_documents(data: dict) -> None:
         if not has_media and not document_extractor.text_looks_billish(content):
             return
 
-        # Idempotency: source keys of everything already extracted on this
-        # conversation. Webhook payload may be stale, so refetch.
+        await extract_and_store(conv_id, message_id, content, attachments)
+    except Exception as e:  # noqa: BLE001 — fire-and-forget task, never raise
+        print(f"[docs] extraction task failed: {type(e).__name__}: {e}")
+
+
+async def extract_and_store(conv_id: int, message_id, content: str,
+                            attachments: list) -> list[dict]:
+    """Read the bills / invoices in one message, store them on the
+    conversation (extracted_documents) with a private note, and return every
+    document read from that message — new or already stored. Also the chat
+    agent's document_reader_hook (ISS-858): the email path used to be the only
+    caller."""
+    # Idempotency: source keys of everything already extracted on this
+    # conversation. Webhook payload may be stale, so refetch.
+    try:
+        conv_data = await chatwoot.get_conversation(conv_id)
+        existing_docs = (conv_data.get("custom_attributes") or {}) \
+            .get("extracted_documents") or []
+    except Exception:
+        existing_docs = []
+    seen_keys = {d.get("source_key") for d in existing_docs}
+
+    # Runs in a detached task, so nest via explicit ids (not OTel context).
+    _lf = tracing.message_parent(conv_id, message_id, name="document-extraction")
+    results = await document_extractor.extract_for_message(
+        content, attachments, message_id, seen_keys, lf_parent=_lf
+    )
+    earlier = [d for d in existing_docs if str(d.get("message_id")) == str(message_id)]
+    if not results:
+        return earlier
+
+    for doc in results:
+        doc["extracted_at"] = _now_iso()
+        doc["message_id"] = message_id
+
+    # Persist under the lock: re-read the authoritative array, drop any
+    # result another concurrent task already stored (webhook retries),
+    # then merge newest-first, deduped by source_key, capped — same
+    # shape discipline as zoho_tickets. The slow LLM work above stays
+    # OUTSIDE the lock; only the read-merge-write is serialised.
+    async with _EXTRACTION_WRITE_LOCK:
         try:
             conv_data = await chatwoot.get_conversation(conv_id)
             existing_docs = (conv_data.get("custom_attributes") or {}) \
                 .get("extracted_documents") or []
         except Exception:
-            existing_docs = (conv.get("custom_attributes") or {}) \
-                .get("extracted_documents") or []
-        seen_keys = {d.get("source_key") for d in existing_docs}
-
-        # Runs in a detached task, so nest via explicit ids (not OTel context).
-        _lf = tracing.message_parent(conv_id, message_id, name="document-extraction")
-        results = await document_extractor.extract_for_message(
-            content, attachments, message_id, seen_keys, lf_parent=_lf
-        )
+            pass  # keep the pre-extraction snapshot from above
+        stored_keys = {d.get("source_key") for d in existing_docs}
+        results = [r for r in results if r.get("source_key") not in stored_keys]
         if not results:
-            return
+            return earlier
+        merged = (results + existing_docs)[:MAX_TRACKED_DOCUMENTS]
+        await chatwoot.merge_custom_attributes(conv_id, {
+            "extracted_documents": merged,
+        })
 
-        for doc in results:
-            doc["extracted_at"] = _now_iso()
-            doc["message_id"] = message_id
+    for doc in results:
+        try:
+            await chatwoot.post_private_note(conv_id, _format_document_note(doc))
+        except Exception as e:
+            print(f"[docs] private note failed for conv {conv_id}: {e}")
 
-        # Persist under the lock: re-read the authoritative array, drop any
-        # result another concurrent task already stored (webhook retries),
-        # then merge newest-first, deduped by source_key, capped — same
-        # shape discipline as zoho_tickets. The slow LLM work above stays
-        # OUTSIDE the lock; only the read-merge-write is serialised.
-        async with _EXTRACTION_WRITE_LOCK:
-            try:
-                conv_data = await chatwoot.get_conversation(conv_id)
-                existing_docs = (conv_data.get("custom_attributes") or {}) \
-                    .get("extracted_documents") or []
-            except Exception:
-                pass  # keep the pre-extraction snapshot from above
-            stored_keys = {d.get("source_key") for d in existing_docs}
-            results = [r for r in results if r.get("source_key") not in stored_keys]
-            if not results:
-                return
-            merged = (results + existing_docs)[:MAX_TRACKED_DOCUMENTS]
-            await chatwoot.merge_custom_attributes(conv_id, {
-                "extracted_documents": merged,
-            })
+    print(f"[docs] conv {conv_id}: extracted {len(results)} document(s) "
+          f"({', '.join(d.get('document_type') or '?' for d in results)})")
+    return results + earlier
 
-        for doc in results:
-            try:
-                await chatwoot.post_private_note(conv_id, _format_document_note(doc))
-            except Exception as e:
-                print(f"[docs] private note failed for conv {conv_id}: {e}")
 
-        print(f"[docs] conv {conv_id}: extracted {len(results)} document(s) "
-              f"({', '.join(d.get('document_type') or '?' for d in results)})")
-    except Exception as e:  # noqa: BLE001 — fire-and-forget task, never raise
-        print(f"[docs] extraction task failed: {type(e).__name__}: {e}")
+social_agent.document_reader_hook = extract_and_store
 
 
 # ── Handler: first incoming message → spam pipeline + classify + assign ───
@@ -4695,6 +4924,11 @@ async def handle_message_created(data: dict) -> dict:
                 return {"handled": "campaign_deal_ack", "deal_id": campaign_deal["deal_id"]}
             except Exception as e:
                 print(f"[campaign] conv {conv_id}: ack failed ({e}) — the agent replies instead")
+        # A campaign template's quick-reply button with a reply Durian wrote
+        # (ISS-816: "I'll Visit the Expo"): send it, tag the chat, no AI, no deal.
+        button = campaign_buttons.match(data.get("content") or "")
+        if button:
+            return await _send_campaign_button_reply(conv_id, button)
 
     # WhatsApp Full Home Customisation flow: a deterministic button-menu bot on
     # the FHC WhatsApp inbox (greet → menu → collect details → deal / store card
@@ -7558,7 +7792,7 @@ async def admin_owner_sync(x_routing_admin_secret: Optional[str] = Header(None))
     """Owner slots (routing config + stores) whose Zoho user is deactivated or
     deleted, with suggested successors — Settings panel + daily alert email."""
     _require_routing_admin(x_routing_admin_secret)
-    return owner_sync.audit()
+    return {**owner_sync.audit(), "store_sync_problems": website_stores.problems()}
 
 
 @app.post("/admin/owner-sync/run")
@@ -7740,10 +7974,11 @@ def _validate_stores_doc(doc) -> dict:
                     continue
                 if sid not in ids:
                     warnings.append(f"stores.{sid}: unknown store id — it will be ignored.")
-                if "disabled" in edit and not isinstance(edit["disabled"], bool):
-                    errors.append(f"stores.{sid}: disabled must be true or false.")
+                for switch in ("disabled", "keep_on"):
+                    if switch in edit and not isinstance(edit[switch], bool):
+                        errors.append(f"stores.{sid}: {switch} must be true or false.")
                 for field, val in edit.items():
-                    if field == "disabled":
+                    if field in ("disabled", "keep_on"):
                         continue
                     if field not in store_locator.EDITABLE_FIELDS:
                         warnings.append(f"stores.{sid}: '{field}' is not editable — ignored.")
@@ -7789,6 +8024,7 @@ async def admin_stores_config_get(x_routing_admin_secret: Optional[str] = Header
     _require_routing_admin(x_routing_admin_secret)
     return {
         "effective":       store_locator.all_stores(),
+        "website_sync":    website_stores.status(),
         "override":        config_store.get_active_override(config_store.STORES),
         "active_version":  config_store.active_version(config_store.STORES),
         "verticals":       list(store_locator.VERTICALS),
@@ -7819,6 +8055,15 @@ async def admin_stores_config_zoho_owners(x_routing_admin_secret: Optional[str] 
             owners, error = [], str(e)[:300]
         _zoho_owners_cache.update(at=now, owners=owners, error=error)
     return {"owners": _zoho_owners_cache["owners"], "error": _zoho_owners_cache["error"]}
+
+
+@app.post("/admin/stores-config/website-sync")
+async def admin_stores_config_website_sync(x_routing_admin_secret: Optional[str] = Header(None)):
+    """Re-read the open stores from durian.in now ("Check durian.in now" in
+    Settings → Stores). Applied only when it passes the same checks as the
+    daily sync; returns the sync status."""
+    _require_routing_admin(x_routing_admin_secret)
+    return await website_stores.refresh()
 
 
 @app.post("/admin/stores-config/validate")
@@ -8819,13 +9064,17 @@ async def _resolve_fhc_owner(custom: dict, body_text: str, subject: str,
          client's FHC radius (store_locator, the same studio the card shows);
       2. a location that resolves to NO studio → the FHC fallback owner;
       3. no usable location (or a city matching several studios) → AI match on
-         the studio list, and the FHC fallback owner when that finds nothing."""
+         the studio list, and the FHC fallback owner when that finds nothing;
+      4. a pincode placed only approximately with several studios around it
+         (ISS-739) → the AI match, else the nearest of those studios — the
+         customer is within reach of them, so never the fallback owner."""
     details = custom.get("deal_customer_details") or {}
     city = str(details.get("city") or "").strip()
     pincode = (pincode_resolver.normalize_pincode(details.get("pincode"))
                or pincode_resolver.extract_pincode(city)
                or pincode_resolver.extract_pincode(body_text) or "")
     place = re.sub(r"\b\d{6}\b", " ", city).strip(" ,")
+    nearest = None
     if config.STORE_LOCATOR_ENABLED and (pincode or place):
         try:
             store = store_locator.resolve("fhc", pincode=pincode, city=place,
@@ -8839,27 +9088,25 @@ async def _resolve_fhc_owner(custom: dict, body_text: str, subject: str,
                     "owner_email": store.get("email") or "", "vertical": "FHC"}
         if store is None and (not pincode or pincode_resolver.coords(pincode)):
             return fhc_fallback_owner()     # placed, and no FHC studio in range
+        if (store or {}).get("reason") == "approximate_pincode":
+            nearest = store_locator.match_store("fhc", store["options"][0])
     owner = await _resolve_named_owner(
         (classifier._ROUTING_RULES or {}).get("crm_owner_routing_homestudio") or {},
         body_text, subject, sender_email, "homestudio", "FHC")
+    if owner.get("location") == "central" and (nearest or {}).get("crm_owner_id"):
+        return {"configured": True, "location": f"homestudio:{nearest['name']}",
+                "owner_id": str(nearest["crm_owner_id"]),
+                "owner_email": nearest.get("email") or "", "vertical": "FHC"}
     return fhc_fallback_owner() if owner.get("location") == "central" else owner
 
 
 def _dead_owner_fallback(owner: dict) -> dict:
-    """Who takes a deal whose owner is dead in Zoho and has no successor: the
-    govt/bulk catch-all (Saharsh) for bulk/project owners, the FHC fallback for
-    FHC, else the central fallback."""
-    R = classifier._ROUTING_RULES or {}
-    oid = str((owner or {}).get("owner_id") or "")
-    bulk = [R.get("crm_owner_routing_govt_bulk") or {}, R.get("crm_owner_routing_private") or {}]
-    if oid and any(str(e.get("owner_id")) == oid for e in _walk_owner_dicts(bulk)):
-        catch_all = (R.get("crm_owner_routing_govt_bulk") or {}).get(SAHARSH_TERRITORY_KEY) or []
-        if catch_all and str(catch_all[0].get("owner_id")) != oid:
-            return _owner_dict(SAHARSH_TERRITORY_KEY, catch_all[0], "Furniture")
-    fhc = R.get("crm_owner_routing_homestudio_fallback") or {}
-    if (owner or {}).get("vertical") == "FHC" and fhc.get("owner_id"):
-        return _owner_dict("homestudio:out-of-coverage", fhc, "FHC")
-    return _fallback_owner()
+    """Who takes a deal whose owner is dead in Zoho and has no same-named
+    successor: the central fallback, Customer Support - Marketing Team, for every
+    line (ISS-849: the client wants deactivated showrooms' deals there, not with
+    a reporting manager or a line catch-all). The owner's vertical is kept so
+    the deal stays on the right line."""
+    return {**_fallback_owner(), "vertical": (owner or {}).get("vertical") or ""}
 
 
 async def _resync_owners() -> bool:
@@ -9388,6 +9635,7 @@ async def chatwoot_forward_email(request: Request):
             + " — full trail included.")
     except Exception:
         pass
+    await _end_complaint_wait(int(conv_id), "forwarded by the team")
 
     return {"ok": True, "to": to_emails, "cc": cc_emails}
 
@@ -9424,22 +9672,51 @@ def _enquiry_source_for(conv) -> str:
 
 async def _create_deal_keeping_campaign_optional(create, extra_fields: dict,
                                                 has_campaign_marker: bool, conv_id):
-    """Create the deal; the Integration Source marker we add (campaign or web
-    chat) must never cost it. If Zoho rejects that field, create the deal again
-    without it (logged)."""
+    """Create the deal; the optional fields we add — the Integration Source
+    marker (campaign or web chat) and the store's Sales Person — must never cost
+    it. If Zoho rejects one of them, create the deal again without it (logged)."""
+    optional = [f for f in ((config.ZOHO_CRM_INTEGRATION_SOURCE_FIELD
+                             if has_campaign_marker else ""),
+                            config.ZOHO_CRM_SALES_PERSON_FIELD)
+                if f and f in extra_fields]
     try:
         return await create(extra_fields)
     except Exception as e:
-        field = config.ZOHO_CRM_INTEGRATION_SOURCE_FIELD
-        if not (has_campaign_marker and field and field in str(e)):
+        rejected = [f for f in optional if f in str(e)]
+        if not rejected:
             raise HTTPException(500, f"CRM create_deal failed: {e}")
-        print(f"[crm] Integration Source marker rejected for conv {conv_id} "
-              f"({e}) — creating the deal without it")
-        extra_fields.pop(field, None)
+        print(f"[crm] optional field(s) {rejected} rejected for conv {conv_id} "
+              f"({e}) — creating the deal without them")
+        for f in rejected:
+            extra_fields.pop(f, None)
         try:
             return await create(extra_fields)
         except Exception as e2:
             raise HTTPException(500, f"CRM create_deal failed: {e2}")
+
+
+_SALES_PERSONS_PATH = Path(__file__).parent / "store_sales_persons.yaml"
+
+
+def _store_sales_person(location: str) -> dict:
+    """{id, name} of the Sales Person for this store (store_sales_persons.yaml),
+    {} when none is set. The store matches when its location ends with the key
+    ("Furniture - Agra - Sikandra" → 'Agra - Sikandra')."""
+    def norm(x):
+        return re.sub(r"[^a-z0-9]+", " ", str(x or "").lower()).strip()
+    loc = norm(location)
+    if not loc:
+        return {}
+    try:
+        table = yaml.safe_load(_SALES_PERSONS_PATH.read_text()) or {}
+    except Exception as e:
+        print(f"[crm] store_sales_persons.yaml unreadable: {e}")
+        return {}
+    for key, person in table.items():
+        k = norm(key)
+        if k and (loc == k or loc.endswith(" " + k)) and (person or {}).get("id"):
+            return {"id": str(person["id"]), "name": str(person.get("name") or "")}
+    return {}
 
 
 def _whatsapp_campaign(conv) -> dict:
@@ -9614,6 +9891,7 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
                 r_city = (await _deal_details_gate_llm(name, recover_text, True)).get("city") or ""
             except Exception as e:
                 print(f"[crm] deal-details recover city failed for conv {conv_id}: {e}")
+            r_city = r_city or store_locator.find_city(recover_text)
         if r_phones and r_city:
             _captured = {"phone": r_phones[0], "city": r_city,
                          "captured_at": _now_iso(), "recovered": True}
@@ -9829,6 +10107,11 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
             deal_phone = _tp[0]
     if config.ZOHO_CRM_MOBILE_FIELD and deal_phone:
         extra_fields.setdefault(config.ZOHO_CRM_MOBILE_FIELD, str(deal_phone))
+    # Stores sharing one deal owner (the UP dealer's showrooms): the store's own
+    # salesperson goes on the deal (ISS-654).
+    sales_person = _store_sales_person(owner.get("location") or "")
+    if config.ZOHO_CRM_SALES_PERSON_FIELD and sales_person:
+        extra_fields.setdefault(config.ZOHO_CRM_SALES_PERSON_FIELD, {"id": sales_person["id"]})
     deal_city = _deal_city(custom, _captured)
     if config.ZOHO_CRM_CITY_FIELD and deal_city:
         extra_fields.setdefault(config.ZOHO_CRM_CITY_FIELD, deal_city)
@@ -9854,6 +10137,9 @@ async def _create_crm_deal(conv_id, *, agent_name="an agent", sector="",
     deal_id = str(deal.get("id") or "")
     try:
         deal_attrs = {"crm_deal_id": deal_id, "crm_deal_url": zoho_crm.deal_url(deal_id),
+                      # A deal exists — the details gate stops asking (the agent
+                      # may create it while the bot is still waiting, ISS-799).
+                      "pending_deal_details": None,
                       # The stage the deal was created at, so it's visible on the
                       # conversation immediately; the daily sweep keeps it current.
                       "crm_deal_stage": deal_stage or config.ZOHO_CRM_DEAL_DEFAULT_STAGE}

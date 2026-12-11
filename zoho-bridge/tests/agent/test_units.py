@@ -8,6 +8,18 @@ import customer_profile as cp
 import social_agent as sa
 
 
+
+def _sync(handler):
+    """Skill handlers may be async (find_showrooms is): run one to completion."""
+    import asyncio
+    import inspect
+
+    def run(*a, **k):
+        out = handler(*a, **k)
+        return asyncio.run(out) if inspect.iscoroutine(out) else out
+    return run
+
+
 def test_mask_stored_phone():
     r = sa.mask_stored_phone("Your number is +91 95601 50835.", "9560150835", False)
     assert "50835" not in r.replace("ending 0835", "") and "ending 0835" in r
@@ -37,6 +49,59 @@ def test_reask_detector():
     assert not sa.reasks_known_details(
         "We'll then share the nearest showroom for pincode 201304.", prof)
     assert not sa.reasks_known_details("Our team will send the details to your phone.", prof)
+
+
+# ISS-254 came back (conv 15875, website Furniture Bot): "Find the Stores near
+# you" → "please share your pincode" and "Please share thane showroom details" →
+# the Thane store card + "please also share your full name and contact number"
+# were BOTH held for an agent (agent-needed, nothing sent): the profile held a
+# name and phone, and a city from a different chat.
+_P15875 = {"identity": {"name": {"value": "Test Person", "conv": 15351},
+                        "phone": {"value": "9000012345", "conv": 15351}},
+           "location": {"city": {"value": "Mumbai", "conv": 15351}}}
+_THANE_REPLY = ("Furniture - Thane - Subhash Nagar\n"
+                " Talwar Compound, Pokharan Rd No. 2, Subhash Nagar, Thane West 400601\n"
+                " 11:00 am to 08:30pm\n Mr. Store Manager\n📞 9000000001\n"
+                "️ https://maps.google.com/maps?cid=10613318947519234831\n\n"
+                "What furniture are you looking for? To help you better, please also "
+                "share your full name and contact number.")
+
+
+def test_location_from_another_chat_may_be_asked_again():
+    ask = "Please share your pincode so we can show you the nearest Durian furniture showroom."
+    assert not sa.reasks_known_details(ask, _P15875, conv_id=15875)
+    # learned in THIS chat → still a re-ask
+    assert sa.reasks_known_details(ask, _P15875, conv_id=15351)
+    # no conversation given → the old, profile-wide rule
+    assert sa.reasks_known_details(ask, _P15875)
+    # a profile entry without a conversation counts as another chat
+    old = {"identity": {"phone": {"value": "9000012345"}}, "location": {"city": {"value": "Pune"}}}
+    assert not sa.reasks_known_details(ask, old, conv_id=15875)
+    # phone and name are still never re-asked, wherever they came from
+    assert sa.reasks_known_details("Please share your contact number.", _P15875, conv_id=15875)
+    assert sa.reasks_known_details("Could you share your full name?", _P15875, conv_id=15875)
+
+
+def test_reask_is_dropped_and_the_store_card_still_goes(monkeypatch):
+    monkeypatch.setattr(sa.config, "SOCIAL_AUTO_SEND_ENABLED", True)
+    monkeypatch.setattr(sa.config, "SOCIAL_AUTO_SEND_MIN_CONFIDENCE", 80)
+    trimmed = sa.drop_reasks(_THANE_REPLY, _P15875, conv_id=15875)
+    assert "share your full name" not in trimmed and "To help you better" not in trimmed
+    assert trimmed.endswith("What furniture are you looking for?")
+    assert "Talwar Compound, Pokharan Rd No. 2, Subhash Nagar" in trimmed
+    assert "maps.google.com/maps?cid=10613318947519234831" in trimmed
+    assert sa.says_something(trimmed)
+    sources = _THANE_REPLY
+    assert sa.hold_reason(_THANE_REPLY, surface="", prof=_P15875, sources=sources,
+                          conv_id=15875)[0] == "reply re-asks for details we already hold"
+    assert sa.hold_reason(trimmed, surface="", prof=_P15875, sources=sources,
+                          conv_id=15875) == ("", 92)
+    # a reply that is ONLY the re-ask leaves nothing worth sending → still held
+    only = "Hello! Please share your full name and contact number.\n\nRegards,\nTeam Durian"
+    assert not sa.says_something(sa.drop_reasks(only, _P15875, conv_id=15875))
+    # nothing to drop → unchanged
+    assert sa.drop_reasks("Our Thane store is open 11 to 8.", _P15875, conv_id=15875) == \
+        "Our Thane store is open 11 to 8."
 
 
 def test_ungrounded_facts():
@@ -892,7 +957,9 @@ def test_look_at_photo_failure_is_not_a_handover(monkeypatch):
     monkeypatch.setattr(sa, "_vision_verdict", failed)
     out = asyncio.run(sa.SKILLS["look_at_photo"]["handler"]({}))
     assert out["looked"] is False and "escalate" not in out
-    assert "do NOT ask them to resend" in out["note"]
+    assert "do not ask them to resend" in out["note"]
+    # never an echo-able "couldn't check it / won't guess" (ISS-858)
+    assert "never that it could not be checked" in out["note"] and "guess" not in out["note"]
     # vision switched off entirely still hands over, as before
     monkeypatch.setattr(sa.config, "PRODUCT_VISION_ENABLED", False)
     assert asyncio.run(sa.SKILLS["look_at_photo"]["handler"]({}))["escalate"] is True
@@ -1190,7 +1257,7 @@ def _varanasi_upcoming(monkeypatch):
 
 def test_no_store_notes_point_to_the_right_next_step(monkeypatch):
     _varanasi_upcoming(monkeypatch)
-    find = sa.SKILLS["find_showrooms"]["handler"]
+    find = _sync(sa.SKILLS["find_showrooms"]["handler"])
     for vert in ("fhc", "furniture"):                      # opening soon → a note, no deal
         soon = find({}, line=vert, city="Varanasi")
         assert soon["upcoming"] and "note_upcoming_store_lead (city: Varanasi)" in soon["note"]
@@ -2044,6 +2111,102 @@ def test_deal_gate_asks_when_city_still_missing_and_stores_phone(monkeypatch):
     assert not any(m.get("deal_customer_details") for m in merges)   # not captured yet
 
 
+# --- ISS-799: city from the signature, no repeat ask when the AI is down -----
+
+def _gate_env(monkeypatch, llm_result, phones):
+    import main
+    calls = {"merges": [], "sent": [], "flagged": 0}
+
+    class _CW:
+        async def merge_custom_attributes(self, cid, attrs):
+            calls["merges"].append(attrs)
+
+        async def remove_label(self, cid, label):
+            pass
+
+    async def _llm(name, text, have_phone):
+        return dict(llm_result)
+
+    async def _send(cid, channel, email, text):
+        calls["sent"].append(text)
+
+    async def _flag(cid, channel):
+        calls["flagged"] += 1
+
+    async def _noop(*a, **k):
+        pass
+    monkeypatch.setattr(main, "chatwoot", _CW())
+    monkeypatch.setattr(main, "_extract_phones", lambda text, cap=3: list(phones))
+    monkeypatch.setattr(main, "_deal_details_gate_llm", _llm)
+    monkeypatch.setattr(main, "_retail_send", _send)
+    monkeypatch.setattr(main, "_flag_agent_needed", _flag)
+    monkeypatch.setattr(main, "_label_conversation", _noop)
+    monkeypatch.setattr(main, "_maybe_auto_create_deal", _noop)
+    monkeypatch.setattr(main, "_EMAIL_CUSTOMER_ACK_ENABLED", True)
+    monkeypatch.setattr(main.config, "DEAL_DETAILS_MAX_ASKS", 5)
+    return calls
+
+
+_SIGNATURE = ("We need office furniture for a full building.\nRegards,\nRavi Kumar\n"
+              "Office 12, Tower B, MG Road, Gurgaon, Haryana\nMobile: +91 98765 43210")
+
+
+def test_find_city_reads_signature_address():
+    import store_locator
+    assert store_locator.find_city(_SIGNATURE) == "Gurugram"
+    assert store_locator.find_city("Based in Chhatrapati Sambhajinagar") == "Chhatrapati Sambhajinagar"
+    assert store_locator.find_city("Regards, Anand Sharma") == ""   # a name, not Anand (Gujarat)
+    assert store_locator.find_city("we need 40 chairs") == ""
+
+
+def test_deal_gate_finds_signature_city_when_ai_down(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, ["9876543210"])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Office furniture", _SIGNATURE,
+        "project_bulk_order", attempt=0, channel="email"))
+    captured = next((m["deal_customer_details"] for m in calls["merges"]
+                     if m.get("deal_customer_details")), None)
+    assert captured == {**captured, "phone": "9876543210", "city": "Gurugram"}
+    assert not any("could you please share" in t for t in calls["sent"])   # no ask, only the ack
+
+
+def test_deal_gate_fallback_asks_only_the_missing_detail(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, ["9876543210"])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Office furniture", "Please call me.",
+        "project_bulk_order", attempt=0, channel="email"))
+    assert len(calls["sent"]) == 1
+    assert "city" in calls["sent"][0] and "phone number" not in calls["sent"][0]
+
+
+def test_deal_gate_does_not_repeat_ask_when_ai_down(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "", "failed": True}, [])
+    audit = asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Re: Office furniture", "Call me at the earliest.",
+        "project_bulk_order", attempt=1, channel="email",
+        prior={"phone": "9876543210", "city": None, "asked_at": "2026-12-04T07:03:12+00:00"}))
+    assert calls["sent"] == [] and calls["flagged"] == 1
+    pending = next(m["pending_deal_details"] for m in calls["merges"] if "pending_deal_details" in m)
+    assert pending["attempts"] == 1 and pending["phone"] == "9876543210"   # still waiting, not re-counted
+    assert any("not sent again" in line.lower() for line in audit)
+
+
+def test_deal_gate_still_reasks_when_ai_works(monkeypatch):
+    import asyncio
+    import main
+    calls = _gate_env(monkeypatch, {"city": "", "ask_reply": "Which city are you in?"}, [])
+    asyncio.run(main._run_deal_details_gate(
+        1, "Ravi Kumar", "ravi@example.com", "Re: Office furniture", "Thanks.",
+        "project_bulk_order", attempt=1, channel="email", prior={"phone": "9876543210"}))
+    assert calls["sent"] == ["Which city are you in?"] and calls["flagged"] == 0
+
+
 # --- Ticket-decision card only for ticket-worthy categories -------------------
 
 def test_ticket_card_only_for_ticket_worthy_category(monkeypatch):
@@ -2677,7 +2840,7 @@ class _TurnChatwoot:
 def _scripted_turn(monkeypatch, calls, *, surface="comment", latest="Price",
                    conv_extra=None, channel="instagram",
                    inbox_name="durianfurniture_official", teams=None,
-                   understood=None):
+                   understood=None, during=None):
     """Run one real _handle_locked turn where the model makes `calls`
     ([(tool_name, args), ...]) in its first response."""
     import asyncio
@@ -2706,6 +2869,8 @@ def _scripted_turn(monkeypatch, calls, *, surface="comment", latest="Price",
 
     async def fake_llm(**kw):
         cw.llm_calls.append(kw)
+        if during and len(cw.llm_calls) == 1:
+            during(cw)                  # e.g. the customer writes mid-turn
         return responses.pop(0) if responses else NS(output=[], output_text="")
     monkeypatch.setattr(sa, "_responses_with_retry", fake_llm)
     if understood is not None:
@@ -3221,6 +3386,27 @@ def _send_call(reply):
     return ("finish", {"action": "send", "reply": reply, "confidence": 92,
                        "reasoning": "unrelated political discussion",
                        "profile_updates": []})
+
+
+def test_turn_sends_the_store_answer_without_the_reask(monkeypatch):
+    # ISS-254 conv 15875: the store answer sat as a draft with agent-needed
+    # because it ended by asking for a name and number the profile held.
+    import copy
+    monkeypatch.setattr(sa.profile_mod, "empty_profile", lambda: copy.deepcopy(_P15875))
+    answer = ("Our Thane showroom is at Talwar Compound, Subhash Nagar, Thane West, "
+              "open 11 am to 8:30 pm. What furniture are you looking for?")
+    res, cw = _scripted_turn(monkeypatch, [_send_call(
+        answer + " To help you better, please also share your full name and contact number.")],
+        surface="", latest="Please share thane showroom details")
+    assert [m["content"] for m in cw.public] == [answer]
+    assert "agent-needed" not in cw.labels
+    trace = [t for m in cw.public + cw.private for t in (m["attrs"].get("ai_trace") or [])]
+    assert any(t.get("label") == "Re-ask removed" for t in trace), [m["attrs"] for m in cw.public]
+    # nothing but the re-ask → still held for a person, as before
+    res, cw = _scripted_turn(monkeypatch, [_send_call(
+        "Please share your full name and contact number.")],
+        surface="", latest="hi")
+    assert cw.public == [] and res.get("hold") == "reply re-asks for details we already hold"
 
 
 def test_comment_prompt_ignores_hostile_rants_but_not_abuse_about_durian():
@@ -4420,7 +4606,8 @@ def test_furniture_account_defaults_to_furniture():
 
 def test_owner_sync_swaps_dead_owners_and_audits(monkeypatch):
     """A deactivated/deleted Zoho owner never fails a deal (conv 11191): a
-    same-named successor, else the reporting manager, else the fallback."""
+    same-named successor, else the fallback (Customer Support - Marketing Team,
+    ISS-849 — never the reporting manager)."""
     import owner_sync
     monkeypatch.setattr(owner_sync, "_state", {
         "at": "2026-10-28T08:45:00+05:30",
@@ -4439,8 +4626,9 @@ def test_owner_sync_swaps_dead_owners_and_audits(monkeypatch):
     new, note = owner_sync.live_owner({"owner_id": "355", "location": "private:Delhi"}, fallback)
     assert new["owner_id"] == "602" and new["location"] == "private:Delhi"
     assert "same Zoho user name" in note
-    # deactivated → reporting manager
-    assert owner_sync.live_owner({"owner_id": "333"}, fallback)[0]["owner_id"] == "900"
+    # deactivated → the fallback, not their reporting manager (ISS-849)
+    new, note = owner_sync.live_owner({"owner_id": "333"}, fallback)
+    assert new == fallback and "Saharsh" in note and "fallback" in note
     # deleted, no successor → fallback
     new, note = owner_sync.live_owner({"owner_id": "278"}, fallback)
     assert new == fallback and "fallback" in note
@@ -4470,15 +4658,18 @@ def test_owner_sync_audit_lists_routing_and_store_slots(monkeypatch):
     assert "888" not in {p["owner_id"] for p in rep["problems"]}   # parked retail matrix ignored
 
 
-def test_dead_bulk_owner_falls_back_to_saharsh(monkeypatch):
+def test_dead_owner_falls_back_to_customer_support_marketing(monkeypatch):
+    """ISS-849: every deactivated owner's deal goes to the central fallback
+    (Customer Support - Marketing Team), keeping the line's vertical."""
     import main
     rules = {"crm_owner_routing_govt_bulk": {
         "Uttrakhand and Punjab": [{"owner_email": "raj@x.in", "owner_id": "278"}],
         main.SAHARSH_TERRITORY_KEY: [{"owner_email": "saharsh@x.in", "owner_id": "1"}]},
         "crm_owner_routing_fallback": {"owner_email": "hello@x.in", "owner_id": "9"}}
     monkeypatch.setattr(main.classifier, "_ROUTING_RULES", rules)
-    assert main._dead_owner_fallback({"owner_id": "278"})["owner_id"] == "1"
-    assert main._dead_owner_fallback({"owner_id": "555"})["owner_id"] == "9"
+    assert main._dead_owner_fallback({"owner_id": "278"})["owner_id"] == "9"
+    fb = main._dead_owner_fallback({"owner_id": "555", "vertical": "FHC"})
+    assert fb["owner_id"] == "9" and fb["vertical"] == "FHC"
 
 
 def test_store_map_link_is_the_stores_own_google_listing(monkeypatch):
@@ -4981,12 +5172,18 @@ class _GateFakeChatwoot(_SilentFakeChatwoot):
     def __init__(self, msgs):
         super().__init__(msgs)
         self.status = None
+        self.attrs = []
 
     async def toggle_status(self, conv_id, status, snoozed_until=None):
         self.status = status
 
+    async def merge_custom_attributes(self, conv_id, attrs):
+        self.attrs.append(attrs)
+        return {}
 
-def _run_gate(monkeypatch, understood, labels=None, msgs=None):
+
+def _run_gate(monkeypatch, understood, labels=None, msgs=None, ca=None, surface="",
+              latest="to bolo"):
     import asyncio
     fake = _GateFakeChatwoot(msgs or _gate_msgs())
     monkeypatch.setattr(sa, "chatwoot", fake)
@@ -5004,9 +5201,9 @@ def _run_gate(monkeypatch, understood, labels=None, msgs=None):
     monkeypatch.setattr(sa.profile_mod, "load", reached)
     sa._last_handled_msgid.pop(99, None)
     conv = {"id": 99, "meta": {"sender": {"id": 5, "name": "S"}},
-            "custom_attributes": {}, "labels": labels or []}
+            "custom_attributes": dict(ca or {}), "labels": labels or []}
     try:
-        res = asyncio.run(sa._handle_locked(conv, 99, "whatsapp", "", "to bolo", 7))
+        res = asyncio.run(sa._handle_locked(conv, 99, "whatsapp", surface, latest, 7))
     except _ReachedAgent:
         res = "agent"
     return res, fake, seen
@@ -5887,15 +6084,21 @@ def test_store_question_uses_the_account_line_and_unknown_area_is_not_no_store(m
     _mumbai_fhc(monkeypatch)
     monkeypatch.setattr(sa.config, "STORE_LOCATOR_ENABLED", True)
     monkeypatch.setattr(store_locator, "upcoming", lambda *a, **k: None)
-    find = sa.SKILLS["find_showrooms"]["handler"]
+    find = _sync(sa.SKILLS["find_showrooms"]["handler"])
+
+    async def _no_pin(area, city):          # the area lookup finds nothing here
+        return {}
+    monkeypatch.setattr(sa.store_answer, "_area_pincode_llm", _no_pin)
     fhc_ctx = {"vertical": "fhc"}
     r = find(fhc_ctx, city="Mumbai")                         # no line → the FHC account's
-    assert r["resolved"] and len(r["options"]) == 2 and "nearest" in r["note"]
+    # a city with up to 3 studios → all their cards now, not "which one?" (ISS-784)
+    assert r["resolved"] and "options" not in r and r["address_message"].count("📍") == 2
+    assert "Do NOT ask for their name" in r["next"]
     r = find(fhc_ctx, city="Kandivali West")                  # can't place it ≠ no store
     assert r["unknown_place"] and "Kandivali West, Mumbai" in r["note"]
     assert "Never tell them there is no store" in r["note"]
     r = find(fhc_ctx, city="Kandivali West, Mumbai")          # with its city → both studios
-    assert len(r["options"]) == 2
+    assert r["address_message"].count("📍") == 2
     assert store_locator.knows_place("Goregaon") and not store_locator.knows_place("Kandivali West")
 
 
@@ -6648,3 +6851,892 @@ def test_owner_store_type_from_store_list_name_and_city(monkeypatch):
     assert sl.owner_store_type("99", "Faridabad Showroom") == ""          # dealer + coco: unclear
     assert sl.owner_store_type("99", "Noida Dealer Showroom") == "fofo"   # a dealer is never COCO
     assert sl.owner_store_type("99", "Varsha Patil") == ""                # not a store
+
+
+# --- ISS-688 came back (conv 4136): a door dealership for Surat registered its
+# deal on the door desk (Rohit K), but the reply said it "will be handled by
+# Doors - Indore" and pasted that store's address and manager. --------------
+
+_C4136 = ["Hi I am Priya, I want Durian door dealership for Surat 395009. "
+          "Kindly assist me & connect with team", "You can 9000012345"]
+
+
+def _deal_city(fake):
+    return [m["deal_customer_details"] for m in fake.merged
+            if "deal_customer_details" in m][-1]["city"]
+
+
+def _lead_ctx(texts):
+    return {"all_messages": [{"message_type": 0, "content": t} for t in texts],
+            "incoming_all": list(texts)}
+
+
+def test_business_lead_is_read_from_the_customers_ask():
+    assert sa._business_lead(_lead_ctx(_C4136)) == "dealer"
+    assert sa._business_lead(_lead_ctx(["I want to take franchise of Durian in Kanpur"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["mujhe distributor banna hai"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["how to become a door dealer?"])) == "dealer"
+    assert sa._business_lead(_lead_ctx(["need wholesale supply of doors"])) == "bulk"
+    # a buyer looking for a store is not a business lead
+    assert sa._business_lead(_lead_ctx(["who is your dealer in Surat?", "dealer near me"])) == ""
+    assert sa._business_lead(_lead_ctx(["I want a main door for my flat"])) == ""
+    # the agent's own reading counts; "customer" leaves it to the ask
+    assert sa._business_lead(_lead_ctx(["hello"]), "dealer") == "dealer"
+    assert sa._business_lead(_lead_ctx(_C4136), "customer") == "dealer"
+    # a dealership asked in an EARLIER (resolved) engagement doesn't carry over
+    old = {"all_messages": [
+        {"message_type": 0, "content": "I want a dealership"},
+        {"message_type": 2, "content": "Conversation was marked resolved by Neha Singh"},
+        {"message_type": 0, "content": "price of the Ace door?"}]}
+    assert sa._business_lead(old) == ""
+
+
+def test_door_dealership_deal_names_no_store(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        city="Surat", pincode="395009"))
+    assert r["deal_created"] is True and len(deals) == 1
+    assert r["business_lead"] == "dealer" and "store_card" not in r
+    assert "escalate_to_human with category dealer" in r["next"]
+    assert "doors store" not in str(r) and "Kirti Nagar" not in str(r)
+    # the deal keeps the customer's own city, not a store's
+    assert _deal_city(fake) == "Surat"
+
+
+def test_door_dealership_with_only_a_pincode_keeps_the_customers_place(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        pincode="395009", lead="dealer"))
+    assert r["deal_created"] is True and "store_card" not in r
+    assert _deal_city(fake) == "Pincode 395009"
+
+
+def test_retail_door_enquiry_still_gets_its_store_card(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(["I want a main door for my flat in Delhi 110015", "Rahul Verma 9000012345"],
+                          contact="Rahul Verma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Rahul Verma", name_confirmed=True,
+                        phone="9000012345", city="Delhi", pincode="110015"))
+    assert r["deal_created"] is True and "doors store" in r["store_card"]
+    assert "business_lead" not in r
+
+
+def test_furniture_franchise_is_not_announced_as_a_showroom(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = _front_ctx(["I want to take a Durian furniture franchise in Delhi", "Amit Shah 9876543210"],
+                     contact="Amit Shah")
+    r = asyncio.run(reg(ctx, line="furniture", name="Amit Shah", name_confirmed=True,
+                        phone="9876543210", city="Delhi", pincode="110015"))
+    assert r["deal_created"] is True and r["business_lead"] == "dealer"
+    assert "showroom" not in r and "furniture store" not in r["next"]
+
+
+def test_business_leads_prompt_and_skill_say_no_store():
+    now = sa.datetime(2026, 12, 2, 12, 0, tzinfo=sa.timezone.utc)
+    p = sa._system_prompt("dm", "duriandoor", "doors", now, "", "", 1, channel="instagram")
+    assert "lead=dealer" in p and "never name or" in p
+    spec = sa.SKILLS["register_enquiry"]
+    assert spec["params"]["lead"]["enum"] == ["customer", "dealer", "bulk"]
+
+
+# --- ISS-739: Borivali 400092 routed to Worli. The geocoder puts 55 Mumbai
+# pincodes on ONE point near Mumbai Central, so "nearest store" from it is a
+# guess; the client's pincode sheet decides, else the customer is asked.
+
+_WIDE_STORES = [
+    {"id": "near-known", "name": "Durian Furniture - Near", "card_name": "Furniture - Near",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400001", "lat": 19.00, "lon": 72.84},
+    {"id": "far-tagged", "name": "Durian Furniture - Far", "card_name": "Furniture - Far",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400002", "lat": 19.17, "lon": 72.85},
+    {"id": "newer", "name": "Durian Furniture - Newer", "card_name": "Furniture - Newer",
+     "verticals": ["furniture"], "primary_vertical": "furniture", "city": "Metro",
+     "pincode": "400003", "lat": 19.05, "lon": 72.84},
+    {"id": "studio-a", "name": "FHC A", "card_name": "FHC A", "verticals": ["fhc"],
+     "primary_vertical": "fhc", "city": "Metro", "pincode": "400004", "lat": 19.00, "lon": 72.84},
+    {"id": "studio-b", "name": "FHC B", "card_name": "FHC B", "verticals": ["fhc"],
+     "primary_vertical": "fhc", "city": "Metro", "pincode": "400005", "lat": 19.17, "lon": 72.85}]
+
+
+def _wide(monkeypatch, stores, approximate=True, tag="Far"):
+    import store_locator as sl
+    monkeypatch.setattr(sl, "_floor", lambda: [dict(s) for s in stores])
+    monkeypatch.setattr(sl, "_override_doc", lambda: {})
+    monkeypatch.setattr(sl.store_maps, "link_for", lambda s: "")
+    monkeypatch.setattr(sl, "_TAG_STORES", {"far": ["far-tagged"], "near": ["near-known"],
+                                            "metro": ["near-known", "far-tagged"]})
+    monkeypatch.setattr(sl, "_SHEET_STORES", {"near-known", "far-tagged"})
+    monkeypatch.setattr(sl.pincode_resolver, "coords", lambda p: (18.98, 72.83))
+    monkeypatch.setattr(sl.pincode_resolver, "is_approximate", lambda p: approximate)
+    monkeypatch.setattr(sl.pincode_resolver, "furniture_tag", lambda p: tag)
+    return sl
+
+
+def test_wide_pincode_follows_the_client_sheet(monkeypatch):
+    two = [s for s in _WIDE_STORES if s["id"] in ("near-known", "far-tagged")]
+    sl = _wide(monkeypatch, two)
+    assert sl.resolve("furniture", pincode="400092")["id"] == "far-tagged"   # not the nearer guess
+    # a precisely placed pincode keeps "nearest store"; the sheet is not consulted
+    sl = _wide(monkeypatch, two, approximate=False)
+    assert sl.resolve("furniture", pincode="400092")["id"] == "near-known"
+    # only ONE store in range → no doubt, no question
+    sl = _wide(monkeypatch, two[:1])
+    assert sl.resolve("furniture", pincode="400092")["id"] == "near-known"
+
+
+def test_wide_pincode_asks_when_the_sheet_cannot_settle_it(monkeypatch):
+    two = [s for s in _WIDE_STORES if s["id"] in ("near-known", "far-tagged")]
+    for tag in (None, "Somewhere Else"):             # untagged / a label we can't map
+        r = _wide(monkeypatch, two, tag=tag).resolve("furniture", pincode="400092")
+        assert r["ambiguous"] and r["reason"] == "approximate_pincode"
+        assert r["options"] == ["Furniture - Near", "Furniture - Far"] and r["city"] == "Metro"
+    # a city-wide label → ask among ITS stores only
+    r = _wide(monkeypatch, _WIDE_STORES[:3], tag="Metro").resolve("furniture", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["Furniture - Near", "Furniture - Far"]
+    # a store opened after the sheet is nearer than the tagged one (Thane city is
+    # still tagged "Goregaon") → the tag may be stale → ask, newer store included
+    r = _wide(monkeypatch, _WIDE_STORES[:3]).resolve("furniture", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["Furniture - Near", "Furniture - Newer",
+                                               "Furniture - Far"]
+    # the sheet only covers furniture: several studios around a wide pincode → ask
+    r = _wide(monkeypatch, _WIDE_STORES[3:]).resolve("fhc", pincode="400092")
+    assert r["ambiguous"] and r["options"] == ["FHC A", "FHC B"]
+    # a place the customer names still wins over the pincode
+    assert _wide(monkeypatch, _WIDE_STORES[:3]).resolve(
+        "furniture", pincode="400092", city="Newer")["id"] == "newer"
+
+
+def test_iss739_borivali_goes_to_goregaon_on_real_data(monkeypatch):
+    import pincode_resolver as pr
+    import store_locator as sl
+    monkeypatch.setattr(sl, "_override_doc", lambda: {})
+    assert pr.is_approximate("400092") and pr.furniture_tag("400092") == "Goregaon"
+    assert not pr.is_approximate("400018")
+    for pin in ("400092", "400067", "400068"):          # Borivali, Kandivali, Dahisar
+        assert sl.resolve("furniture", pincode=pin)["id"] == "furniture-store-in-mumbai-goregaon"
+    thane = sl.resolve("furniture", pincode="400601")     # tagged Goregaon, Thane opened since
+    assert thane["ambiguous"] and "Thane" in thane["options"][0]
+
+
+def test_every_sheet_label_maps_to_a_real_store():
+    import json
+    import store_locator as sl
+    data = Path(sl.__file__).parent / "data"
+    ids = {s["id"] for s in json.loads((data / "store_registry.json").read_text())}
+    labels = json.loads((data / "pincode_tags.json").read_text())["tags"]
+    unmapped = {lb for lb in labels if sl._tag_key(lb) not in sl._TAG_STORES}
+    assert unmapped == {"Ghitorni - SR", "Faridabad - SR"}   # waiting on the client
+    assert {i for v in sl._TAG_STORES.values() for i in v} <= ids
+    assert sl._tag_key("Lucknow -Indiranagar") == "lucknow-indiranagar"
+    assert sl._tag_key(" bangalore-SN ") == "bangalore-sn"
+
+
+def test_wide_pincode_never_asks_for_the_pincode_again(monkeypatch):
+    import asyncio
+    wide = {"ambiguous": True, "vertical": "fhc", "reason": "approximate_pincode",
+            "city": "Mumbai", "options": ["FHC A", "FHC B"]}
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
+    r = asyncio.run(sa._find_showrooms_locator("fhc", "400092", ""))
+    assert r["options"] == ["FHC A", "FHC B"]
+    assert "do NOT ask for their pincode again" in r["note"] and "area pincode" not in r["note"]
+    city = {**wide, "reason": "city"}
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(city))
+    assert "area pincode" in asyncio.run(sa._find_showrooms_locator("fhc", "", "Mumbai"))["note"]
+    # FHC enquiry with a wide pincode typed in this chat → the customer picks the studio
+    monkeypatch.setattr(sa.store_locator, "resolve", lambda *a, **k: dict(wide))
+    monkeypatch.setattr(sa.store_locator, "match_store", lambda *a, **k: None)
+    ctx = {"conv_id": 1, "channel": "whatsapp", "vertical": "fhc",
+           "conv": {"custom_attributes": {}}, "profile": {},
+           "incoming_all": ["400092"], "all_messages": [{"message_type": 0, "content": "400092"}]}
+    r = asyncio.run(sa._sk_register_enquiry(ctx, category="fhc", city="Mumbai",
+                                            pincode="400092", confirm=True))
+    assert r["registered"] is False and r["choose_showroom"] and r["options"] == ["FHC A", "FHC B"]
+    assert "do NOT ask for their pincode" in r["note"]
+
+
+# --- ISS-762: no reply to keyboard mash; an unclear chat message is asked about once
+
+_MASH = ["Mll5 llllpl..l Ml L m. Ll", "Kml8", ". Lk", "LLasa", ".k M L", ".mm.",
+         "L..l Lloo", "Popl", "RRADDCFGHRYzyUI EASDCFHGERTYU", "ASDCFGERTYUIO", "Ghfj"]
+
+
+def test_gibberish_gets_no_reply_on_any_channel():
+    for junk in _MASH:
+        assert not sa._could_be_real(junk), junk
+        for surface in ("", "dm", "comment"):
+            assert sa._out_of_scope_reason({"kind": "gibberish"}, junk, False, surface), junk
+    assert "gibberish" in sa._UNDERSTAND_KINDS and "Mll5 llllpl..l" in sa._UNDERSTAND_PROMPT
+
+
+def test_anything_possibly_real_is_never_treated_as_gibberish():
+    for real in ("400092", "98765 43210", "a.b@gmail.com", "www.durian.in", "6x4", "7*8",
+                 "pp", "Rs?", "emi", "ok", "hii", "हाँ जी", "सोफा", "Ok 👍"):
+        assert sa._could_be_real(real), real
+
+
+def _mash_msgs(minutes_ago=2, media=False):
+    import time
+    t = int(time.time() - minutes_ago * 60)
+    last = {"message_type": 0, "content": "Popl", "created_at": t + 30}
+    if media:
+        last["attachments"] = [{"data_url": "https://x/photo.jpg", "file_type": "image"}]
+    return [{"message_type": 0, "content": "Kml8", "created_at": t - 30},
+            {"message_type": 1, "content": "Please tell us what you're looking for.",
+             "created_at": t},
+            last]
+
+
+def test_gibberish_burst_is_left_unanswered(monkeypatch):
+    res, fake, _ = _run_gate(monkeypatch, {"language": "english", "kind": "gibberish",
+                                           "meaning": "Random letters."}, msgs=_mash_msgs())
+    assert res == {"handled": "out_of_scope_silent", "kind": "gibberish"}
+    assert "random letters" in fake.notes[0] and fake.status == "resolved"
+
+
+def test_gibberish_with_a_photo_or_a_pincode_still_reaches_the_agent(monkeypatch):
+    mash = {"language": "english", "kind": "gibberish", "meaning": "Random letters."}
+    res, fake, _ = _run_gate(monkeypatch, dict(mash), msgs=_mash_msgs(media=True))
+    assert res == "agent" and not fake.notes
+    msgs = _mash_msgs()
+    msgs[-1]["content"] = "kml 400092"
+    res, fake, _ = _run_gate(monkeypatch, dict(mash), msgs=msgs)
+    assert res == "agent" and not fake.notes
+
+
+def test_unclear_chat_message_is_asked_about_once(monkeypatch):
+    import time
+    unclear = {"language": "english", "kind": "unclear", "meaning": "Not clear."}
+    # first unclear message: the agent asks, and the ask is remembered
+    res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs())
+    assert res == "agent" and not fake.notes and fake.attrs[0]["unclear_ask_at"] > 0
+    # another unclear one right after that ask: no reply
+    asked = {"unclear_ask_at": int(time.time()) - 60}
+    res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(), ca=asked)
+    assert res == {"handled": "out_of_scope_silent", "kind": "unclear"}
+    assert "asked what they need" in fake.notes[0]
+    # a clear message in between resets it
+    res, fake, _ = _run_gate(monkeypatch, {"language": "english", "kind": "durian_enquiry",
+                                           "meaning": "Sofa price."}, msgs=_mash_msgs(), ca=asked)
+    assert res == "agent" and fake.attrs == [{"unclear_ask_at": None}]
+    # an old ask (outside the window) or a photo gets the agent again
+    old = {"unclear_ask_at": int(time.time()) - 3 * 24 * 3600}
+    res, _, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(), ca=old)
+    assert res == "agent"
+    res, _, _ = _run_gate(monkeypatch, dict(unclear), msgs=_mash_msgs(media=True), ca=asked)
+    assert res == "agent"
+
+
+def test_unclear_ask_pending_rules():
+    now = 1_800_000_000
+    pending = sa._unclear_ask_pending
+    assert pending({"unclear_ask_at": now - 60}, True, now)
+    assert not pending({"unclear_ask_at": now - 60}, False, now)      # we never replied
+    assert not pending({"unclear_ask_at": now - 7 * 3600}, True, now)  # outside 6h window
+    assert not pending({}, True, now) and not pending({"unclear_ask_at": "x"}, True, now)
+    assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", True) == sa._UNCLEAR_AGAIN
+    assert sa._out_of_scope_reason({"kind": "unclear"}, "Popl", True, "dm", False) == ""
+
+
+# --- ISS-768: grandfather chair → Lounge Chairs (with the category page);
+#     a product Durian doesn't make (diwan) → say so + offer the nearest range
+
+def test_customer_chair_words_search_as_lounge_chairs():
+    import website_search as ws
+    for asked in ("grandfather chair", "Grand father chair", "grand-father armchair",
+                  "wing chair", "accent chairs", "arm chair", "armchair", "easy chair",
+                  "living room chair", "leather grandfather chair"):
+        assert "lounge chair" in ws.customer_query(asked), asked
+    assert ws.customer_query("settee") == "sofa"
+    for kept in ("wingback chair", "wing back chair", "office arm chair",
+                 "dining arm chair", "study chair", "lounge chair", "recliner chair"):
+        assert ws.customer_query(kept) == kept, kept
+
+
+def test_category_page_from_the_feed_slug():
+    import website_search as ws
+    assert ws.category_page("lounge-chairs") == "https://www.durian.in/buy-furniture/lounge-chairs"
+    assert ws.category_page(["sofa-cum-bed"]) == "https://www.durian.in/buy-furniture/sofa-cum-bed"
+    assert ws.category_page("tvunit22").endswith("/tvunit22")
+    for bad in ("", None, "../x", "lounge chairs", "a/b"):
+        assert ws.category_page(bad) == "", bad
+    assert "categorySlug" in ws._FIELDS.split(",")
+    body = {"response": {"products": [
+        {"_root_": "1", "title": "Nayla", "category": ["Lounge Chairs"],
+         "categorySlug": "lounge-chairs", "sellingPrice": 24990, "availability": "true",
+         "vertical": "Furniture", "productURL": "https://www.durian.in/product/nayla"}]}}
+    assert ws.normalize(body, 4)[0]["category_url"] == \
+        "https://www.durian.in/buy-furniture/lounge-chairs"
+
+
+def test_storefront_search_sends_grandfather_chair_as_lounge_chair(monkeypatch):
+    import asyncio
+    import website_search as ws
+    asked = []
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"response": {"products": []}}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None):
+            asked.append(params["q"])
+            return _Resp()
+
+    monkeypatch.setattr(ws.httpx, "AsyncClient", _Client)
+    asyncio.run(ws.search("grandfather chair", rows=6))
+    assert asked == ["lounge chair"]
+
+
+_LOUNGE = [{"title": "Beverly", "category": "Lounge Chairs", "selling_price": 31990,
+            "url": "https://www.durian.in/product/beverly",
+            "category_url": "https://www.durian.in/buy-furniture/lounge-chairs"},
+           {"title": "Nayla", "category": "Lounge Chairs", "selling_price": 24990,
+            "url": "https://www.durian.in/product/nayla",
+            "category_url": "https://www.durian.in/buy-furniture/lounge-chairs"}]
+_SOFA_BEDS = [{"title": "Griffon", "category": "Sofa Cum Beds", "selling_price": 45990,
+               "url": "https://www.durian.in/product/griffon",
+               "category_url": "https://www.durian.in/buy-furniture/sofa-cum-bed"}]
+
+
+def _fake_storefront(monkeypatch, by_query):
+    import website_search as ws
+    calls = []
+
+    async def fake(query, rows=4, sort="", min_price=None, max_price=None):
+        calls.append(query)
+        return list(by_query.get(ws.customer_query(query), []))
+    monkeypatch.setattr(ws, "search", fake)
+    return calls
+
+
+def test_search_products_offers_lounge_chairs_page_for_grandfather_chair(monkeypatch):
+    import asyncio
+    _fake_storefront(monkeypatch, {"lounge chair": _LOUNGE})
+    out = asyncio.run(sa.SKILLS["search_products"]["handler"]({}, query="grandfather chair"))
+    assert [p["title"] for p in out["products"]] == ["Beverly", "Nayla"]
+    assert out["category_pages"] == [{"category": "Lounge Chairs",
+                                      "link": "https://www.durian.in/buy-furniture/lounge-chairs"}]
+    assert "lounge chairs" in out["note"] and "not 'no exact match'" in out["note"]
+    assert "not_sold" not in out
+    # the page link is grounded for the send check (it is in the skill result)
+    reply = "Our Lounge Chairs: https://www.durian.in/buy-furniture/lounge-chairs"
+    assert sa.ungrounded_facts(reply, __import__("json").dumps(out)) == []
+
+
+def test_search_products_declines_diwan_and_offers_sofa_cum_beds(monkeypatch):
+    import asyncio
+    calls = _fake_storefront(monkeypatch, {"sofa cum bed": _SOFA_BEDS})
+    handler = sa.SKILLS["search_products"]["handler"]
+    out = asyncio.run(handler({}, query="diwan set"))
+    assert calls == ["sofa cum bed"]
+    assert out["not_sold"] == "diwan" and [p["title"] for p in out["products"]] == ["Griffon"]
+    assert out["category_pages"][0]["link"].endswith("/sofa-cum-bed")
+    assert "doesn't make diwans" in out["note"] and "Sofa Cum Beds" in out["note"]
+    assert "never that the team can source" in out["note"] and "page link" in out["note"]
+    for asked in ("divan", "Deewan", "दीवान"):
+        assert asyncio.run(handler({}, query=asked))["not_sold"] == "diwan", asked
+    # a public comment gets the range by name and a DM invite, no link
+    out = asyncio.run(handler({"surface": "comment"}, query="diwan"))
+    assert "no links" in out["note"] and "page link" not in out["note"]
+
+
+def test_not_sold_hint_and_narrowed_named_product_rule():
+    hint = sa._not_sold_hint(["We have 20 x20fit hall we want to replace old sofa with "
+                              "grand father chair and one diwan set thank you"])
+    assert "doesn't make diwans" in hint and "Sofa Cum Beds" in hint
+    assert hint.startswith("\n[for you only")
+    assert sa._not_sold_hint(["sofa cum bed price?"]) == ""
+    assert sa._not_sold_hint([]) == ""
+    desc = sa.SKILLS["search_products"]["description"]
+    assert "A Durian product NAME the customer used" in desc
+    assert "product TYPE Durian doesn't make" in desc and "category_pages" in desc
+
+
+# --- ISS-766: a reply never goes out blind to messages sent while it was being
+#     written (all channels); ready-made furniture isn't customised
+
+def _write_mid_turn(*texts, start=8):
+    def add(cw):
+        cw.msgs = cw.msgs + [{"id": start + i, "message_type": 0, "content": t,
+                              "created_at": 1} for i, t in enumerate(texts)]
+    return add
+
+
+def test_turn_reruns_when_the_customer_wrote_meanwhile(monkeypatch):
+    for channel, surface in (("website", ""), ("whatsapp", ""), ("instagram", ""),
+                             ("facebook", ""), ("instagram", "comment")):
+        res, cw = _scripted_turn(
+            monkeypatch, [_send_call("Please share your contact number and city.")],
+            surface=surface, channel=channel, latest="Ravi Kumar",
+            during=_write_mid_turn("98765 43210", "Pune 411001"))
+        assert res == {"rerun": True, "latest_message": "Pune 411001",
+                       "latest_msg_id": 9}, (channel, surface)
+        assert cw.public == [], (channel, surface)        # the stale draft never went out
+        assert sa._last_handled_msgid.get(77) != 9
+
+
+def test_second_run_replies_and_leaves_the_rest_to_a_follow_up(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as NS
+    res, cw = _scripted_turn(
+        monkeypatch, [_send_call("Thanks Ravi, noted.")], surface="",
+        channel="website", latest="Ravi Kumar", during=_write_mid_turn("ok"))
+    assert res.get("rerun")
+    # the re-run itself (rerun_ok=False) sends even if more arrived meanwhile
+    sa._last_handled_msgid.pop(77, None)
+    sa._seen_upto.pop(77, None)
+    cw.msgs = [{"id": 7, "message_type": 0, "content": "Ravi Kumar"}]
+    cw.public.clear()
+    responses = [NS(output=[NS(type="function_call", name="finish", call_id="c0",
+                               arguments=__import__("json").dumps(_send_call("Thanks Ravi, noted.")[1]))],
+                    output_text="")]
+
+    async def llm(**kw):
+        cw.msgs = cw.msgs + [{"id": 8, "message_type": 0, "content": "one more"}]
+        return responses.pop(0) if responses else NS(output=[], output_text="")
+    monkeypatch.setattr(sa, "_responses_with_retry", llm)
+    conv = {"id": 77, "inbox_id": 16, "labels": [], "custom_attributes": {},
+            "meta": {"sender": {"id": 5, "name": "S"}}, "additional_attributes": {}}
+    res = asyncio.run(sa._handle_locked(conv, 77, "website", "", "Ravi Kumar", 7,
+                                        rerun_ok=False))
+    assert not (isinstance(res, dict) and res.get("rerun"))
+    assert sa._seen_upto[77] == 7                   # "one more" is still unread
+    reply = {"id": 9, "message_type": 1, "content": "Thanks Ravi, noted.",
+             "content_attributes": {"source": "ai_auto_reply"}}
+    assert sa.unread_incoming(77, cw.msgs + [reply])["content"] == "one more"
+
+
+def test_turn_with_a_mid_turn_post_does_not_rerun(monkeypatch):
+    def photo_and_message(cw):
+        cw.msgs = cw.msgs + [
+            {"id": 8, "message_type": 1, "content": "", "sender": {"name": "DurianAI"}},
+            {"id": 9, "message_type": 0, "content": "9876543210"}]
+    res, cw = _scripted_turn(monkeypatch, [_send_call("Here are our recliners.")],
+                             surface="", channel="website", latest="recliner photos",
+                             during=photo_and_message)
+    assert not res.get("rerun")              # re-running would send the photos twice
+    assert sa._seen_upto[77] == 7            # the follow-up turn picks up "9876543210"
+
+
+def test_late_message_check(monkeypatch):
+    import asyncio
+
+    class _CW:
+        def __init__(self, msgs):
+            self.msgs = msgs
+
+        async def get_conversation_messages_raw(self, conv_id):
+            if self.msgs is None:
+                raise RuntimeError("down")
+            return self.msgs
+    late = sa._late_messages
+    base = [{"id": 7, "message_type": 0, "content": "hi"}]
+    monkeypatch.setattr(sa, "chatwoot", _CW(base))
+    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False, "msgs": base}
+    monkeypatch.setattr(sa, "chatwoot", _CW(base + [
+        {"id": 8, "message_type": 1, "content": "photo"},
+        {"id": 9, "message_type": 1, "private": True, "content": "note"},
+        {"id": 10, "message_type": 3, "content": "Get notified by email"},
+        {"id": 11, "message_type": 0, "content": "9876543210"}]))
+    out = asyncio.run(late(1, 7, 7))
+    assert [m["id"] for m in out["newer"]] == [11] and out["posted"] is True
+    assert asyncio.run(late(1, 0, 0)) == {"newer": [], "posted": False}   # no ids known
+    monkeypatch.setattr(sa, "chatwoot", _CW(None))
+    assert asyncio.run(late(1, 7, 7)) == {"newer": [], "posted": False}   # fetch failed
+
+
+def test_unread_message_is_answered_unless_a_person_replied():
+    sa._seen_upto[55] = 7
+    msgs = [{"id": 7, "message_type": 0, "content": "Ravi"},
+            {"id": 8, "message_type": 0, "content": "98765 43210"},
+            {"id": 9, "message_type": 0, "content": "Pune 411001"},
+            {"id": 10, "message_type": 1, "content": "Please share your number",
+             "content_attributes": {"source": "ai_auto_reply"}},
+            {"id": 11, "message_type": 1, "private": True, "content": "🤖 note"}]
+    assert sa.unread_incoming(55, msgs)["id"] == 9
+    human = msgs + [{"id": 12, "message_type": 1, "content": "Hi Ravi, calling you",
+                     "sender": {"name": "Neha Singh"}}]
+    assert sa.unread_incoming(55, human) is None
+    sa._seen_upto[55] = 9
+    assert sa.unread_incoming(55, msgs) is None              # it was read
+    sa._seen_upto.pop(55)
+    assert sa.unread_incoming(55, msgs) is None              # nothing recorded → old rule
+
+
+def test_debounced_run_picks_up_the_unread_message(monkeypatch):
+    import asyncio
+    msgs = [{"id": 7, "message_type": 0, "content": "Ravi"},
+            {"id": 8, "message_type": 0, "content": "Pune 411001"},
+            {"id": 9, "message_type": 1, "content": "Please share your city",
+             "sender": {"name": "DurianAI"}}]
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "meta": {"sender": {"id": 5}}}
+
+        async def get_conversation_messages_raw(self, conv_id):
+            return msgs
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    monkeypatch.setattr(sa.config, "SOCIAL_DEBOUNCE_SECONDS", 0.001)
+    seen = []
+
+    async def fake_handle(conv, channel, surface="", latest_message="", latest_msg_id=None):
+        seen.append((latest_message, latest_msg_id))
+    monkeypatch.setattr(sa, "maybe_handle", fake_handle)
+    sa._seen_upto[66] = 7
+    sa._debounce_gen[66] = 1
+    asyncio.run(sa._debounced_run(66, "website", "", 1))
+    assert seen == [("Pune 411001", 8)]
+    sa._seen_upto.pop(66, None)
+
+
+def test_maybe_handle_reruns_with_the_newest_message(monkeypatch):
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((latest_message, latest_msg_id, rerun_ok))
+        if len(calls) == 1:
+            return {"rerun": True, "latest_message": "Pune 411001", "latest_msg_id": 9}
+        return {"handled": "agent_sent"}
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "fresh": True}
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    res = asyncio.run(sa.maybe_handle({"id": 88}, "whatsapp", "", "Ravi", 7))
+    assert res == {"handled": "agent_sent"}
+    # still allowed to re-run again if they keep writing (ISS-883)
+    assert calls == [("Ravi", 7, True), ("Pune 411001", 9, True)]
+
+
+def test_ready_made_rule_on_every_channel_and_account():
+    from datetime import datetime
+    now = datetime(2026, 12, 3)
+    for channel in ("instagram", "facebook", "whatsapp", "website"):
+        for vertical in ("furniture", "fhc", "doors"):
+            p = sa._system_prompt(surface="", inbox="x", vertical=vertical, now=now,
+                                  profile_block="P", templates="T", n_customer_msgs=1,
+                                  channel=channel)
+            assert sa._READY_MADE_RULE in p, (channel, vertical)
+    c = sa._comment_prompt("durianfurniture_official", "furniture", now, "P", "T")
+    assert sa._READY_MADE_RULE in c and "invite them to DM" in c
+    rule = sa._READY_MADE_RULE
+    assert "SIZE and FABRIC" in rule and "cannot be changed" in rule
+    assert "only selected products come in other colours" in rule
+    assert "Full Home Customisation" in rule
+
+
+# --- ISS-784 (chat 17182): Durian Doors has few stores — a store ask with no
+#     usable location gets the list, and "NCR" names Delhi + Gurugram
+
+def _door(id_, city, area, pincode, lat, lon, primary="doors", verticals=("doors",)):
+    return {"id": id_, "name": f"Durian Doors - {city} - {area}",
+            "card_name": f"Doors - {city} - {area}", "verticals": list(verticals),
+            "primary_vertical": primary, "city": city, "location": area,
+            "pincode": pincode, "lat": lat, "lon": lon, "address": f"{area}, {city}",
+            "phone": "+91 98765 43210", "timing": "11 AM - 8 PM", "manager": "Store Manager"}
+
+
+_DOOR_STORES = [
+    _door("door-kirti", "Delhi", "Kirti Nagar", "110015", 28.64, 77.13),
+    _door("door-ggn", "Gurugram", "MG Road", "122002", 28.48, 77.10),
+    _door("door-gor", "Mumbai", "Goregaon", "400063", 19.17, 72.85),
+    _door("door-lko", "Lucknow", "Vibhuti Khand", "226010", 26.84, 81.01),
+    # a furniture showroom in Delhi that also services doors — never the doors answer
+    _door("furn-kirti", "Delhi", "Furniture Kirti Nagar", "110015", 28.64, 77.13,
+          primary="furniture", verticals=("furniture", "doors")),
+    _door("furn-jpr", "Jaipur", "Furniture Malviya Nagar", "302017", 26.85, 75.80,
+          primary="furniture", verticals=("furniture",)),
+]
+
+
+def _doors(monkeypatch):
+    sl = _wide(monkeypatch, _DOOR_STORES)
+    monkeypatch.setattr(sl, "upcoming", lambda *a, **k: None)
+    monkeypatch.setattr(sa.config, "STORE_LOCATOR_ENABLED", True)
+    return sl, _sync(sa.SKILLS["find_showrooms"]["handler"])
+
+
+def test_ncr_names_the_delhi_and_gurugram_doors_stores(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    for asked in ("NCR", "any location in NCR", "Delhi NCR", "delhi-ncr"):
+        r = find({"vertical": "doors"}, line="doors", city=asked)
+        assert r["resolved"] and "options" not in r, asked
+        assert "Doors - Delhi - Kirti Nagar" in r["address_message"], asked
+        assert "Doors - Gurugram - MG Road" in r["address_message"], asked
+        assert "Furniture Kirti Nagar" not in r["address_message"]
+        assert "paste each card" in r["next"] and "Do NOT ask for their name" in r["next"]
+    assert sl.knows_place("NCR")
+    res = sl.resolve("doors", city="NCR")
+    assert res["ambiguous"] and res["reason"] == "region"
+    assert res["options"] == ["Doors - Delhi - Kirti Nagar", "Doors - Gurugram - MG Road"]
+
+
+def test_doors_store_ask_without_a_location_lists_the_network(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    r = find({"vertical": "doors"}, line="doors")
+    assert r["resolved"] and len(r["network"]) == 4
+    assert "Doors - Delhi - Kirti Nagar (Delhi)" in r["network"]
+    assert "Do NOT ask for their pincode first" in r["note"]
+    assert "No Durian Doors showroom" not in r["note"]
+    # a city with no doors store: say so, and give the network too
+    r = find({"vertical": "doors"}, line="doors", city="Jaipur")
+    assert r["serviceable"] is False and len(r["network"]) == 4
+    # a place we cannot put on the map: retry with its city, else the network
+    r = find({"vertical": "doors"}, line="doors", city="Some Colony")
+    assert r["unknown_place"] and len(r["network"]) == 4 and "don't ask again" in r["note"]
+    # a large network (furniture here has 1 own store → small; make it large)
+    monkeypatch.setattr(sl, "SMALL_NETWORK_MAX", 0)
+    r = find({"vertical": "doors"}, line="doors")
+    assert r == {"resolved": False, "need_location": True, "note": r["note"]}
+    assert "Never say there is no store" in r["note"]
+
+
+def test_one_doors_store_in_a_city_is_still_shared_directly(monkeypatch):
+    sl, find = _doors(monkeypatch)
+    r = find({"vertical": "doors"}, line="doors", city="Kirti Nagar")
+    assert r["resolved"] and r["showroom"] == "Doors - Delhi - Kirti Nagar"
+    assert "📍" in r["address_message"]
+
+
+def test_indore_doors_store_is_placed_in_indore():
+    import json
+    from pathlib import Path
+    reg = json.loads((Path(sa.__file__).parent / "data" / "store_registry.json").read_text())
+    items = reg if isinstance(reg, list) else reg["stores"]
+    ind = next(s for s in items if s["id"] == "indore")
+    assert 22 < ind["lat"] < 23.5 and 75 < ind["lon"] < 76.5   # was a copy of Goregaon's
+
+
+# --- ISS-776 (chat 17084): "PP" on a post was read as "unclear" and silenced by
+#     the ISS-638 comment rule; short asks are asks, junk stays silent
+
+def test_short_asks_are_recognised_and_junk_is_not():
+    for ask in ("PP", "Pp??", "pp pls", "Prij", "price?", "Rate", "Address", "location?",
+                "Mumbai", "Kitne ka hai", "DM", "details pls", "store kaha hai"):
+        assert sa.is_short_ask(ask), ask
+    for junk in ("5", "Hjvbk", "Uber", "D.  F d d d d. .cb.hk", "Mll5 llllpl..l", "",
+                 "Chandansav77.5000k"):
+        assert not sa.is_short_ask(junk), junk
+    assert "\"PP\"" in sa._UNDERSTAND_PROMPT and "\"address\"" in sa._UNDERSTAND_PROMPT
+
+
+def test_pp_comment_reaches_the_agent_and_junk_stays_silent(monkeypatch):
+    unclear = {"language": "english", "kind": "unclear", "meaning": "No clear request."}
+    for ask in ("PP", "Pp??", "Address", "Mumbai"):
+        msgs = [{"message_type": 0, "content": ask}]
+        res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=msgs,
+                                 surface="comment", latest=ask)
+        assert res == "agent" and not fake.notes and fake.status is None, ask
+    for junk in ("5", "Hjvbk"):
+        msgs = [{"message_type": 0, "content": junk}]
+        res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=msgs,
+                                 surface="comment", latest=junk)
+        silent = res.get("handled") == "out_of_scope_silent" or \
+            res.get("reason") == "low_value_comment"          # "5" never reaches the gate
+        assert silent and res != "agent", junk
+
+
+# --- ISS-172 came back (chat 17092, D-566421): a retailer opening a showroom
+#     asked for wholesale supply → read as bulk, deal on the nearest showroom.
+#     Dealerships (furniture / FHC) belong to the franchise desk (Ram Sai Doli).
+
+_SHOWROOM_SUPPLY = ["Hello, I have a 5000 sq ft space in the main furniture market and I am "
+                    "planning to start a furniture showroom. Do you deal in wholesale furniture "
+                    "and supply products to retailer showrooms in Pune?", "Ravi Kumar 9876543210"]
+
+
+def test_a_retailer_asking_for_supply_is_a_dealership():
+    assert sa._business_lead(_lead_ctx(_SHOWROOM_SUPPLY)) == "dealer"
+    assert sa._business_lead(_lead_ctx(_SHOWROOM_SUPPLY), "bulk") == "dealer"   # model said bulk
+    assert sa._business_lead(_lead_ctx(["we want to stock your sofas in our shop"])) == "dealer"
+    # buying in bulk for their own project stays bulk
+    assert sa._business_lead(_lead_ctx(["need 200 chairs wholesale for our hotel project"])) == "bulk"
+    assert sa._business_lead(_lead_ctx(["need wholesale supply of doors"])) == "bulk"
+    # a buyer furnishing their own shop is not a business lead
+    assert sa._business_lead(_lead_ctx(["I need a sofa for my shop"])) == ""
+
+
+def _franchise_deal_attrs(fake):
+    merged = {}
+    for m in fake.merged:
+        merged.update(m)
+    return merged
+
+
+def test_furniture_dealership_deal_goes_to_the_franchise_desk(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = _front_ctx(_SHOWROOM_SUPPLY, contact="Ravi Kumar")
+    r = asyncio.run(reg(ctx, line="furniture", name="Ravi Kumar", name_confirmed=True,
+                        phone="9876543210", city="Pune", lead="bulk"))
+    assert r["deal_created"] is True and r["business_lead"] == "dealer"
+    assert r["category"] == "franchise_dealership" and len(deals) == 1
+    attrs = _franchise_deal_attrs(fake)
+    assert attrs["phase2_category"] == "franchise_dealership"
+    assert attrs.get("retail_deal_owner") is None          # never a showroom owner
+    assert attrs["deal_customer_details"]["city"] == "Pune"
+    assert "showroom" not in r and "store_card" not in r
+
+
+def test_fhc_dealership_goes_to_the_franchise_desk_but_doors_stay_with_the_door_team(monkeypatch):
+    import asyncio
+    fake, deals, _ = _front_setup(monkeypatch)
+    reg = sa.SKILLS["register_enquiry"]["handler"]
+    ctx = dict(_front_ctx(["I want a Durian interiors franchise in Pune", "Ravi Kumar 9876543210"],
+                          contact="Ravi Kumar"), vertical="fhc")
+    r = asyncio.run(reg(ctx, line="fhc", name="Ravi Kumar", name_confirmed=True,
+                        phone="9876543210", city="Pune"))
+    assert r["category"] == "franchise_dealership" and r["deal_created"] is True
+    fake, deals, _ = _front_setup(monkeypatch)
+    ctx = dict(_front_ctx(_C4136, contact="Priya Sharma"), vertical="doors")
+    r = asyncio.run(reg(ctx, line="doors", name="Priya", phone="9000012345",
+                        city="Surat", pincode="395009"))
+    assert _franchise_deal_attrs(fake)["phase2_category"] == "doors_veneer_plywood"
+
+
+def test_franchise_desk_is_ram_sai_and_the_reply_names_its_email():
+    import yaml
+    from pathlib import Path
+    rules = yaml.safe_load((Path(sa.__file__).parent / "routing_rules.yaml").read_text())
+    desk = rules["crm_owner_routing_franchise"]
+    assert desk["owner_email"] == "ram.sai@durian.in" and desk["owner_id"] == "3608871000604984039"
+    line = sa._franchise_line("ram.sai@durian.in")
+    assert "franchise team" in line and "ram.sai@durian.in" in line
+    assert "ram.sai@durian.in" in sa._franchise_line("ram.sai@durian.in", "hinglish")
+    assert "ram.sai@durian.in" in sa._franchise_line("ram.sai@durian.in", "hindi")
+
+
+def test_dealership_handover_line_names_the_franchise_email(monkeypatch):
+    monkeypatch.setattr(sa, "_franchise_desk", lambda: {"owner_email": "franchise.desk@example.com"})
+    res, cw = _scripted_turn(
+        monkeypatch, [("escalate_to_human", {"category": "dealer", "reason": "franchise"})],
+        surface="", latest="I want a Durian furniture franchise",
+        conv_extra={"custom_attributes": {"crm_deal_id": "D1", "enquiry_line": "furniture"}})
+    assert any("franchise.desk@example.com" in m["content"] and "franchise team" in m["content"]
+               for m in cw.public), cw.public
+    # a door dealership keeps the door team's generic line
+    res, cw = _scripted_turn(
+        monkeypatch, [("escalate_to_human", {"category": "dealer", "reason": "door dealer"})],
+        surface="", latest="I want a door dealership", inbox_name="duriandoor",
+        conv_extra={"custom_attributes": {"crm_deal_id": "D1", "enquiry_line": "doors"}})
+    assert not any("franchise.desk@example.com" in m["content"] for m in cw.public)
+
+
+# --- ISS-816: the WOFX franchise expo invite's "I'll Visit the Expo" button gets
+#     Durian's own reply — no AI answer, and no automatic deal for that chat.
+
+def test_expo_button_is_matched_by_its_label():
+    import campaign_buttons as cb
+    for tap in ("I'll Visit the Expo", "I’ll visit the expo", "  i'll  visit the expo. "):
+        spec = cb.match(tap)
+        assert spec and spec["reply"].startswith("Great! We look forward to meeting you at WOFX."), tap
+        assert spec["reply"].endswith("See you there!") and spec["label"] == "franchise-expo-visit"
+    for other in ("I'll visit the store", "expo", "", None, "Connect with Durian"):
+        assert cb.match(other) is None, other
+
+
+def test_extra_buttons_come_from_the_environment(monkeypatch):
+    import campaign_buttons as cb
+    monkeypatch.setenv("CAMPAIGN_BUTTON_REPLIES",
+                       '{"Not exploring this anymore": {"reply": "Thank you for letting us know."}}')
+    assert cb.match("Not exploring this anymore")["reply"] == "Thank you for letting us know."
+    assert cb.match("I'll Visit the Expo")                         # defaults kept
+    monkeypatch.setenv("CAMPAIGN_BUTTON_REPLIES", "not json")
+    assert cb.match("I'll Visit the Expo") and cb.match("Not exploring this anymore") is None
+
+
+def test_answered_button_blocks_automatic_deals_for_a_while():
+    from datetime import date
+    import campaign_buttons as cb
+    until = cb.no_deal_until({"no_deal_days": 30}, date(2026, 12, 7))
+    assert until == "2027-01-06"
+    assert cb.deals_blocked({"no_new_deal_until": until}, date(2026, 12, 20))
+    assert not cb.deals_blocked({"no_new_deal_until": until}, date(2027, 1, 7))
+    assert not cb.deals_blocked({}, date(2026, 12, 20))
+
+
+def test_agent_never_opens_a_deal_for_a_campaign_button_chat(monkeypatch):
+    import asyncio
+    called = []
+
+    async def creator(*a, **k):
+        called.append(1)
+        return {"deal_id": "D1", "created": True}
+    monkeypatch.setattr(sa, "_deal_creator", creator)
+    ctx = {"conv_id": 5, "conv": {"custom_attributes": {"no_new_deal_until": "2999-01-01"}}}
+    assert asyncio.run(sa._create_deal_or_defer(ctx, "fhc")) is False and called == []
+
+
+def test_expo_button_tap_gets_the_fixed_reply_not_the_agent(monkeypatch):
+    import asyncio
+    import main
+
+    class _CW:
+        def __init__(self):
+            self.sent, self.attrs, self.labels, self.notes = [], [], [], []
+
+        async def send_outgoing_message(self, conv_id, content, **kw):
+            self.sent.append(content)
+            return {"id": 1}
+
+        async def merge_custom_attributes(self, conv_id, attrs):
+            self.attrs.append(attrs)
+
+        async def add_label(self, conv_id, label):
+            self.labels.append(label)
+
+        async def post_private_note(self, conv_id, content):
+            self.notes.append(content)
+
+    fake = _CW()
+    monkeypatch.setattr(main, "chatwoot", fake)
+
+    async def no(*a, **k):
+        return None
+
+    async def agent(*a, **k):
+        raise AssertionError("the AI must not answer a configured button")
+    monkeypatch.setattr(main, "_maybe_tag_whatsapp_campaign", no)
+    monkeypatch.setattr(main, "_maybe_post_ad_note", no)
+    monkeypatch.setattr(main, "_social_channel_for", lambda *a: "whatsapp")
+    monkeypatch.setattr(main, "_is_info_routing_inbox", lambda inbox: False)
+    monkeypatch.setattr(main, "_is_silent_inbox", lambda inbox: False)
+    monkeypatch.setattr(main.social_agent, "maybe_handle_debounced", agent)
+    data = {"event": "message_created", "message_type": "incoming", "id": 9,
+            "content": "I'll Visit the Expo", "sender": {"type": "contact"},
+            "inbox": {"id": 29, "channel_type": "Channel::Whatsapp"},
+            "conversation": {"id": 8425, "inbox_id": 29, "custom_attributes": {}}}
+    out = asyncio.run(main.handle_message_created(data))
+    assert out == {"handled": "campaign_button_reply", "button": "I'll Visit the Expo"}
+    assert fake.sent[0].startswith("Great! We look forward to meeting you at WOFX.")
+    assert fake.labels == ["franchise-expo-visit"] and fake.attrs[0]["no_new_deal_until"]

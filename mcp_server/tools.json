@@ -4,7 +4,7 @@
   "counts": {
     "read": 165,
     "write_offered": 26,
-    "write_refused": 165,
+    "write_refused": 166,
     "web_only": 417
   },
   "tools": [
@@ -1692,7 +1692,7 @@
     {
       "name": "list_campaign_deliveries",
       "title": "List a campaign's deliveries",
-      "description": "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped) and errors; filter by status or search. Administrators only.",
+      "description": "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped), the quick-reply button they tapped, and errors; meta.button_counts says how many tapped each button. Filter by status, by button or search. Administrators only.",
       "method": "GET",
       "path": "/api/v1/accounts/:account_id/campaigns/:campaign_id/deliveries",
       "who": "admin",
@@ -1718,6 +1718,12 @@
             "failed",
             "skipped"
           ]
+        },
+        {
+          "name": "button",
+          "in": "query",
+          "type": "string",
+          "description": "Only recipients who tapped this quick-reply button, exactly as labelled (e.g. \"I'll Visit the Expo\")."
         },
         {
           "name": "q",
@@ -1799,13 +1805,32 @@
     {
       "name": "list_whatsapp_consents",
       "title": "List WhatsApp consents",
-      "description": "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox. Administrators only.",
+      "description": "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox, newest first, 25 per page (meta.count is the total); with contact_id, that contact's full history. Administrators only.",
       "method": "GET",
       "path": "/api/v1/accounts/:account_id/whatsapp_consents",
       "who": "admin",
       "feature": null,
       "account_param": "account_id",
-      "args": []
+      "args": [
+        {
+          "name": "page",
+          "in": "query",
+          "type": "integer",
+          "description": "Page number, from 1."
+        },
+        {
+          "name": "inbox_id",
+          "in": "query",
+          "type": "integer",
+          "description": "Only this WhatsApp inbox."
+        },
+        {
+          "name": "contact_id",
+          "in": "query",
+          "type": "integer",
+          "description": "Only this contact (returns their whole history, not paged)."
+        }
+      ]
     },
     {
       "name": "list_contact_crm_deals",

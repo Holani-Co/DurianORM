@@ -677,11 +677,12 @@ read:
     action: api/v1/accounts/campaign_deliveries#index
     route: GET /api/v1/accounts/:account_id/campaigns/:campaign_id/deliveries
     title: "List a campaign's deliveries"
-    description: "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped) and errors; filter by status or search. Administrators only."
+    description: "Each recipient of a WhatsApp campaign with their status (queued, sent, delivered, read, replied, failed or skipped), the quick-reply button they tapped, and errors; meta.button_counts says how many tapped each button. Filter by status, by button or search. Administrators only."
     who: admin
     args:
       - {name: campaign_id, in: path, type: "integer", required: true}
       - {name: status, in: query, type: "string", enum: ["queued", "sent", "delivered", "read", "replied", "failed", "skipped"]}
+      - {name: button, in: query, type: "string", description: "Only recipients who tapped this quick-reply button, exactly as labelled (e.g. \"I'll Visit the Expo\")."}
       - {name: q, in: query, type: "string", description: "Name, phone or error text."}
       - {name: page, in: query, type: "integer", minimum: 1, description: "Page number, from 1."}
   - name: preview_campaign_audience
@@ -714,8 +715,12 @@ read:
     action: api/v1/accounts/whatsapp_consents#index
     route: GET /api/v1/accounts/:account_id/whatsapp_consents
     title: "List WhatsApp consents"
-    description: "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox. Administrators only."
+    description: "The recorded WhatsApp marketing consents (opt-ins and opt-outs) by contact and inbox, newest first, 25 per page (meta.count is the total); with contact_id, that contact's full history. Administrators only."
     who: admin
+    args:
+      - {name: page, in: query, type: "integer", description: "Page number, from 1."}
+      - {name: inbox_id, in: query, type: "integer", description: "Only this WhatsApp inbox."}
+      - {name: contact_id, in: query, type: "integer", description: "Only this contact (returns their whole history, not paged)."}
   - name: list_contact_crm_deals
     action: api/v1/accounts/integrations/zoho_bridge#contact_deals
     route: POST /api/v1/accounts/:account_id/integrations/zoho_bridge/contact_deals
@@ -1787,6 +1792,7 @@ write:
   - {name: refresh_zoho_users, action: api/v1/accounts/integrations/routing_config#owner_sync_run, route: "POST /api/v1/accounts/:account_id/integrations/routing_config/owner_sync_run", who: admin, refused: outside}
   - {name: publish_store_settings, action: api/v1/accounts/integrations/stores_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/publish", who: admin, refused: settings}
   - {name: restore_store_settings, action: api/v1/accounts/integrations/stores_config#rollback, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/rollback", who: admin, refused: settings}
+  - {name: sync_stores_with_website, action: api/v1/accounts/integrations/stores_config#website_sync, route: "POST /api/v1/accounts/:account_id/integrations/stores_config/website_sync", who: admin, refused: settings}
   - {name: publish_agent_prompts, action: api/v1/accounts/integrations/agent_prompts_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/agent_prompts_config/publish", who: admin, refused: settings}
   - {name: restore_agent_prompts, action: api/v1/accounts/integrations/agent_prompts_config#rollback, route: "POST /api/v1/accounts/:account_id/integrations/agent_prompts_config/rollback", who: admin, refused: settings}
   - {name: publish_review_reply_categories, action: api/v1/accounts/integrations/review_categories_config#publish, route: "POST /api/v1/accounts/:account_id/integrations/review_categories_config/publish", who: admin, refused: settings}

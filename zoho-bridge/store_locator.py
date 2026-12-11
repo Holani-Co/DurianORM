@@ -28,6 +28,7 @@ import config
 import config_store
 import pincode_resolver
 import store_maps
+import website_stores
 
 _REGISTRY = Path(__file__).parent / "data" / "store_registry.json"
 _floor_cache: list | None = None
@@ -57,18 +58,58 @@ _PLACE_STOPWORDS = {
 }
 
 
+def _tokens(text) -> list:
+    """Lower-case word tokens, with runs of single letters joined: customers
+    write "J P Nagar" for the JP Nagar store (ISS-784, conv 18723)."""
+    out, letters = [], ""
+    for w in re.findall(r"[a-z0-9]+", str(text or "").lower()):
+        if len(w) == 1 and w.isalpha():
+            letters += w
+            continue
+        if letters:
+            out.append(letters)
+            letters = ""
+        out.append(w)
+    if letters:
+        out.append(letters)
+    return out
+
+
 def _place_words(text) -> set:
     words = set()
-    for w in re.findall(r"[a-z0-9]+", str(text or "").lower()):
+    for w in _tokens(text):
         w = _PLACE_ALIASES.get(w, w)
         if w not in _PLACE_STOPWORDS:
             words.add(w)
     return words
 
 
+def _joined(words: list) -> set:
+    """Adjacent pairs written as one word: "kirti nagar" → "kirtinagar"."""
+    return {a + b for a, b in zip(words, words[1:])}
+
+
 def _store_words(s: dict) -> set:
-    return _place_words(" ".join(str(s.get(k) or "") for k in
-                                 ("name", "card_name", "location", "city")))
+    text = " ".join(str(s.get(k) or "") for k in ("name", "card_name", "location", "city"))
+    words = [_PLACE_ALIASES.get(w, w) for w in _tokens(text)]
+    return _place_words(text) | _joined(words)
+
+
+def _close(a: str, b: str) -> bool:
+    """One slip in a longer place word ("marathali" / "marathahalli" is two;
+    "banjra" / "banjara" is one). Short words must match exactly."""
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 6 or abs(len(a) - len(b)) > 2 or a[0] != b[0]:
+        return False
+    limit = 2 if min(len(a), len(b)) >= 9 else 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] <= limit
 
 
 def _match_place(candidates: list, place: str, vert: str) -> list:
@@ -89,11 +130,150 @@ def _match_place(candidates: list, place: str, vert: str) -> list:
     return [s for s in hits if s.get("primary_vertical") == vert] or hits
 
 
+# Regions customers name that span several cities (ISS-784, conv 17182:
+# "Kindly share your any location in NCR" could not be placed, so the agent
+# asked for a city again instead of naming the Delhi and Gurugram doors stores).
+# Each region → the city words its stores carry (after _PLACE_ALIASES), main
+# city first — results are listed in this order (Delhi before Gurugram).
+_REGIONS = (
+    (re.compile(r"\b(?:delhi[\s-]*ncr|ncr|national\s+capital\s+region)\b", re.I),
+     ("delhi", "gurugram", "noida", "ghaziabad", "faridabad")),
+)
+
+
+def _region_words(place) -> tuple:
+    for pat, words in _REGIONS:
+        if pat.search(str(place or "")):
+            return words
+    return ()
+
+
+def _match_region(candidates: list, place: str, vert: str) -> list:
+    """Stores of this vertical in every city of the region `place` names
+    (dedicated-vertical stores preferred, main city first), [] when it names no
+    region."""
+    order = _region_words(place)
+    if not order:
+        return []
+
+    def rank(s):
+        words = _place_words(s.get("city"))
+        return min((i for i, w in enumerate(order) if w in words), default=len(order))
+    hits = sorted((s for s in candidates if _place_words(s.get("city")) & set(order)), key=rank)
+    return [s for s in hits if s.get("primary_vertical") == vert] or hits
+
+
 def knows_place(place: str) -> bool:
     """The place names at least one Durian store's city or area, of ANY line —
     so "no store of this line there" is a real answer. False for a locality we
     cannot place at all ("Kandivali West")."""
-    return bool(_match_place(_stores(), place, ""))
+    return bool(_region_words(place)) or bool(_match_place(_stores(), place, ""))
+
+
+# Store cities that are also everyday words or first names — a signature
+# "Anand Kumar" must not read as Anand (Gujarat). Ghitorni is a Delhi locality.
+_CITY_NOT_FROM_TEXT = {"anand", "ghitorni"}
+
+
+def _city_keys() -> dict:
+    """{(word, ...): display} for every store city, words after _PLACE_ALIASES
+    (Gurgaon and Gurugram are one city, shown as Gurugram)."""
+    out = {}
+    for s in _stores():
+        words = tuple(_PLACE_ALIASES.get(w, w)
+                      for w in re.findall(r"[a-z]+", str(s.get("city") or "").lower()))
+        if words and " ".join(words) not in _CITY_NOT_FROM_TEXT:
+            out[words] = " ".join(w.capitalize() for w in words)
+    return out
+
+
+def find_city(text: str) -> str:
+    """The first Durian store city named anywhere in `text` (a signature or
+    postal address included), "" when none. A plain lookup, no AI — so the
+    deal-details gate still has the customer's city when the AI is down
+    (ISS-799, conv 17335: a Gurgaon office address in the signature and
+    the customer was asked for their city twice)."""
+    words = [_PLACE_ALIASES.get(w, w) for w in re.findall(r"[a-z]+", str(text or "").lower())]
+    keys = _city_keys()
+    longest = max((len(k) for k in keys), default=0)
+    for i in range(len(words)):
+        for n in range(longest, 0, -1):
+            hit = keys.get(tuple(words[i:i + n]))
+            if hit:
+                return hit
+    return ""
+
+
+# Words in a store's locality that name no particular place on their own.
+_GENERIC_PLACE = {
+    "nagar", "road", "rd", "sector", "sec", "main", "marg", "colony", "phase", "market",
+    "mall", "complex", "bazar", "bazaar", "chowk", "block", "plaza", "tower", "near",
+    "opp", "area", "layout", "extension", "cross", "circle", "bypass", "highway", "nh",
+    "durian", "doors", "door", "furniture", "studio", "showroom", "store",
+} | _PLACE_STOPWORDS
+
+
+def _locality_words(s: dict) -> set:
+    """What names THIS store's place: its locality ("JP Nagar" → jp, jpnagar;
+    "Sector 49" → sector49), never a generic word or a bare number."""
+    toks = [_PLACE_ALIASES.get(w, w) for w in _tokens(s.get("location") or "")]
+    return {w for w in set(toks) | _joined(toks)
+            if w not in _GENERIC_PLACE and not w.isdigit() and len(w) >= 2}
+
+
+def named_store(vertical: str, text: str) -> dict | None:
+    """The one store of `vertical` a free-text message names by its locality —
+    "I want to visit the J P Nagar showroom", "kirtinagar store address",
+    "Marathali showroom" — or None. A city alone is not a store (see
+    city_stores). Used to answer a store question before the AI runs."""
+    vert = (vertical or "").strip().lower()
+    candidates = [s for s in _stores() if vert in (s.get("verticals") or [])]
+    toks = [_PLACE_ALIASES.get(w, w) for w in _tokens(text)]
+    words = {w for w in set(toks) | _joined(toks) if w not in _PLACE_STOPWORDS}
+
+    def names(s) -> bool:
+        return any(w in words or any(len(x) >= 6 and _close(w, x) for x in words)
+                   for w in _locality_words(s))
+    hits = [s for s in candidates if names(s)]
+    if len(hits) > 1:
+        city = _place_words(find_city(text))
+        same_city = [s for s in hits if city and city <= _place_words(s.get("city"))]
+        hits = same_city or hits
+    if len(hits) > 1:
+        primary = [s for s in hits if s.get("primary_vertical") == vert]
+        hits = primary if len(primary) == 1 else hits
+    return _result(hits[0], None) if len(hits) == 1 else None
+
+
+def city_stores(vertical: str, text: str) -> list:
+    """Every store of `vertical` in the city or region the message names
+    ("Mumbai" → Thane, Worli, Goregaon; "NCR" doors → Delhi, Gurugram), dedicated
+    stores first; [] when it names none."""
+    vert = (vertical or "").strip().lower()
+    candidates = [s for s in _stores() if vert in (s.get("verticals") or [])]
+    if _region_words(text):
+        hits = _match_region(candidates, text, vert)
+    else:
+        city = _place_words(find_city(text))
+        hits = [s for s in candidates if city and city <= _place_words(s.get("city"))]
+        hits = [s for s in hits if s.get("primary_vertical") == vert] or hits
+    return [_result(s, None) for s in hits]
+
+
+# A product line with this few stores of its own is answered with its whole
+# network when the customer gives no usable location (ISS-784: Durian Doors has
+# 8 stores — "where is your location?" deserves the list, not a pincode ask).
+SMALL_NETWORK_MAX = 10
+
+
+def network(vertical: str) -> list:
+    """The line's own stores (primary vertical), as results, when it is a small
+    network (≤ SMALL_NETWORK_MAX); [] for a large one."""
+    vert = (vertical or "").strip().lower()
+    own = [s for s in _stores() if s.get("primary_vertical") == vert]
+    if not own or len(own) > SMALL_NETWORK_MAX:
+        return []
+    return [_result(s, None) for s in sorted(own, key=lambda s: (s.get("city") or "", s["name"]))]
 
 
 def match_store(vertical: str, text: str) -> dict | None:
@@ -113,6 +293,89 @@ def match_store(vertical: str, text: str) -> dict | None:
         pick = [s for s in hits if ("office" in (s.get("card_name") or s["name"]).casefold()) == office]
         hits = pick if len(pick) == 1 else hits
     return _result(hits[0], None) if len(hits) == 1 else None
+
+# The client's pincode sheet ("Pincode Final for CRM", built into
+# data/pincode_tags.json) names the furniture showroom each pincode's leads go
+# to. Its labels → registry store ids. A label naming a whole city maps to every
+# store there (the customer then picks one). "Ghitorni - SR" / "Faridabad - SR"
+# are left out until the client says which store "SR" is — those pincodes fall
+# back to asking the customer. Keys are compared via _tag_key().
+_TAG_STORES = {
+    "agra": ["furniture-store-in-agra"],
+    "ahmedabad": ["furniture-store-in-ahmedabad", "durian-furniture-ahmedabad-sp-ring-road"],
+    "aizawl": ["furniture-store-in-aizawl"],
+    "ajmer": ["furniture-store-in-ajmer"],
+    "aurangabad": ["furniture-store-in-aurangabad"],
+    "bangalore-banaswadi": ["durian-furniture-bengaluru-banaswadi"],
+    "bangalore-jp": ["furniture-store-in-bengaluru-jp-nagar"],
+    "bangalore-marathalli": ["furniture-store-in-bengaluru-marathahalli"],
+    "bangalore-sn": ["furniture-store-in-bengaluru"],
+    "bhubaneshwar-samantarapur": ["furniture-store-in-bhubaneshwar"],
+    "bikaner": ["durian-furniture-bikaner-rani-bazar"],
+    "chandigarh": ["furniture-store-in-chandigarh"],
+    "chennai-knk": ["furniture-store-in-chennai"],
+    "chennai-omr": ["furniture-store-in-chennai-omr"],
+    "coimbatore": ["furniture-store-in-coimbatore"],
+    "delhi-ghitorni": ["furniture-store-in-new-delhi-ghitorni"],
+    "delhi-gurgaon": ["furniture-store-in-gurgaon"],
+    "delhi-kirtinagar": ["furniture-store-in-new-delhi-kirti-nagar"],
+    "delhi-noida sec10": ["durian-furniture-new-delhi-noida"],
+    "delhi-noida sec49": ["furniture-store-in-noida-sector-49"],
+    "dhanbad": ["furniture-store-in-dhanbad"],
+    "goregaon": ["furniture-store-in-mumbai-goregaon"],
+    "gorakhpur": ["furniture-store-in-gorakhpur-hanuman-mandir-road"],
+    "guwahati": ["furniture-store-in-guwahati-lachitnagar"],
+    "hyderabad-banjara hills": ["furniture-store-in-telangana"],
+    "hyderabad-kompally": ["furniture-store-in-hyderabad-kompally"],
+    "hyderabad-sarath city": ["furniture-store-in-hyderabad-sarath-city"],
+    "indore": ["furniture-store-in-indore"],
+    "jaipur": ["furniture-store-in-jaipur-vaishali", "furniture-store-in-jaipur-shanti-nagar",
+               "furniture-store-in-jaipur"],
+    "jammu": ["furniture-store-in-jammu"],
+    "jamshedpur": ["furniture-store-in-jamshedpur"],
+    "kanpur": ["furniture-store-in-kanpur"],
+    "kolkata": ["furniture-store-in-kolkata-topsia"],
+    "lucknow-arjunganj": ["furniture-store-in-lucknow-arjunganj"],
+    "lucknow-indiranagar": ["furniture-store-in-lucknow-indira-nagar"],
+    "ludhiana": ["furniture-store-in-ludhiana"],
+    "mohali": ["furniture-store-in-mohali"],
+    "patna": ["furniture-store-in-patna"],
+    "prayagraj": ["furniture-store-in-allahabad", "durian-furniture-prayagraj-phaphamau"],
+    "pune-baner": ["furniture-store-in-pune-baner"],
+    "pune-creaticity": ["furniture-store-in-pune-creaticity"],
+    "raipur": ["durian-furniture-in-raipur-great-eastern-road", "furniture-store-in-raipur"],
+    "ranchi": ["furniture-store-in-ranchi"],
+    "shillong": ["furniture-store-in-demseiniong-shillong"],
+    "siliguri": ["furniture-store-in-siliguri"],
+    "surat": ["furniture-store-in-surat"],
+    "vadodara": ["furniture-store-in-vadodara"],
+    "varanasi": ["furniture-store-in-varanasi"],
+    "vishakhapatnam": ["furniture-store-in-visakhapatnam"],
+    "worli": ["furniture-store-in-mumbai-worli"],
+}
+
+
+def _tag_key(label) -> str:
+    """'Lucknow -Indiranagar' / 'bangalore-SN' → 'lucknow-indiranagar' / 'bangalore-sn'."""
+    return re.sub(r"\s+", " ", re.sub(r"\s*-\s*", "-", str(label or ""))).strip().casefold()
+
+
+def _tagged_store_ids(pincode) -> set:
+    """Store ids the client's pincode sheet assigns this pincode to (furniture)."""
+    return set(_TAG_STORES.get(_tag_key(pincode_resolver.furniture_tag(pincode)), []))
+
+
+# Stores the sheet knew when it was made. One opened since (Thane, Patia,
+# Alambagh, Bhilai, Sohna Road …) was never a choice the sheet could make, so
+# when such a store is nearer than the tagged one the tag may be out of date
+# (Thane city's own pincodes are still tagged "Goregaon"). The office-furniture
+# showroom shares the Creaticity building and never takes a retail territory.
+_SHEET_STORES = {i for ids in _TAG_STORES.values() for i in ids} | {
+    "office-furniture-store-in-pune-creaticity"}
+
+
+# Most stores listed when an approximate pincode leaves several in range.
+_MAX_OPTIONS = 4
 
 # Verticals the locator knows, and the store fields the Settings editor may
 # override (everything the customer can receive, plus coords/owner for routing).
@@ -148,8 +411,10 @@ def registry_ids() -> set:
 
 
 def floor_ids() -> set:
-    """Every store id an edit can target: the registry plus stores added in Settings."""
-    return registry_ids() | {s["id"] for s in _added_stores()}
+    """Every store id an edit can target: the registry, stores added in Settings
+    and stores that come only from durian.in."""
+    return registry_ids() | {s["id"] for s in _added_stores()} | \
+        {s["id"] for s in _merged() if s.get("from_website")}
 
 
 # A store added in Settings carries the editable fields plus its id and vertical.
@@ -179,9 +444,10 @@ def _added_stores(doc: dict | None = None) -> list:
 
 
 def all_stores() -> list:
-    """Floor merged with the active override — the effective store list the
-    Settings editor shows."""
-    return _stores()
+    """Every store the Settings editor shows — the ones switched off too (they
+    used to vanish from the list once saved, so they couldn't be switched back
+    on), each marked live / off and why, and whether durian.in lists it."""
+    return _merged()
 
 
 def store_for_owner(owner_id, owner_name: str = "") -> dict | None:
@@ -259,14 +525,38 @@ def _radius_km(vertical: str) -> float:
         return float(config.STORE_LOCATOR_RADIUS_KM.get(vertical, 150.0))
 
 
+# Override keys that are switches, not store fields.
+_SWITCHES = ("disabled", "keep_on")
+# Fields a store on durian.in fills when ours is empty.
+_WEB_FILL = ("address", "pincode", "phone", "manager", "timing", "lat", "lon")
+
+
 def _stores() -> list:
-    """Floor merged with the active per-store overrides; disabled stores dropped."""
+    """The stores customers are told about and deals are routed to."""
+    return [s for s in _merged() if s["live"]]
+
+
+def _merged() -> list:
+    """Every store, marked live or off (ISS-889). Settings → Stores decides
+    first (switched off; kept on; added there), then durian.in (a store it no
+    longer lists is off; one we don't have is added), then — with no website
+    list ever loaded — the registry as it is."""
     edits = _override_doc().get("stores") or {}
+    edits = edits if isinstance(edits, dict) else {}
+    snap = website_stores.snapshot()
+    web = (snap or {}).get("stores")
+    ours = _floor() + _added_stores()
+    matched = website_stores.match(ours, web) if web else {}
+    by_slug = {w["slug"]: w for w in web or []}
+    used = set(matched.values())
     out = []
-    for s in _floor() + _added_stores():
-        o = edits.get(s["id"]) if isinstance(edits, dict) else None
-        if isinstance(o, dict) and o.get("disabled"):
-            continue
+    for s in ours + [website_stores.as_store(w) for w in web or [] if w["slug"] not in used]:
+        o = edits.get(s["id"])
+        o = o if isinstance(o, dict) else {}
+        site = by_slug.get(matched.get(s["id"])) if not s.get("from_website") else None
+        on_site = None if web is None else bool(site or s.get("from_website"))
+        if site:
+            s = {**s, **{k: site[k] for k in _WEB_FILL if site.get(k) and not s.get(k)}}
         # The store's own Google listing link beats the sheet's (which reused one
         # link per building); a map_url set in Settings still wins over both.
         # A store added in Settings too (ISS-634: FHC Bikaner was given a
@@ -275,9 +565,16 @@ def _stores() -> list:
         gbp = store_maps.link_for(s)
         if gbp:
             s = {**s, "map_url": gbp}
-        if isinstance(o, dict):
-            s = {**s, **{k: v for k, v in o.items() if k != "disabled"}}
-        out.append(s)
+        s = {**s, **{k: v for k, v in o.items() if k not in _SWITCHES}}
+        if o.get("disabled"):
+            live, off = False, "settings"
+        elif o.get("keep_on") or s.get("added_in_settings") or on_site is not False:
+            live, off = True, ""
+        else:
+            live, off = False, "website"
+        out.append({**s, "live": live, "off_reason": off, "on_website": on_site,
+                    "keep_on": bool(o.get("keep_on")),
+                    "needs_owner": live and not str(s.get("crm_owner_id") or "").strip()})
     return out
 
 
@@ -306,29 +603,50 @@ def _result(store: dict, distance_km) -> dict:
     }
 
 
-def _nearest_in_range(stores: list, loc, radius: float):
-    """(store, distance_km) of the nearest store with coords within `radius`, or
-    (None, None). A store without real coordinates is skipped here (it still
-    matches its exact pincode and its name) — never placed at a pincode centroid,
-    which for a metro is one point shared by most of its pincodes."""
-    best = best_d = None
+def _in_range(stores: list, loc, radius: float) -> list:
+    """[(store, distance_km)] of the stores with coords within `radius`, nearest
+    first. A store without real coordinates is skipped here (it still matches its
+    exact pincode and its name) — never placed at a pincode centroid, which for a
+    metro is one point shared by most of its pincodes."""
+    out = []
     for s in stores:
         if s.get("lat") is None or s.get("lon") is None:
             continue
         d = pincode_resolver.haversine_km(loc[0], loc[1], s["lat"], s["lon"])
-        if best_d is None or d < best_d:
-            best, best_d = s, d
-    if best is None or best_d > radius:
-        return None, None
-    return best, round(best_d, 1)
+        if d <= radius:
+            out.append((s, round(d, 1)))
+    return sorted(out, key=lambda sd: sd[1])
+
+
+def _approximate_pick(pin: str, vert: str, near: list) -> dict:
+    """Several stores are in range of a pincode the geocoder only places
+    approximately, so "nearest" can't be trusted (ISS-739: Borivali 400092 sits
+    on a point near Mumbai Central → Worli, not Goregaon). The client's own
+    pincode sheet decides when it names ONE of those stores and no store opened
+    since the sheet is nearer; otherwise ask the customer which store is
+    nearest — never guess."""
+    tagged = _tagged_store_ids(pin) if vert == "furniture" else set()
+    hits = [(s, d) for s, d in near if s["id"] in tagged]
+    if hits and any(d < hits[0][1] and s["id"] not in _SHEET_STORES for s, d in near):
+        hits = []          # a newer store is nearer → the tag may be stale → ask
+    if len(hits) == 1:
+        return _result(*hits[0])
+    opts = [s for s, _ in (hits or near)][:_MAX_OPTIONS]
+    cities = {s.get("city") for s in opts}
+    return {"ambiguous": True, "vertical": vert, "reason": "approximate_pincode",
+            "city": cities.pop() if len(cities) == 1 else "",
+            "options": [s.get("card_name") or s["name"] for s in opts]}
 
 
 def resolve(vertical: str, pincode=None, city: str = None,
             primary_only: bool = False) -> dict | None:
     """Nearest serviceable store of `vertical` for the customer's pincode (or
     city). Returns a result dict, None (nothing in range → capture the lead), or
-    {"ambiguous": True, "options": [...]} when a city alone matches several and
-    we should ask for a pincode.
+    {"ambiguous": True, "options": [...]} when we must ask which store: a city
+    alone matches several (reason "city" → ask for a pincode), or the pincode is
+    only placed approximately with several stores in range and the client's
+    pincode sheet doesn't settle it (reason "approximate_pincode" → ask which
+    store is nearest, never for the pincode again).
 
     A store whose PRIMARY vertical matches is preferred over one that only
     "Services" the vertical (a dedicated FHC studio beats a doors store that also
@@ -353,7 +671,9 @@ def resolve(vertical: str, pincode=None, city: str = None,
     # A place the customer NAMED — a locality ("Goregaon") or a city. When it pins
     # exactly ONE store it is their explicit ask this turn, so it wins even over a
     # pincode (which may be a stale one carried in their profile).
-    place_hits = _match_place(candidates, city, vert) if city.strip() else []
+    region = bool(_region_words(city))
+    place_hits = ((_match_region(candidates, city, vert) if region
+                   else _match_place(candidates, city, vert)) if city.strip() else [])
     if len(place_hits) == 1:
         return _result(place_hits[0], None)
 
@@ -369,14 +689,17 @@ def resolve(vertical: str, pincode=None, city: str = None,
         if loc:
             radius = _radius_km(vert)
             for tier in (primary, service):   # dedicated-vertical stores win
-                best, dist = _nearest_in_range(tier, loc, radius)
-                if best:
-                    return _result(best, dist)
+                near = _in_range(tier, loc, radius)
+                if len(near) > 1 and pincode_resolver.is_approximate(pin):
+                    return _approximate_pick(pin, vert, near)
+                if near:
+                    return _result(*near[0])
         # The pincode found nothing in range (or can't be placed) → fall through
         # to the place they named, so a stale pincode never masks it.
 
     if len(place_hits) > 1:                   # e.g. "Mumbai" → ask for a pincode
         return {"ambiguous": True, "vertical": vert,
+                "reason": "region" if region else "city",
                 "options": [m.get("card_name") or m["name"] for m in place_hits]}
     return None
 

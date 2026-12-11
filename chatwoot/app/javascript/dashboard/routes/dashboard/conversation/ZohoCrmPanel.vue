@@ -67,13 +67,20 @@ const DEAL_CATEGORIES = new Set([
 
 const showDeal = computed(() => DEAL_CATEGORIES.has(categoryKey.value));
 
-// Deal-details gate: when the bridge is still waiting on the customer's phone
-// + city (pending_deal_details set), block Create Deal — the backend rejects
-// it anyway (422). Only gates while actively pending, so it's a no-op when the
-// gate feature is off or the details are already captured.
+// Deal-details gate: the bridge is still asking the customer for their phone
+// and/or city (pending_deal_details set). Create Deal stays usable — the
+// bridge looks for them in the whole thread and only refuses (422) when they
+// are really missing (ISS-799: the button was locked while the bot kept asking).
 const awaitingDealDetails = computed(
   () => !!props.customAttributes.pending_deal_details
 );
+const missingDealDetails = computed(() => {
+  const pending = props.customAttributes.pending_deal_details || {};
+  const missing = [];
+  if (!pending.phone) missing.push('phone');
+  if (!pending.city) missing.push('city');
+  return missing.join(' and ') || 'details';
+});
 
 const isCreatingDeal = ref(false);
 // When the bridge can't confidently classify the buyer type (government vs
@@ -151,6 +158,7 @@ const createDeal = async (sector = '') => {
     } else {
       useAlert(
         (typeof detail === 'string' && detail) ||
+          detail?.message ||
           e?.response?.data?.error ||
           'Could not create the Deal. Check the bridge logs.'
       );
@@ -258,9 +266,8 @@ onMounted(loadPriorDeals);
     </div>
 
     <!-- Optional phone — helps match this customer to an existing CRM contact
-         by number before a Deal (and its Contact) is created. Hidden while the
-         deal-details gate is still collecting the customer's phone + city. -->
-    <div v-if="showDeal && !dealId && !awaitingDealDetails" class="pt-1">
+         by number before a Deal (and its Contact) is created. -->
+    <div v-if="showDeal && !dealId" class="pt-1">
       <input
         v-model="phoneInput"
         type="tel"
@@ -275,7 +282,7 @@ onMounted(loadPriorDeals);
       <button
         type="button"
         class="px-2.5 py-1 text-xs font-medium rounded-md text-white bg-n-brand hover:opacity-90 disabled:opacity-50"
-        :disabled="isCreatingDeal || !!dealId || awaitingDealDetails"
+        :disabled="isCreatingDeal || !!dealId"
         @click="requestCreateDeal"
       >
         <span
@@ -287,11 +294,9 @@ onMounted(loadPriorDeals);
         {{
           dealId
             ? 'Deal already created'
-            : awaitingDealDetails
-              ? 'Waiting for phone + city'
-              : isCreatingDeal
-                ? 'Creating…'
-                : 'Create Deal'
+            : isCreatingDeal
+              ? 'Creating…'
+              : 'Create Deal'
         }}
       </button>
     </div>
@@ -299,8 +304,8 @@ onMounted(loadPriorDeals);
       v-if="showDeal && awaitingDealDetails && !dealId"
       class="text-xs text-n-slate-10"
     >
-      The customer hasn't shared their phone + city yet — the bot has requested
-      them. You can create the deal once they reply.
+      The bot has asked the customer for their {{ missingDealDetails }}. You can
+      still create the deal if the thread already has the phone and city.
     </div>
 
     <!-- Buyer-type decision — shown when the bridge couldn't confidently
