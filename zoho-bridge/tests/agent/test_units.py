@@ -4320,7 +4320,7 @@ def test_auto_refuses_mismatched_or_unready_templates(monkeypatch):
 def test_auto_validate_and_defaults():
     import crm_automation as ca
     v = ca.validate(ca.DEFAULT_DOC)
-    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 20
+    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 22
     assert not any(r["enabled"] for r in ca.DEFAULT_DOC["rules"])   # off until filters are set
     bad = {"inbox_id": 25, "rules": [_rule(stage=""), _rule(delay=9999)],
            "team": [{"owner": "X", "phone": "12"}]}
@@ -5496,7 +5496,8 @@ def test_live_doc_gains_nurture_and_drops_unused_fur_rules():
     assert "fur_qualified" not in ids and "fur_followup_1" in ids     # a used rule is kept
     assert "furniture_msg1" in ids and "franchise_msg1" in ids
     assert {ln["id"] for ln in out["lines"]} == {"fhc", "furniture", "doors", "franchise",
-                                                 "new_enquiry_furniture", "new_enquiry_fhc"}
+                                                 "new_enquiry_furniture", "new_enquiry_fhc",
+                                                 "fb_campaign_furniture"}
     assert ca.with_lines(out) == out                                    # idempotent
 
 

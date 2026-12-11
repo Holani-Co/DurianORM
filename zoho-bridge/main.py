@@ -183,15 +183,19 @@ async def _send_campaign_button_reply(conv_id: int, button: dict) -> dict:
         conv_id, button["reply"],
         content_attributes={"source": "campaign_button_reply", "button": button["button"]})
     try:
-        await chatwoot.merge_custom_attributes(conv_id, {
-            "campaign_button": button["button"],
-            "no_new_deal_until": campaign_buttons.no_deal_until(button)})
+        attrs = {"campaign_button": button["button"],
+                 "no_new_deal_until": campaign_buttons.no_deal_until(button)}
+        if button.get("store_visit"):
+            attrs["store_visit_ask_at"] = int(datetime.now(timezone.utc).timestamp())
+        await chatwoot.merge_custom_attributes(conv_id, attrs)
         if button.get("label"):
             await chatwoot.add_label(conv_id, button["label"])
         await chatwoot.post_private_note(
             conv_id, f"📣 Campaign button “{button['button']}” — "
                      f"{button.get('note') or 'fixed reply sent'}. Durian's reply was sent; "
-                     "the AI stays out and no deal is created from this chat.")
+                     + ("their next message gets the store address; no new deal is created "
+                        "from this chat." if button.get("store_visit") else
+                        "the AI stays out and no deal is created from this chat."))
     except Exception as e:  # noqa: BLE001
         print(f"[campaign] conv {conv_id}: button reply bookkeeping failed ({e})")
     # An existing lead's tap goes on their Zoho deal as a note.

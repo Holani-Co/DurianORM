@@ -211,6 +211,43 @@ def _enquiry_rules():
 
 
 ENQUIRY_RULES = _enquiry_rules()
+
+# Facebook campaign form: a Standard-layout furniture deal whose Enquiry Source
+# (Lead_Source) is "FB Campaign Form", owned by a COCO (company-owned) store,
+# gets template FB_CAMPAIGN_TEMPLATE from the furniture number — a picture, the
+# message and a "Visit the store" button (campaign_buttons: the tap is asked
+# for a pincode / area / store and answered with that store's address). It
+# goes when the deal is at Qualified (every new Standard deal starts there) or
+# moves to Interested, once per number a month, alongside the usual
+# enquiry-registered message and nurture.
+STORE_TYPE_FIELD = "ORM_Owner_Store_Type"
+FB_CAMPAIGN_TEMPLATE = "durian_fb_campaign_store_visit"
+FB_CAMPAIGN_IMAGE = "https://orm.durianos.in/campaign/fb-campaign-store-visit.jpg"
+FB_CAMPAIGN_LINES = [
+    {"id": "fb_campaign_furniture", "name": "FB campaign form · Furniture number (COCO stores)",
+     "enabled": True, "inbox_id": 29,
+     "match": [{"field": "Layout", "op": "equals", "value": "Standard"},
+               {"field": "Business_Verticals", "op": "blank_or_contains", "value": "Furniture"},
+               {"field": STORE_TYPE_FIELD, "op": "equals", "value": "coco"}]},
+]
+
+
+def _fb_campaign_rules():
+    out = []
+    for rid, label, stage, max_age in (("fb_campaign_qualified", "Qualified", _WS_STAGE_QUALIFIED, 3),
+                                       ("fb_campaign_interested", "Interested", "Interested", 0)):
+        rule = _rule(rid, "fb_campaign_furniture", f"FB campaign form · {label}", stage,
+                     FB_CAMPAIGN_TEMPLATE, [],
+                     language="en", still_in_stage=False, max_age_days=max_age,
+                     once_per_phone_days=30, header_media_url=FB_CAMPAIGN_IMAGE,
+                     match=[{"field": "Lead_Source", "op": "equals", "value": "FB Campaign Form"}]
+                     + _STILL_OPEN)
+        rule["phone_group"] = "fb_campaign"
+        out.append(rule)
+    return out
+
+
+FB_CAMPAIGN_RULES = _fb_campaign_rules()
 # Furniture rules of the first draft (fur_crm_* templates that were never
 # created): replaced by the nurture rules while still switched off.
 _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
@@ -219,7 +256,7 @@ _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
 DEFAULT_DOC = {
     "enabled": False,
     "team": [],
-    "lines": DEFAULT_LINES + ENQUIRY_LINES,
+    "lines": DEFAULT_LINES + ENQUIRY_LINES + FB_CAMPAIGN_LINES,
     "rules": [
         _rule("ws_qualified", "fhc", "Workspaces · Qualified", _WS_STAGE_QUALIFIED,
               "durian_ws_qualified", _WS_VARS_EXEC_PHONE),
@@ -235,7 +272,7 @@ DEFAULT_DOC = {
               "durian_ws_closed_lost", _WS_VARS_NAME),
         _rule("ws_closed_won", "fhc", "Workspaces · Closed Won", "Closed Won",
               "durian_ws_closed_won", _WS_VARS_NAME),
-    ] + FURNITURE_RULES + ENQUIRY_RULES,
+    ] + FURNITURE_RULES + ENQUIRY_RULES + FB_CAMPAIGN_RULES,
 }
 
 
@@ -246,7 +283,7 @@ def with_lines(doc: dict) -> dict:
     from before the lead nurture gains the Doors / Franchise lines and the
     nurture rules (switched off), replacing the never-used fur_* rules."""
     if doc.get("lines"):
-        return _with_enquiry(_with_nurture(doc))
+        return _with_fb_campaign(_with_enquiry(_with_nurture(doc)))
     out = json.loads(json.dumps(doc))
     out["lines"] = json.loads(json.dumps(DEFAULT_LINES))
     out["lines"][0]["inbox_id"] = int(doc.get("inbox_id") or 25)
@@ -254,7 +291,7 @@ def with_lines(doc: dict) -> dict:
     for rule in out.get("rules") or []:
         rule.setdefault("line", "fhc")
     out["rules"] = (out.get("rules") or []) + json.loads(json.dumps(FURNITURE_RULES))
-    return _with_enquiry(out)
+    return _with_fb_campaign(_with_enquiry(out))
 
 
 def _with_nurture(doc: dict) -> dict:
@@ -282,6 +319,20 @@ def _with_enquiry(doc: dict) -> dict:
     out = json.loads(json.dumps(doc))
     out["lines"] += [json.loads(json.dumps(ln)) for ln in ENQUIRY_LINES if ln["id"] not in have_lines]
     out["rules"] += [json.loads(json.dumps(r)) for r in ENQUIRY_RULES if r["id"] not in ids]
+    return out
+
+
+def _with_fb_campaign(doc: dict) -> dict:
+    """A document from before the FB campaign form message gains its line and
+    its two rules, switched off."""
+    ids = {r.get("id") for r in doc.get("rules") or []}
+    have_lines = {ln.get("id") for ln in doc.get("lines") or []}
+    if FB_CAMPAIGN_RULES[0]["id"] in ids and {ln["id"] for ln in FB_CAMPAIGN_LINES} <= have_lines:
+        return doc
+    out = json.loads(json.dumps(doc))
+    out["lines"] += [json.loads(json.dumps(ln)) for ln in FB_CAMPAIGN_LINES
+                     if ln["id"] not in have_lines]
+    out["rules"] += [json.loads(json.dumps(r)) for r in FB_CAMPAIGN_RULES if r["id"] not in ids]
     return out
 
 
@@ -366,6 +417,10 @@ def _norm(s) -> str:
 def _value(deal: dict, field: str) -> str:
     if field == NUMBER_FIELD:
         return whatsapp_number_of(deal)
+    if field == STORE_TYPE_FIELD:
+        owner = deal.get("Owner") or {}
+        return store_locator.owner_store_type(owner.get("id"), owner.get("name") or "") \
+            if isinstance(owner, dict) else ""
     v = deal.get(field)
     if isinstance(v, dict):
         v = v.get("name") or v.get("display_value") or v.get("id")
