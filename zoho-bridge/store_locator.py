@@ -489,6 +489,30 @@ def owner_store_type(owner_id, owner_name: str = "") -> str:
     return types.pop() if len(types) == 1 else ""
 
 
+def coco_stores(vertical: str = "furniture") -> list:
+    """Open company-owned (COCO) stores whose main line is `vertical`."""
+    vert = (vertical or "").strip().lower()
+    return [st for st in _stores() if st.get("primary_vertical") == vert
+            and str(st.get("store_type") or "").strip().lower() == "coco"]
+
+
+def is_coco(result: dict, vertical: str = "furniture") -> bool:
+    return any(st["id"] == (result or {}).get("id") for st in coco_stores(vertical))
+
+
+def location_of(result: dict):
+    """(lat, lon) of a store result, or None."""
+    st = next((x for x in _stores() if x["id"] == (result or {}).get("id")), None)
+    return (st["lat"], st["lon"]) if st and st.get("lat") is not None and st.get("lon") is not None \
+        else None
+
+
+def nearest_coco(vertical: str, loc) -> dict | None:
+    """The nearest COCO store of `vertical` to `loc` (lat, lon), however far."""
+    near = _in_range(coco_stores(vertical), loc, float("inf")) if loc else []
+    return _result(*near[0]) if near else None
+
+
 def upcoming(vertical: str, pincode=None, city: str = None) -> dict | None:
     """An enabled 'upcoming store' entry matching the customer's location for this
     vertical, or None. Client-managed in the stores override under `upcoming`:
