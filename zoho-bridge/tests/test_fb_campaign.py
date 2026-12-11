@@ -69,25 +69,47 @@ def test_visit_the_store_button_asks_where_and_stays_open_48h():
     assert not campaign_buttons.store_visit_pending({"store_visit_ask_at": None}, now)
 
 
-def test_store_visit_find_pincode_then_name(monkeypatch):
-    seen = {}
-
-    def resolve(line, pincode=None, **_):
-        seen["pin"] = pincode
-        return {"card_name": "Durian Pune", "name": "Pune"}
-
-    async def find(line, text, earlier=None, lookup=None):
-        return {"stores": [{"card_name": "Durian Baner"}], "how": "named"}
-
-    monkeypatch.setattr(store_locator, "resolve", resolve)
-    monkeypatch.setattr(store_answer, "find", find)
-    got = asyncio.run(social_agent.store_visit_find("furniture", "my pincode is 411 001"))
-    assert got["how"] == "pincode" and seen["pin"] == "411001"
-    got = asyncio.run(social_agent.store_visit_find("furniture", "Baner store"))
-    assert got["how"] == "named"
+_STORES = [
+    {"id": "fofo-near", "name": "Varanasi", "card_name": "Furniture - Varanasi", "city": "Varanasi",
+     "primary_vertical": "furniture", "verticals": ["furniture"], "store_type": "fofo",
+     "lat": 25.32, "lon": 82.97},
+    {"id": "coco-patna", "name": "Patna", "card_name": "Furniture - Patna", "city": "Patna",
+     "primary_vertical": "furniture", "verticals": ["furniture"], "store_type": "coco",
+     "lat": 25.62, "lon": 85.05},
+    {"id": "coco-pune", "name": "Baner", "card_name": "Furniture - Pune - Baner", "city": "Pune",
+     "primary_vertical": "furniture", "verticals": ["furniture"], "store_type": "COCO",
+     "lat": 18.56, "lon": 73.78},
+    {"id": "coco-doors", "name": "Doors Lucknow", "card_name": "Doors - Lucknow", "city": "Lucknow",
+     "primary_vertical": "doors", "verticals": ["doors", "furniture"], "store_type": "coco",
+     "lat": 26.85, "lon": 80.95},
+]
 
 
-def test_store_visit_reply_sends_card_and_clears_the_ask(monkeypatch):
+def _stub_stores(monkeypatch):
+    import pincode_resolver
+    monkeypatch.setattr(store_locator, "_stores", lambda: [dict(x) for x in _STORES])
+    pins = {"221105": (25.33, 82.98), "411045": (18.56, 73.79)}
+    monkeypatch.setattr(pincode_resolver, "coords", lambda pin: pins.get(pin))
+
+    async def no_llm(area, city):
+        return {}
+    monkeypatch.setattr(store_answer, "_area_pincode_llm", no_llm)
+
+
+def test_store_visit_sends_only_coco_furniture_stores(monkeypatch):
+    _stub_stores(monkeypatch)
+    run = lambda t: asyncio.run(social_agent.store_visit_find(t))
+    got = run("221105")                       # nearest is FOFO → nearest COCO, however far
+    assert [st["id"] for st in got["stores"]] == ["coco-patna"] and got["how"] == "pincode"
+    assert run("my pincode is 411 045")["stores"][0]["id"] == "coco-pune"
+    assert run("Varanasi")["stores"][0]["id"] == "coco-patna"     # FOFO-only city
+    assert run("Pune")["stores"][0]["id"] == "coco-pune"
+    assert run("blah blah") is None
+    assert store_locator.coco_stores("furniture") and all(
+        st["id"] != "coco-doors" for st in store_locator.coco_stores("furniture"))
+
+
+def test_store_visit_reply_sends_card_reasks_once_then_ai(monkeypatch):
     sent, attrs = [], []
 
     async def merge(conv_id, a):
@@ -96,18 +118,22 @@ def test_store_visit_reply_sends_card_and_clears_the_ask(monkeypatch):
     async def send(conv_id, channel, msg, conf, trace, note=""):
         sent.append(msg)
 
-    async def found(line, text):
+    async def found(text):
         return {"stores": [{"card_name": "Durian Pune"}], "how": "pincode"} if "411001" in text else None
 
     monkeypatch.setattr(social_agent.chatwoot, "merge_custom_attributes", merge)
     monkeypatch.setattr(social_agent, "_send", send)
     monkeypatch.setattr(social_agent, "store_visit_find", found)
-    monkeypatch.setattr(store_locator, "format_card", lambda s: s["card_name"])
+    monkeypatch.setattr(store_locator, "format_card", lambda st: st["card_name"])
     msgs = [{"id": 1, "message_type": 1, "content": campaign_buttons.DEFAULTS["Visit the store"]["reply"]},
             {"id": 2, "message_type": 0, "content": "411001"}]
-    res = asyncio.run(social_agent._store_visit_reply(5, "whatsapp", "furniture", msgs))
-    assert res["handled"] == "store_visit_reply" and "Durian Pune" in sent[0]
-    assert attrs == [{"store_visit_ask_at": None}]
-    msgs[1]["content"] = "what is the price of a sofa"
-    assert asyncio.run(social_agent._store_visit_reply(5, "whatsapp", "furniture", msgs)) is None
-    assert len(sent) == 1 and len(attrs) == 2
+    reply = lambda ca_: asyncio.run(social_agent._store_visit_reply(5, "whatsapp", "furniture", msgs, ca_))
+    res = reply({})
+    assert res["handled"] == "store_visit_reply" and "Durian Pune" in sent[-1]
+    assert attrs[-1] == {"store_visit_ask_at": None, "store_visit_reasked": None}
+    msgs[1]["content"] = "Xyzpur"                                   # short, not found → ask pincode once
+    assert reply({})["handled"] == "store_visit_reask" and sent[-1] == social_agent.STORE_VISIT_REASK
+    assert attrs[-1] == {"store_visit_reasked": True}
+    assert reply({"store_visit_reasked": True}) is None             # second miss → the AI
+    msgs[1]["content"] = "what is the price of a sofa?"
+    assert reply({}) is None and len(sent) == 2

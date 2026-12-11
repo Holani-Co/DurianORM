@@ -5985,51 +5985,110 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
     return {"handled": "store_fast_path", "how": found["how"], "stores": names}
 
 
-async def store_visit_find(line: str, text: str) -> dict | None:
-    """The store(s) for the answer to "which store would you like to visit?":
-    a pincode → the nearest store; else a store's name, an area or a city
-    (store_answer.find). None → can't tell; the AI answers."""
+_VISIT_LINE = "furniture"
+STORE_VISIT_REASK = ("Sorry, I couldn't find that location. Could you please share your "
+                     "6-digit pincode so we can send you the nearest Durian store?")
+
+
+def _coco_for_pincode(line: str, pin: str) -> list:
+    """COCO store(s) for a pincode. The usual resolver first — it places the
+    shared-centroid metro pincodes with Durian's pincode sheet (ISS-739: 560037
+    → Marathahalli, not Banaswadi) — keeping its store when COCO, else the
+    nearest COCO to that store; nothing in range → nearest COCO to the pincode."""
+    r = store_locator.resolve(line, pincode=pin)
+    if r and r.get("ambiguous"):
+        picks = [p for p in (store_locator.match_store(line, o) for o in r.get("options") or []) if p]
+        coco = [p for p in picks if store_locator.is_coco(p, line)]
+        if coco:
+            return coco[:store_answer.MAX_CARDS]
+        r = picks[0] if picks else None
+    if r:
+        if store_locator.is_coco(r, line):
+            return [r]
+        hit = store_locator.nearest_coco(line, store_locator.location_of(r))
+        if hit:
+            return [hit]
+    hit = store_locator.nearest_coco(line, pincode_resolver.coords(pin))
+    return [hit] if hit else []
+
+
+async def store_visit_find(text: str) -> dict | None:
+    """The store for the answer to "which store would you like to visit?" — a
+    COCO (company-owned) furniture store only, never a franchise / dealer one
+    (FB campaign: Varanasi 221105 got the FOFO Shivpur store). The store they
+    named, or a COCO store in the city they named, when it is COCO; otherwise
+    the nearest COCO store to the place (pincode, named store, city, area),
+    however far. None → the place can't be told."""
+    line = _VISIT_LINE
     m = _PINCODE_IN_TEXT_RE.search(text or "")
     if m:
-        r = store_locator.resolve(line, pincode=re.sub(r"\s", "", m.group(0)))
-        if r and not r.get("ambiguous"):
-            return {"stores": [r], "how": "pincode"}
-        if r:
-            picks = [p for p in (store_locator.match_store(line, o) for o in r.get("options") or []) if p]
-            if 0 < len(picks) <= store_answer.MAX_CARDS:
-                return {"stores": picks, "how": "pincode"}
-    return await store_answer.find(line, text)
+        hit = _coco_for_pincode(line, re.sub(r"\s", "", m.group(0)))
+        if hit:
+            return {"stores": hit, "how": "pincode"}
+    named = store_locator.named_store(line, text)
+    if named:
+        if store_locator.is_coco(named, line):
+            return {"stores": [named], "how": "named"}
+        hit = store_locator.nearest_coco(line, store_locator.location_of(named))
+        if hit:
+            return {"stores": [hit], "how": "nearest COCO to the named store"}
+    in_city = store_locator.city_stores(line, text)
+    coco = [st for st in in_city if store_locator.is_coco(st, line)]
+    if coco:
+        return {"stores": coco[:store_answer.MAX_CARDS], "how": "city"}
+    for st in in_city:
+        hit = store_locator.nearest_coco(line, store_locator.location_of(st))
+        if hit:
+            return {"stores": [hit], "how": "nearest COCO to the city"}
+    area = store_answer.area_of(text) or (text if len(text.split()) <= 4 else "")
+    if area.strip():
+        got = await store_answer._area_pincode_llm(area, store_locator.find_city(text))
+        pin = pincode_resolver.normalize_pincode(str(got.get("pincode") or ""))
+        hit = _coco_for_pincode(line, pin) if pin else None
+        if hit:
+            return {"stores": hit, "how": "area"}
+    return None
 
 
-async def _store_visit_reply(conv_id, channel, vertical, all_messages) -> dict | None:
-    """The customer tapped "Visit the store" and was asked where: one try at
-    sending that store's address. The ask is cleared either way, so a later
-    message about something else is never answered with a store card."""
+async def _store_visit_reply(conv_id, channel, vertical, all_messages, ca) -> dict | None:
+    """The customer tapped "Visit the store" and was asked where: send the COCO
+    store for the place they gave. A short answer we can't place is asked once
+    more for a pincode; anything else (or a second miss) goes to the AI and the
+    ask is cleared, so a later message is never answered with a store card."""
     new_texts, earlier, _ = _gate_split(all_messages)
     text = " ".join(new_texts).strip()
     if not text:
         return None
     try:
-        await chatwoot.merge_custom_attributes(conv_id, {"store_visit_ask_at": None})
-    except Exception as e:  # noqa: BLE001
-        print(f"[agent] conv {conv_id}: store-visit ask clear failed ({e})")
-    line = store_answer.line_of(text, _norm_line(vertical) or "furniture")
-    try:
-        found = await store_visit_find(line, text)
+        found = await store_visit_find(text)
     except Exception as e:  # noqa: BLE001
         print(f"[agent] conv {conv_id}: store-visit lookup failed ({e})")
-        return None
+        found = None
+    short = len(text.split()) <= 4 and "?" not in text
+    reask = not found and short and not ca.get("store_visit_reasked")
+    try:
+        await chatwoot.merge_custom_attributes(
+            conv_id, {"store_visit_reasked": True} if reask
+            else {"store_visit_ask_at": None, "store_visit_reasked": None})
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] conv {conv_id}: store-visit ask update failed ({e})")
+    lang = reply_language({"language": _reply_language(new_texts, earlier)})
+    if reask:
+        trace = [{"type": "policy", "source": "system", "visibility": "internal",
+                  "label": "Flow", "detail": "Visit the store (FB campaign) — place not found, pincode asked"}]
+        await _send(conv_id, channel, STORE_VISIT_REASK, 100, trace,
+                    note="“Visit the store”: couldn't place their answer — asked for a pincode.")
+        return {"handled": "store_visit_reask"}
     if not found:
         return None
-    msg = store_answer.reply(found, reply_language({"language": _reply_language(new_texts, earlier)}),
-                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
-    names = ", ".join(s.get("card_name") or "" for s in found["stores"])
+    msg = store_answer.reply(found, lang, visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
+    names = ", ".join(st.get("card_name") or "" for st in found["stores"])
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
-              "label": "Flow", "detail": "Visit the store (FB campaign) — store address sent"},
+              "label": "Flow", "detail": "Visit the store (FB campaign) — COCO store address sent"},
              {"type": "decision", "source": "rule", "visibility": "internal",
               "label": "Store found", "detail": f"{found['how']}: {names}"}]
     await _send(conv_id, channel, msg, 100, trace,
-                note=f"“Visit the store”: store address sent ({found['how']}: {names}).")
+                note=f"“Visit the store”: COCO store address sent ({found['how']}: {names}).")
     print(f"[agent] conv {conv_id}: store visit ({found['how']}) → {names}")
     return {"handled": "store_visit_reply", "how": found["how"], "stores": names}
 
@@ -6213,7 +6272,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
     # code, before the scope gate (a bare pincode must never be left as unclear).
     if surface != "comment" and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED \
             and campaign_buttons.store_visit_pending(ca, datetime.now(timezone.utc).timestamp()):
-        visit = await _store_visit_reply(conv_id, channel, vertical, all_messages)
+        visit = await _store_visit_reply(conv_id, channel, vertical, all_messages, ca)
         if visit:
             if latest_msg_id is not None:
                 _last_handled_msgid[conv_id] = latest_msg_id
