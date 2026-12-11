@@ -82,6 +82,9 @@ _STORES = [
     {"id": "coco-doors", "name": "Doors Lucknow", "card_name": "Doors - Lucknow", "city": "Lucknow",
      "primary_vertical": "doors", "verticals": ["doors", "furniture"], "store_type": "coco",
      "lat": 26.85, "lon": 80.95},
+    {"id": "coco-pune-doors", "name": "Doors Baner", "card_name": "Doors - Pune - Baner", "city": "Pune",
+     "primary_vertical": "doors", "verticals": ["doors"], "store_type": "coco",
+     "lat": 18.561, "lon": 73.781},
 ]
 
 
@@ -96,17 +99,21 @@ def _stub_stores(monkeypatch):
     monkeypatch.setattr(store_answer, "_area_pincode_llm", no_llm)
 
 
-def test_store_visit_sends_only_coco_furniture_stores(monkeypatch):
+def test_store_visit_sends_coco_stores_of_any_vertical(monkeypatch):
     _stub_stores(monkeypatch)
+    import pincode_resolver
+    monkeypatch.setattr(pincode_resolver, "is_approximate", lambda pin: False)
     run = lambda t: asyncio.run(social_agent.store_visit_find(t))
     got = run("221105")                       # nearest is FOFO → nearest COCO, however far
     assert [st["id"] for st in got["stores"]] == ["coco-patna"] and got["how"] == "pincode"
-    assert run("my pincode is 411 045")["stores"][0]["id"] == "coco-pune"
+    assert [st["id"] for st in run("my pincode is 411 045")["stores"]] == ["coco-pune", "coco-pune-doors"]
     assert run("Varanasi")["stores"][0]["id"] == "coco-patna"     # FOFO-only city
-    assert run("Pune")["stores"][0]["id"] == "coco-pune"
+    assert run("Lucknow")["stores"][0]["id"] == "coco-doors"      # a COCO Doors store counts
     assert run("blah blah") is None
-    assert store_locator.coco_stores("furniture") and all(
-        st["id"] != "coco-doors" for st in store_locator.coco_stores("furniture"))
+    monkeypatch.setattr(store_locator, "_tagged_store_ids", lambda pin: {"fofo-near"} if pin == "221999" else set())
+    assert run("221999")["stores"][0]["id"] == "coco-patna"     # unmapped pincode, placed by the sheet
+    assert {st["id"] for st in store_locator.coco_stores()} == {
+        "coco-patna", "coco-pune", "coco-doors", "coco-pune-doors"}
 
 
 def test_store_visit_reply_sends_card_reasks_once_then_ai(monkeypatch):
@@ -135,5 +142,7 @@ def test_store_visit_reply_sends_card_reasks_once_then_ai(monkeypatch):
     assert reply({})["handled"] == "store_visit_reask" and sent[-1] == social_agent.STORE_VISIT_REASK
     assert attrs[-1] == {"store_visit_reasked": True}
     assert reply({"store_visit_reasked": True}) is None             # second miss → the AI
+    msgs[1]["content"] = "400999"                                   # a pincode we can't place → area asked
+    assert reply({})["handled"] == "store_visit_reask" and sent[-1] == social_agent.STORE_VISIT_REASK_AREA
     msgs[1]["content"] = "what is the price of a sofa?"
-    assert reply({}) is None and len(sent) == 2
+    assert reply({}) is None and len(sent) == 3
