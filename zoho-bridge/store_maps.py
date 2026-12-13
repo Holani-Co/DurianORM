@@ -60,7 +60,8 @@ def _listing(loc: dict) -> dict | None:
         return None
     addr = loc.get("storefrontAddress") or {}
     return {"title": title, "vertical": vert, "pincode": str(addr.get("postalCode") or "").strip(),
-            "words": sorted(_words(f"{title} {addr.get('locality') or ''}")), "link": link}
+            "words": sorted(_words(f"{title} {addr.get('locality') or ''}")), "link": link,
+            "review": md.get("newReviewUri") or ""}
 
 
 async def refresh() -> list:
@@ -105,6 +106,16 @@ def link_for(store: dict) -> str:
     unambiguously (the registry link is then kept)."""
     if not config.STORE_MAPS_FROM_GBP:
         return ""
+    return _matched(store, "link")
+
+
+def review_link_for(store: dict) -> str:
+    """The "write a Google review" link of this store's own GBP listing, or ""
+    when none matches unambiguously (ISS-907: the walk-in review request)."""
+    return _matched(store, "review")
+
+
+def _matched(store: dict, key: str) -> str:
     vert = store.get("primary_vertical") or ""
     same = [x for x in _load() if x["vertical"] == vert]
     if not same:
@@ -120,7 +131,7 @@ def link_for(store: dict) -> str:
     if len(pool) > 1:            # several at that pincode → the one naming the place
         best = max(len(set(x["words"]) & words) for x in pool)
         pool = [x for x in pool if len(set(x["words"]) & words) == best]
-    links = {x["link"] for x in pool}
+    links = {x.get(key) or "" for x in pool}
     return links.pop() if len(links) == 1 else ""
 
 

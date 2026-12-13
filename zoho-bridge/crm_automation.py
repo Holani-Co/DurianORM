@@ -43,6 +43,7 @@ import config_store
 import owner_sync
 import product_catalog
 import store_locator
+import store_maps
 import zoho_crm
 
 _DB_PATH = os.environ.get(
@@ -68,6 +69,7 @@ SOURCES = {
     "product_line": "Product line in words (furniture, doors, home interiors …)",
     "product_or_line": "The product they enquired about (e.g. Jacklin King Bed), else the product line",
     "reference": "Reference number (the deal number; a lead's mobile number)",
+    "store_review_link": "Google review link of the deal owner's store (its own Google listing)",
 }
 
 _WS_STAGE_QUALIFIED = "Qualified Deal (Please Select This )"
@@ -248,6 +250,17 @@ def _fb_campaign_rules():
 
 
 FB_CAMPAIGN_RULES = _fb_campaign_rules()
+
+# ISS-907: a furniture deal that reaches Walkin (the customer visited the store)
+# gets the Google review request from the furniture number, with the review
+# link of the store that owns the deal. A deal whose owner is no store's is
+# skipped (no link to send). Once per number a month.
+WALKIN_REVIEW_RULES = [
+    _rule("furniture_walkin_review", "furniture", "Furniture · Walkin → Google review request",
+          "Walkin", "durian_store_review",
+          [{"source": "store_review_link", "fallback": ""}],
+          language="en", still_in_stage=False, once_per_phone_days=30),
+]
 # Furniture rules of the first draft (fur_crm_* templates that were never
 # created): replaced by the nurture rules while still switched off.
 _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
@@ -272,7 +285,7 @@ DEFAULT_DOC = {
               "durian_ws_closed_lost", _WS_VARS_NAME),
         _rule("ws_closed_won", "fhc", "Workspaces · Closed Won", "Closed Won",
               "durian_ws_closed_won", _WS_VARS_NAME),
-    ] + FURNITURE_RULES + ENQUIRY_RULES + FB_CAMPAIGN_RULES,
+    ] + FURNITURE_RULES + ENQUIRY_RULES + FB_CAMPAIGN_RULES + WALKIN_REVIEW_RULES,
 }
 
 
@@ -283,7 +296,7 @@ def with_lines(doc: dict) -> dict:
     from before the lead nurture gains the Doors / Franchise lines and the
     nurture rules (switched off), replacing the never-used fur_* rules."""
     if doc.get("lines"):
-        return _with_fb_campaign(_with_enquiry(_with_nurture(doc)))
+        return _with_walkin_review(_with_fb_campaign(_with_enquiry(_with_nurture(doc))))
     out = json.loads(json.dumps(doc))
     out["lines"] = json.loads(json.dumps(DEFAULT_LINES))
     out["lines"][0]["inbox_id"] = int(doc.get("inbox_id") or 25)
@@ -291,7 +304,7 @@ def with_lines(doc: dict) -> dict:
     for rule in out.get("rules") or []:
         rule.setdefault("line", "fhc")
     out["rules"] = (out.get("rules") or []) + json.loads(json.dumps(FURNITURE_RULES))
-    return _with_fb_campaign(_with_enquiry(out))
+    return _with_walkin_review(_with_fb_campaign(_with_enquiry(out)))
 
 
 def _with_nurture(doc: dict) -> dict:
@@ -333,6 +346,16 @@ def _with_fb_campaign(doc: dict) -> dict:
     out["lines"] += [json.loads(json.dumps(ln)) for ln in FB_CAMPAIGN_LINES
                      if ln["id"] not in have_lines]
     out["rules"] += [json.loads(json.dumps(r)) for r in FB_CAMPAIGN_RULES if r["id"] not in ids]
+    return out
+
+
+def _with_walkin_review(doc: dict) -> dict:
+    """A document from before ISS-907 gains the Walkin review rule, switched off."""
+    ids = {r.get("id") for r in doc.get("rules") or []}
+    if all(r["id"] in ids for r in WALKIN_REVIEW_RULES):
+        return doc
+    out = json.loads(json.dumps(doc))
+    out["rules"] += [json.loads(json.dumps(r)) for r in WALKIN_REVIEW_RULES if r["id"] not in ids]
     return out
 
 
@@ -643,12 +666,23 @@ def resolve_variable(var: dict, deal: dict, team: list) -> str:
         "product_or_line": (enquired_product(deal) or product_line(deal))
         if src == "product_or_line" else "",
         "reference": _reference(deal) if src == "reference" else "",
+        "store_review_link": store_review_link(deal) if src == "store_review_link" else "",
     }.get(src)
     if value is None and src.startswith("field:"):
         value = _value(deal, src[6:].strip())
     if value is None and src.startswith("text:"):
         value = src[5:]
     return (value or "").strip() or str(var.get("fallback") or "").strip()
+
+
+def store_review_link(deal: dict) -> str:
+    """The "write a review" link of the Google listing of the store that owns the
+    deal (Settings → Stores CRM owner), or "" when the owner is no store's."""
+    owner = deal.get("Owner") or {}
+    if not isinstance(owner, dict):
+        return ""
+    store = store_locator.store_for_owner(owner.get("id"), owner.get("name") or "")
+    return store_maps.review_link_for(store) if store else ""
 
 
 def _reference(record: dict) -> str:
@@ -788,9 +822,12 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         return {"status": "failed", "phone": phone,
                 "detail": f"template has {info['var_count']} variables, rule fills {len(values)}"
                           " — open the rule in Settings and publish it again"}
-    if any(not v for v in values):
+    empty = [v.get("source") for v, val in zip(rule.get("variables") or [], values) if not val]
+    if empty:
         return {"status": "skipped", "phone": phone,
-                "detail": "a variable has no value and no fallback"}
+                "detail": "the deal owner isn't linked to a store with a Google listing "
+                          "(Settings → Stores), so there is no review link"
+                if "store_review_link" in empty else "a variable has no value and no fallback"}
     processed = {"body": {str(i + 1): v for i, v in enumerate(values)}}
     if info["header_format"] in ("IMAGE", "VIDEO", "DOCUMENT"):
         url = str(rule.get("header_media_url") or "").strip()
