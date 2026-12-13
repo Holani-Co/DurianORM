@@ -4320,7 +4320,7 @@ def test_auto_refuses_mismatched_or_unready_templates(monkeypatch):
 def test_auto_validate_and_defaults():
     import crm_automation as ca
     v = ca.validate(ca.DEFAULT_DOC)
-    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 22
+    assert v["ok"] and len(ca.DEFAULT_DOC["rules"]) == 23
     assert not any(r["enabled"] for r in ca.DEFAULT_DOC["rules"])   # off until filters are set
     bad = {"inbox_id": 25, "rules": [_rule(stage=""), _rule(delay=9999)],
            "team": [{"owner": "X", "phone": "12"}]}
