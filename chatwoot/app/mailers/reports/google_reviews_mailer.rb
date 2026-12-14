@@ -16,6 +16,18 @@ class Reports::GoogleReviewsMailer < ApplicationMailer
     )
   end
 
+  # Month to date (1st → yesterday) in the monthly sheet layout, every morning.
+  def daily_report(account, recipients, since, till)
+    return unless smtp_config_set_or_development?
+
+    @account_name = account.name
+    @period = "#{since.day}–#{till.day} #{till.strftime('%B %Y')}"
+    csv = Reports::GoogleReviewsCsv.new(account: account, since: since, till: till, layout: :month).generate
+    attachments["google-reviews-report-#{since}_to_#{till}.csv"] = { mime_type: 'text/csv', content: csv }
+
+    send_mail_with_liquid(to: recipients, subject: "Google Reviews daily report - #{@period}")
+  end
+
   private
 
   def liquid_locals
