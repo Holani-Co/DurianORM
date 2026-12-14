@@ -26,7 +26,14 @@
 #
 # Delivery: when the customer wrote in the conversation in the last 24 hours, a
 # rule goes as a plain chat message instead of its template — free, and not
-# held back by Meta's per-person marketing limit (error 131049).
+# held back by Meta's per-person marketing limit (error 131049). A message
+# WhatsApp turns away with a temporary error (131000 "Something went wrong" …)
+# is sent once more about ten minutes later (check_deliveries).
+#
+# Stage changes reach ORM two ways: the Zoho webhook (only for the stages its
+# workflow names — on Durian's CRM, Qualified Deal) and ORM's own stage check
+# (poll_stage_changes), which reads each changed deal's Stage History — so a
+# rule for any stage (Walkin, Interested …) runs without a Zoho change.
 
 import asyncio
 import json
@@ -391,30 +398,65 @@ def init() -> None:
         cols = {r[1] for r in c.execute("PRAGMA table_info(runs)").fetchall()}
         if "snapshot" not in cols:      # the lead as it was, for a delayed send
             c.execute("ALTER TABLE runs ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''")
+        if "message_id" not in cols:    # the Chatwoot message, to check it was delivered
+            c.execute("ALTER TABLE runs ADD COLUMN message_id INTEGER")
+        if "checked" not in cols:       # 1 = delivery looked at (and resent once if needed)
+            c.execute("ALTER TABLE runs ADD COLUMN checked INTEGER NOT NULL DEFAULT 0")
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# A record seen before its mobile number was typed in (D-571148: the number
+# went in 2 seconds after ORM looked) is not done with — the next look tries again.
+NO_MOBILE = "the deal has no valid mobile number"
+
+
 def _claim(deal_id: str, rule_id: str, stage: str, status: str, due_at: str,
            snapshot: str = "") -> bool:
-    """Atomically take (record, rule). False = already sent / scheduled before."""
+    """Atomically take (record, rule). False = already sent / scheduled before.
+    A run skipped only for a missing mobile number can be taken again."""
     now = _now().isoformat()
     with _lock, _conn() as c:
         cur = c.execute(
             "INSERT OR IGNORE INTO runs (deal_id, rule_id, stage, status, due_at, "
             "created_at, updated_at, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (deal_id, rule_id, stage, status, due_at, now, now, snapshot))
+        if cur.rowcount == 1:
+            return True
+        cur = c.execute(
+            "UPDATE runs SET stage = ?, status = ?, due_at = ?, snapshot = ?, detail = '', "
+            "phone = '', conv_id = NULL, message_id = NULL, checked = 0, updated_at = ? "
+            "WHERE deal_id = ? AND rule_id = ? AND status = 'skipped' AND detail = ?",
+            (stage, status, due_at, snapshot, now, deal_id, rule_id, NO_MOBILE))
         return cur.rowcount == 1
 
 
+def _retryable(deal_id: str, rule_id: str) -> bool:
+    """(record, rule) was skipped only because the mobile number was missing."""
+    with _lock, _conn() as c:
+        row = c.execute("SELECT status, detail FROM runs WHERE deal_id = ? AND rule_id = ?",
+                        (deal_id, rule_id)).fetchone()
+    return bool(row) and row["status"] == "skipped" and row["detail"] == NO_MOBILE
+
+
+def _open(deal_id: str, rule_id: str) -> bool:
+    """(record, rule) has not run yet — or may run again (see NO_MOBILE)."""
+    with _lock, _conn() as c:
+        row = c.execute("SELECT status, detail FROM runs WHERE deal_id = ? AND rule_id = ?",
+                        (deal_id, rule_id)).fetchone()
+    return row is None or (row["status"] == "skipped" and row["detail"] == NO_MOBILE)
+
+
 def _finish(deal_id: str, rule_id: str, status: str, detail: str = "",
-            phone: str = "", conv_id=None) -> None:
+            phone: str = "", conv_id=None, message_id=None) -> None:
     with _lock, _conn() as c:
         c.execute("UPDATE runs SET status = ?, detail = ?, phone = ?, conv_id = ?, "
-                  "updated_at = ? WHERE deal_id = ? AND rule_id = ?",
-                  (status, detail[:500], phone, conv_id, _now().isoformat(), deal_id, rule_id))
+                  "message_id = COALESCE(?, message_id), updated_at = ? "
+                  "WHERE deal_id = ? AND rule_id = ?",
+                  (status, detail[:500], phone, conv_id, message_id, _now().isoformat(),
+                   deal_id, rule_id))
 
 
 def recent_runs(limit: int = 100) -> list[dict]:
@@ -803,7 +845,7 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
     inbox_id = int((line_of(doc, rule) or {}).get("inbox_id") or 0)
     phone = re.sub(r"\D", "", to_phone) if to_phone else customer_phone(deal)
     if not phone:
-        return {"status": "skipped", "detail": "the deal has no valid mobile number", "phone": ""}
+        return {"status": "skipped", "detail": NO_MOBILE, "phone": ""}
     if not test and _sent_to_phone_recently(_phone_group(doc, rule), phone,
                                             int(rule.get("once_per_phone_days") or 0)):
         return {"status": "skipped", "phone": phone,
@@ -847,13 +889,14 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
                               "no automated message (ISS-849)"}
         as_chat = not test and await _chat_window_open(conv_id)
         if as_chat:
-            await chatwoot.send_outgoing_message(
+            msg = await chatwoot.send_outgoing_message(
                 conv_id, chat_text(tpl, _render(info["body"], values),
                                    (processed.get("header") or {}).get("media_url", "")))
         else:
-            await chatwoot.send_template_message(conv_id, _render(info["body"], values), {
+            msg = await chatwoot.send_template_message(conv_id, _render(info["body"], values), {
                 "name": tpl.get("name"), "language": tpl.get("language"),
                 "category": tpl.get("category"), "processed_params": processed})
+        message_id = msg.get("id") if isinstance(msg, dict) else None
         source = f" ({_value(deal, 'Lead_Source')})" if _value(deal, "Lead_Source") else ""
         if _is_lead(deal):
             where = f"new lead {deal.get('id')}{source}"
@@ -870,7 +913,7 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
                      f"{where} (rule “{rule.get('name') or rule.get('id')}”).")
     except Exception as e:
         return {"status": "failed", "phone": phone, "detail": str(e)[:300]}
-    return {"status": "sent", "phone": phone, "conv_id": conv_id,
+    return {"status": "sent", "phone": phone, "conv_id": conv_id, "message_id": message_id,
             "detail": "sent as a chat message (customer's 24-hour window was open)" if as_chat else ""}
 
 
@@ -1010,7 +1053,7 @@ async def _run_rules(doc: dict, rules: list, record: dict, key: str, stage: str,
             continue
         res = await send_rule(rule, deal, doc)
         _finish(str(deal_id), rule["id"], res["status"], res.get("detail", ""),
-                res.get("phone", ""), res.get("conv_id"))
+                res.get("phone", ""), res.get("conv_id"), res.get("message_id"))
         out.append({"rule": rule["id"], **res})
     return out
 
@@ -1047,7 +1090,7 @@ async def run_due() -> int:
         _finish(job["deal_id"], job["rule_id"], "sending")
         res = await send_rule(rule, deal, doc)
         _finish(job["deal_id"], job["rule_id"], res["status"], res.get("detail", ""),
-                res.get("phone", ""), res.get("conv_id"))
+                res.get("phone", ""), res.get("conv_id"), res.get("message_id"))
     return len(jobs)
 
 
@@ -1175,26 +1218,27 @@ def _set_cursor(module: str, at: datetime) -> None:
                   "ON CONFLICT(module) DO UPDATE SET at = excluded.at", (module, at.isoformat()))
 
 
-def _created(record: dict) -> datetime | None:
+def _created(record: dict, field: str = "Created_Time") -> datetime | None:
     try:
-        ts = datetime.fromisoformat(str(record.get("Created_Time") or ""))
+        ts = datetime.fromisoformat(str(record.get(field) or ""))
     except ValueError:
         return None
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-async def _created_between(module: str, after: datetime, until: datetime) -> list[dict]:
-    """[{id, Created_Time}] created in (after, until], oldest first."""
+async def _created_between(module: str, after: datetime, until: datetime,
+                           field: str = "Created_Time", extra: str = "") -> list[dict]:
+    """[{id, <field>}] whose `field` time is in (after, until], oldest first."""
     out, token = [], None
     for _ in range(_POLL_MAX_PAGES):
-        params = {"fields": "Created_Time", "sort_by": "Created_Time", "sort_order": "desc",
-                  "per_page": 200}
+        params = {"fields": ",".join(x for x in (field, extra) if x), "sort_by": field,
+                  "sort_order": "desc", "per_page": 200}
         if token:
             params["page_token"] = token
         r = await zoho_crm._crm_request("GET", f"/{module}", params=params)
         older = False
         for rec in r.get("data") or []:
-            ts = _created(rec)
+            ts = _created(rec, field)
             if ts is None:
                 continue
             if ts <= after:
@@ -1206,7 +1250,7 @@ async def _created_between(module: str, after: datetime, until: datetime) -> lis
         token = info.get("next_page_token")
         if older or not info.get("more_records") or not token:
             break
-    return sorted(out, key=_created)
+    return sorted(out, key=lambda rec: _created(rec, field))
 
 
 async def poll_new_records() -> int:
@@ -1232,9 +1276,165 @@ async def poll_new_records() -> int:
     return done
 
 
+# ── stage changes, found by ORM ───────────────────────────────────────────────
+#
+# Zoho's workflow calls the webhook only for the stages it names (on Durian's
+# CRM: Qualified Deal), so a rule for any other stage never heard of its deals
+# (ISS-907: two Walkin deals, no review message — the deals went Qualified →
+# Follow Up → Interested → Walkin in 40 seconds). Every
+# CRM_NEW_RECORD_POLL_SECONDS ORM lists the deals modified since it last looked,
+# reads each one's Stage History, and runs the stage rules for every stage the
+# deal ENTERED since then — what the webhook would have done for each, so a deal
+# that only had a note added (its stage unchanged for months) gets nothing. The
+# webhook still works; the once-per-deal claim means nothing goes twice. The same
+# look gives a new deal first seen without a mobile number another try.
+
+STAGE_CURSOR = "Deals:stage"
+STAGE_SETTLE = timedelta(seconds=60)
+STAGE_OVERLAP = timedelta(minutes=10)       # clock skew between Zoho and us
+_RETRY_NEW_FOR = timedelta(days=3)
+
+
+async def _stage_entries(deal_id: str) -> list[tuple[str, datetime]]:
+    """[(stage, entered at)] from the deal's Stage History, oldest first."""
+    r = await zoho_crm._crm_request("GET", f"/Deals/{deal_id}/Stage_History",
+                                    params={"fields": "Stage,Modified_Time"})
+    out = []
+    for row in (r or {}).get("data") or []:
+        at = _created(row, "Modified_Time")
+        if at and str(row.get("Stage") or "").strip():
+            out.append((str(row["Stage"]), at))
+    return sorted(out, key=lambda e: e[1])
+
+
+async def _check_deal(doc: dict, rec: dict, since: datetime, stage_rules: list,
+                      new_rules: list, new_seen: datetime | None) -> list[dict]:
+    deal_id, deal, out = str(rec["id"]), None, []
+    if stage_rules:
+        for stage, at in await _stage_entries(deal_id):
+            if at <= since:
+                continue
+            rules = [r for r in stage_rules
+                     if _norm(r.get("stage")) == _norm(stage) and _open(deal_id, r["id"])]
+            if not rules:
+                continue
+            deal = deal or await _fetch_deal(deal_id)
+            # judged as it was on entering the stage (it may have moved on since)
+            out += await _run_rules(doc, rules, {**deal, "Stage": stage}, deal_id, stage)
+    created = _created(rec)
+    if (new_rules and new_seen and created and created <= new_seen
+            and _now() - created <= _RETRY_NEW_FOR):
+        rules = [r for r in new_rules if _retryable(deal_id, r["id"])]
+        if rules:
+            deal = deal or await _fetch_deal(deal_id)
+            out += await _run_rules(doc, rules, deal, deal_id, _value(deal, "Stage") or "deal created")
+    return out
+
+
+async def poll_stage_changes() -> int:
+    """Run the stage rules for every stage a deal entered since the last look
+    (and retry new-deal rules that met no mobile number). The first look, or any
+    look while automation is off, only sets the starting point."""
+    doc = get_doc()
+    until = _now() - STAGE_SETTLE
+    after = _cursor(STAGE_CURSOR)
+    stage_rules = _active_rules(doc, "deal_stage")
+    new_rules = _active_rules(doc, "deal_created")
+    if after is None or not doc.get("enabled") or not (stage_rules or new_rules):
+        _set_cursor(STAGE_CURSOR, until)
+        return 0
+    new_seen, done = _cursor("Deals"), 0
+    for rec in await _created_between("Deals", after, until, "Modified_Time", "Created_Time"):
+        try:
+            res = await _check_deal(doc, rec, after - STAGE_OVERLAP, stage_rules, new_rules, new_seen)
+        except Exception as e:
+            print(f"[crm-automation] stage check of deal {rec.get('id')} failed: {e}")
+            continue
+        if res:
+            done += 1
+            print(f"[crm-automation] stage check deal {rec['id']}: {res}")
+    _set_cursor(STAGE_CURSOR, until)
+    return done
+
+
+# ── delivery: one more try after a temporary WhatsApp error ──────────────────
+#
+# Meta sometimes turns a message away with a passing error — 131000 "Something
+# went wrong" hit 12 of 877 enquiry-registered messages in 3 days (D-571122),
+# while the next message to the same phone went through. About ten minutes
+# after a send ORM looks at the message once; if it failed with one of these,
+# it is sent again (once). Errors that won't pass (131026 not on WhatsApp,
+# 131049 marketing limit …) are left alone.
+
+RETRY_ERRORS = ("131000", "131016", "130429")
+DELIVERY_CHECK_AFTER = timedelta(minutes=10)
+DELIVERY_CHECK_WITHIN = timedelta(hours=6)
+
+
+async def _send_error(conv_id, message_id) -> str:
+    """The WhatsApp error of a failed message, "" if it did not fail."""
+    msgs = await chatwoot.get_conversation_messages_raw(int(conv_id), max_pages=3)
+    m = next((x for x in msgs if str(x.get("id")) == str(message_id)), None)
+    if not m or str(m.get("status")) not in ("failed", "3"):
+        return ""
+    attrs = m.get("content_attributes") or {}
+    if isinstance(attrs, str):
+        try:
+            attrs = json.loads(attrs)
+        except ValueError:
+            attrs = {}
+    return str((attrs or {}).get("external_error") or "failed")
+
+
+async def check_deliveries() -> int:
+    """Send again the automated messages WhatsApp turned away with a temporary
+    error. Returns how many were sent again."""
+    now = _now()
+    with _lock, _conn() as c:
+        jobs = [dict(r) for r in c.execute(
+            "SELECT * FROM runs WHERE status = 'sent' AND checked = 0 AND message_id IS NOT NULL "
+            "AND conv_id IS NOT NULL AND updated_at <= ? AND updated_at >= ?",
+            ((now - DELIVERY_CHECK_AFTER).isoformat(),
+             (now - DELIVERY_CHECK_WITHIN).isoformat())).fetchall()]
+    if not jobs:
+        return 0
+    doc = get_doc()
+    rules = {r["id"]: r for r in doc.get("rules") or [] if r.get("id")}
+    resent = 0
+    for job in jobs:
+        with _lock, _conn() as c:
+            c.execute("UPDATE runs SET checked = 1 WHERE id = ?", (job["id"],))
+        try:
+            err = await _send_error(job["conv_id"], job["message_id"])
+        except Exception as e:
+            print(f"[crm-automation] delivery check {job['deal_id']}/{job['rule_id']}: {e}")
+            continue
+        rule = rules.get(job["rule_id"])
+        if (not any(code in err for code in RETRY_ERRORS) or not doc.get("enabled")
+                or not rule or not rule.get("enabled")):
+            continue
+        try:
+            rec = (await _lead_for_job(job) if str(job["deal_id"]).startswith(_LEAD_KEY)
+                   else await _fetch_deal(job["deal_id"]))
+        except Exception as e:
+            print(f"[crm-automation] delivery retry {job['deal_id']}: could not read it: {e}")
+            continue
+        if not _is_lead(rec) and not rule_applies(doc, rule, rec)[0]:
+            continue
+        _finish(job["deal_id"], job["rule_id"], "sending", "", job["phone"], job["conv_id"])
+        res = await send_rule(rule, rec, doc)
+        detail = (f"sent again — WhatsApp turned the first one away ({err[:80]})"
+                  if res["status"] == "sent" else res.get("detail", ""))
+        _finish(job["deal_id"], job["rule_id"], res["status"], detail,
+                res.get("phone", ""), res.get("conv_id"), res.get("message_id"))
+        resent += 1
+    return resent
+
+
 async def run_forever():
     """Every minute: send the follow-ups that are due; every
-    CRM_NEW_RECORD_POLL_SECONDS: look for new deals and leads. Boot-safe."""
+    CRM_NEW_RECORD_POLL_SECONDS: look for new deals and leads, stage changes,
+    and messages WhatsApp turned away. Boot-safe."""
     init()
     last_poll = None
     while True:
@@ -1249,4 +1449,12 @@ async def run_forever():
                 await poll_new_records()
             except Exception as e:
                 print(f"[crm-automation] new-record poll error: {e}")
+            try:
+                await poll_stage_changes()
+            except Exception as e:
+                print(f"[crm-automation] stage check error: {e}")
+            try:
+                await check_deliveries()
+            except Exception as e:
+                print(f"[crm-automation] delivery check error: {e}")
         await asyncio.sleep(max(15, config.CRM_AUTOMATION_POLL_SECONDS))
