@@ -38,6 +38,12 @@ send_monthly_google_reviews_report_job:
   class: 'Reports::SendMonthlyGoogleReviewsReportJob'
   queue: scheduled_jobs
 
+# sends this month's Google Reviews report so far (1st → yesterday) daily at 10 AM IST
+send_daily_google_reviews_report_job:
+  cron: '0 10 * * * Asia/Kolkata'
+  class: 'Reports::SendDailyGoogleReviewsReportJob'
+  queue: scheduled_jobs
+
 # sends the previous day's ORM report to management at 9 AM IST
 send_daily_orm_report_job:
   cron: '0 9 * * * Asia/Kolkata'

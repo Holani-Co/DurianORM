@@ -14,23 +14,26 @@ class Reports::GoogleReviewsCsv
   VERTICAL_NAMES = { 'fhc' => 'FHC', 'doors' => 'Doors', 'other' => 'Other' }.freeze
   LOCATION_IN_PATH = %r{locations/(\d+)}
 
-  def initialize(account:, since:, till:, inbox: nil)
+  # layout: :month forces the one-month layout for part of a month (the daily
+  # email: 1st of the month to yesterday).
+  def initialize(account:, since:, till:, inbox: nil, layout: nil)
     @account = account
     @since = since
     @till = till
     @inbox = inbox
+    @layout = layout
   end
 
   # One full calendar month (the monthly email, a month picked on the Reviews
   # page) keeps the one-month layout; any other range uses the client's
   # month-wise tracker layout (rating + total reviews at each month end).
   def generate
-    single_month? ? month_report : month_wise_report
+    single_month? || layout == :month ? month_report : month_wise_report
   end
 
   private
 
-  attr_reader :account, :since, :till, :inbox
+  attr_reader :account, :since, :till, :inbox, :layout
 
   def single_month?
     since == since.beginning_of_month && till == since.end_of_month
@@ -40,7 +43,7 @@ class Reports::GoogleReviewsCsv
     CSV.generate do |csv|
       groups.each_with_index do |(group, rows), index|
         csv << [] if index.positive?
-        csv << ["#{group} - Google Reviews Month of #{since.strftime('%B - %Y')}"]
+        csv << ["#{group} - Google Reviews Month of #{since.strftime('%B - %Y')}#{part_of_month}"]
         csv << ['Type', 'Showroom', 'Ratings', 'Reviews', 'Grand Total']
         rows.each do |stat|
           csv << [group, name_of(stat), stat.average_rating, counts[key_of(stat)], stat.total_review_count]
@@ -59,6 +62,11 @@ class Reports::GoogleReviewsCsv
       end
       notes.each { |line| csv << [line] }
     end
+  end
+
+  # " (1–13 Dec)" when the month-layout report covers only part of the month.
+  def part_of_month
+    single_month? ? '' : " (#{since.day}–#{till.day} #{till.strftime('%b')})"
   end
 
   # [[group label, [stat, ...]], ...] in report order, stores A–Z inside a group.
