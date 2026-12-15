@@ -323,6 +323,9 @@ DOC_EXTRACTION_ENABLED = _bool_early("DOC_EXTRACTION_ENABLED", "true")
 # Must be a VISION-capable model (gpt-4o-mini / gpt-4o). Defaults to the
 # shared OPENAI_MODEL, override independently if you ever split models.
 DOC_EXTRACTION_MODEL = os.environ.get("DOC_EXTRACTION_MODEL", OPENAI_MODEL)
+# Photos of bills need a stronger reader: gpt-4o-mini misread or invented the
+# invoice number even on a clear photo (ISS-930).
+DOC_EXTRACTION_IMAGE_MODEL = os.environ.get("DOC_EXTRACTION_IMAGE_MODEL", "gpt-5.6-luna")
 
 # ── Team routing (Chatwoot team IDs) ──────────────────────────────────────
 # Find IDs with: curl -H "api_access_token: $TOKEN" http://localhost:3000/api/v1/accounts/1/teams

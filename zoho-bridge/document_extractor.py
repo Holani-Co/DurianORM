@@ -70,7 +70,8 @@ DOCUMENT_RESPONSE_SCHEMA = {
         "required": [
             "is_financial_document", "document_type", "order_id",
             "invoice_number", "transaction_id", "amount", "currency",
-            "document_date", "merchant", "issue_hint", "other_details",
+            "document_date", "merchant", "customer_phone", "items",
+            "issue_hint", "other_details",
         ],
         "properties": {
             "is_financial_document": {"type": "boolean"},
@@ -89,6 +90,8 @@ DOCUMENT_RESPONSE_SCHEMA = {
             "currency":        {"type": "string"},
             "document_date":   {"type": "string"},
             "merchant":        {"type": "string"},
+            "customer_phone":  {"type": "string"},
+            "items":           {"type": "string"},
             "issue_hint":      {"type": "string"},
             "other_details": {
                 "type": "array",
@@ -122,6 +125,15 @@ Rules:
 - document_date: as written; prefer ISO YYYY-MM-DD when unambiguous. Never
   infer missing parts — a date with no year stays as written ("1 June"
   stays "1 June", NOT a guessed "2023-06-01").
+- Copy numbers and codes character by character. Durian's own invoice numbers
+  look like DIL2627ABC0123 (DIL + 4 digits + showroom letters + digits) and its
+  sale orders like SOABC-2627-0123 (give that one as order_id when the bill has
+  no other order number). A customer code (CUST-...) is NOT an order id.
+- If a value is not clearly legible, use "" — a missing value is fine, a wrong
+  one is not.
+- customer_phone: the BUYER's phone printed on the bill (Billed To / Shipped
+  To). Never the seller's, showroom's or helpline number.
+- items: the products bought, short, e.g. "BENJAMIN 3-seater leatherette sofa x1".
 - issue_hint: one short sentence describing the problem the customer
   appears to be raising, if inferable from the document or message ("" if
   none).
@@ -150,19 +162,37 @@ def _normalise(fields: dict) -> dict:
             out["amount"] = m.group(0).replace(",", "")
     currency = (out.get("currency") or "").strip().lower()
     out["currency"] = _CURRENCY_MAP.get(currency, (out.get("currency") or "").upper().strip())
+    out["invoice_number"] = fix_durian_invoice_no(out.get("invoice_number") or "")
+    phone = _MOBILE_RE.search(out.get("customer_phone") or "")
+    out["customer_phone"] = re.sub(r"\D", "", phone.group(1)) if phone else ""
     return out
+
+
+# An Indian mobile — never a toll-free line like 1800 209 3242.
+_MOBILE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)")
+
+# D + I/L look-alikes + the financial year + showroom letters + serial. Stored
+# Durian bills all follow it ("DIL2627ABC0123"), so a swapped "DLI" / "D1L" is
+# a misread of "DIL" (ISS-930).
+_DURIAN_INV_RE = re.compile(r"^D[IL1|]{2}(\d{4}[A-Z]{2,5}\d{3,7})$")
+
+
+def fix_durian_invoice_no(number: str) -> str:
+    """A Durian invoice number with its DIL prefix put right; anything else as is."""
+    m = _DURIAN_INV_RE.match(re.sub(r"\s+", "", number or "").upper())
+    return f"DIL{m.group(1)}" if m else (number or "").strip()
 
 
 # ── LLM call plumbing ─────────────────────────────────────────────────────
 async def _call_extraction(content_parts: list, source: str,
-                           lf_parent: dict = None) -> dict | None:
+                           lf_parent: dict = None, model: str = "") -> dict | None:
     """Run one strict-schema extraction call. Returns the parsed dict or
     None on any failure (callers treat None as 'nothing extracted')."""
     try:
         r = await client.chat.completions.create(
-            model=config.DOC_EXTRACTION_MODEL,
+            model=model or config.DOC_EXTRACTION_MODEL,
             temperature=0,
-            max_tokens=600,
+            max_tokens=1500,
             response_format={
                 "type": "json_schema",
                 "json_schema": DOCUMENT_RESPONSE_SCHEMA,
@@ -181,8 +211,64 @@ async def _call_extraction(content_parts: list, source: str,
         return None
 
 
+# Where the top of the page is in the photo → degrees to turn it
+# (counter-clockwise, as PIL rotates) so the text reads upright.
+_TURN = {"top": 0, "right": 90, "bottom": 180, "left": 270}
+
+
+def _turn(data: bytes, degrees: int) -> bytes:
+    """The photo turned upright as JPEG. SYNCHRONOUS — call through a thread."""
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    if degrees:
+        im = im.rotate(degrees, expand=True)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=92)
+    return buf.getvalue()
+
+
+async def _page_top(data: bytes, mime: str) -> str:
+    """Which edge of the photo the top of the page is at; "top" when unsure."""
+    b64 = base64.b64encode(data).decode()
+    try:
+        r = await client.chat.completions.create(
+            model=config.DOC_EXTRACTION_IMAGE_MODEL, temperature=0, max_tokens=200,
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text":
+                 "Is there a printed or written document in this photo, and which way is "
+                 "it turned? Find its heading / letterhead (the first line of the page) "
+                 "and say which edge of the PHOTO it is nearest to. Reply JSON only: "
+                 '{"heading_text": "<few words>", "page_top_edge": '
+                 '"top" | "right" | "bottom" | "left"}. Use "top" when the text already '
+                 "reads normally or there is no document."},
+                {"type": "image_url",
+                 "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "high"}}]}],
+            name="document-orientation")
+        edge = str(json.loads(r.choices[0].message.content).get("page_top_edge") or "top")
+        return edge if edge in _TURN else "top"
+    except Exception as e:  # noqa: BLE001 — read it as it came
+        print(f"[docs] orientation check failed: {type(e).__name__}: {e}")
+        return "top"
+
+
+async def _upright(data: bytes, mime: str) -> tuple[bytes, str]:
+    """A sideways or upside-down photo turned the right way up. Read sideways,
+    the model INVENTED an invoice number, date and amount (ISS-930)."""
+    try:
+        data = await asyncio.to_thread(_turn, data, 0)      # the phone's own EXIF turn
+        mime = "image/jpeg"
+        degrees = _TURN[await _page_top(data, mime)]
+        if degrees:
+            data = await asyncio.to_thread(_turn, data, degrees)
+    except Exception as e:  # noqa: BLE001
+        print(f"[docs] photo could not be turned: {type(e).__name__}: {e}")
+    return data, mime
+
+
 async def _extract_from_image(data: bytes, mime: str,
                               lf_parent: dict = None) -> dict | None:
+    data, mime = await _upright(data, mime)
     b64 = base64.b64encode(data).decode()
     return await _call_extraction(
         [
@@ -191,12 +277,13 @@ async def _extract_from_image(data: bytes, mime: str,
                 "type": "image_url",
                 # "high" detail — receipts/bills carry small print that the
                 # low-detail downscale destroys. This is the main cost knob:
-                # high-detail image ≈ $0.002-0.01 with gpt-4o-mini.
+                # two high-detail calls per photo (which way up, then the read).
                 "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "high"},
             },
         ],
         source="image",
         lf_parent=lf_parent,
+        model=config.DOC_EXTRACTION_IMAGE_MODEL,
     )
 
 

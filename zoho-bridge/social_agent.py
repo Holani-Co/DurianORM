@@ -3146,6 +3146,8 @@ async def _vision_verdict(url: str) -> dict | None:
             'invitation, a meme, a chain forward or an advert for something '
             'other than furniture — not the customer\'s own room, home, '
             'measurements, bill or a product>, '
+            '"is_bill": <true ONLY if it is a photo / screenshot of an invoice, '
+            'bill, receipt, order confirmation or payment>, '
             '"category": "<one of: sofa, bed, mattress, dining, chair, '
             'table, wardrobe, recliner, tv unit, decor — or \\"\\" if unsure>", '
             '"description": "<short: material, colour, style you can actually '
@@ -3481,7 +3483,18 @@ def _known_phone(ctx, phone_arg: str = "") -> str:
         if m:
             return re.sub(r"\D", "", m.group(0))[-10:]
     return str((((ctx.get("profile") or {}).get("identity") or {})
-                .get("phone") or {}).get("value") or "")
+                .get("phone") or {}).get("value") or ctx.get("bill_phone") or "")
+
+
+async def _label_complaint(conv_id) -> None:
+    """The `complaint` label, so the chat shows under Complaint at once — also
+    while we wait for their details (ISS-930). The team is assigned only at the
+    hand-over: a person auto-assigned earlier would stop the AI from reading the
+    details the customer sends next."""
+    try:
+        await chatwoot.add_label(conv_id, "complaint")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] complaint label failed for conv {conv_id}: {e}")
 
 
 @_skill(
@@ -3569,6 +3582,8 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                 missing.append("what help they need with it — what went wrong, "
                                "or what service they want")
             if missing:
+                if category == "complaint":     # a complaint from the first message
+                    await _label_complaint(ctx["conv_id"])
                 ca[_DETAILS_ASKED_ATTR] = category
                 ctx["_details_ask_turn"] = category
                 try:
@@ -3584,6 +3599,7 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                                 "— it hasn't been yet."}
     ctx["escalate"] = {"reason": reason, "category": category,
                        "details": details, "customer_message": customer_message,
+                       "phone": phone,
                        "profile_updates": list(profile_updates or [])}
     return {"escalated": True,
             "note": "handed over — the customer's message is written for you"}
@@ -6117,6 +6133,24 @@ async def _store_visit_reply(conv_id, channel, vertical, all_messages, ca) -> di
     return {"handled": "store_visit_reply", "how": found["how"], "stores": names}
 
 
+async def _read_files(conv_id, messages: list) -> dict:
+    """{message id: [what the invoice reader read]} for these messages."""
+    read: dict = {}
+    for m in messages:
+        if m.get("id") in read:
+            continue
+        docs = []
+        if document_reader_hook:
+            try:
+                docs = await asyncio.wait_for(document_reader_hook(
+                    conv_id, m.get("id"), m.get("content") or "",
+                    m.get("attachments") or []), timeout=60) or []
+            except Exception as e:  # noqa: BLE001
+                print(f"[agent] invoice read failed for conv {conv_id}: {e}")
+        read[m.get("id")] = docs
+    return read
+
+
 async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict | None, dict]:
     """Files the customer just sent — an invoice, a bill, any document — read in
     code before the AI (ISS-858, chat 18990: a PDF invoice went to the photo
@@ -6130,19 +6164,7 @@ async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict 
     pairs = chat_invoice.to_read(all_messages, ca)
     if not pairs:
         return None, {}
-    read: dict = {}
-    for m, _att in pairs:
-        if m.get("id") in read:
-            continue
-        docs = []
-        if document_reader_hook:
-            try:
-                docs = await asyncio.wait_for(document_reader_hook(
-                    conv_id, m.get("id"), m.get("content") or "",
-                    m.get("attachments") or []), timeout=60) or []
-            except Exception as e:  # noqa: BLE001
-                print(f"[agent] invoice read failed for conv {conv_id}: {e}")
-        read[m.get("id")] = docs
+    read = await _read_files(conv_id, [m for m, _att in pairs])
     ticket = chat_invoice.open_ticket(
         ca, lambda at: partnership_forward._recent(at, config.COMPLAINT_REFORWARD_DAYS))
     if not (ticket and chat_invoice.only_about_the_file(all_messages)
@@ -6237,17 +6259,34 @@ async def _handle_locked(conv, conv_id, channel, surface,
             if seen_in:
                 _seen_upto[conv_id] = seen_in
             return done
+    # We asked for the complaint's details and they sent the bill / a photo: the
+    # complaint is raised this turn, whatever the photo shows (ISS-930) — except
+    # a forwarded greeting card.
+    bill_read = any(invoice_read.values())
+    answering = (surface != "comment" and chat_invoice.answers_our_ask(all_messages, ca)
+                 and (bill_read or not await _spam_photos(all_messages)))
+    closing = answering and chat_invoice.completes_complaint(all_messages, ca)
 
     # Guardrail (conv 8457): a photo / shared post that isn't one of ours and
     # isn't a product, with no text (e.g. a customer's selfie), gets NO reply
     # and no agent flag — we answer once they write something. Decided in code
     # before the LLM so the agent can't draft a product question for a selfie.
+    # Never for a bill, or a photo sent in answer to our ask for order details.
     if (surface != "comment" and config.PRODUCT_VISION_ENABLED
-            and config.GEMINI_API_KEY):
+            and config.GEMINI_API_KEY and not (answering or bill_read)):
         urls = _silent_photo_burst(all_messages)
         if urls:
             verdicts = [await _vision_verdict(u) for u in urls]
-            if any(v is None for v in verdicts) and \
+            # A bill with no words is read and answered, never "not a product".
+            # The photo check down → the invoice reader (another service) decides.
+            is_bill = any(v and v.get("is_bill") is True for v in verdicts)
+            if is_bill or any(v is None for v in verdicts):
+                invoice_read = await _read_files(
+                    conv_id, chat_invoice.new_customer_messages(all_messages))
+                is_bill = is_bill or any(invoice_read.values())
+            if is_bill:
+                pass
+            elif any(v is None for v in verdicts) and \
                     not any(v and v.get("is_product") for v in verdicts):
                 # Photo-only and the check failed: we can't tell a product
                 # from a festival card, so say nothing yet and flag nobody
@@ -6262,7 +6301,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
                 except Exception:
                     pass
                 return {"handled": "photo_unchecked_silent"}
-            if all(v is not None and not v.get("is_product") for v in verdicts):
+            elif all(v is not None and not v.get("is_product") for v in verdicts):
                 if latest_msg_id is not None:
                     _last_handled_msgid[conv_id] = latest_msg_id
                 # Forwarded greeting / festival images: resolve, not just note
@@ -6332,7 +6371,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
                              and _unclear_ask_pending(ca, recent,
                                                       datetime.now(timezone.utc).timestamp()))
             why = _out_of_scope_reason(understood, raw, recent, surface, unclear_asked)
-            if why:
+            if why and not closing:
                 if latest_msg_id is not None:
                     _last_handled_msgid[conv_id] = latest_msg_id
                 await _leave_unanswered(conv, conv_id, understood, why)
@@ -6351,7 +6390,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
                         print(f"[agent] unclear stamp failed for conv {conv_id}: {e}")
 
     # ── Store questions: answered in code, before the AI (ISS-784) ──────────
-    if surface != "comment" and config.STORE_FAST_PATH_ENABLED \
+    if surface != "comment" and not closing and config.STORE_FAST_PATH_ENABLED \
             and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED:
         fast = await _store_fast_path(conv_id, channel, vertical, all_messages, understood)
         if fast:
@@ -6520,10 +6559,14 @@ async def _handle_locked(conv, conv_id, channel, surface,
     user = (f"── CONVERSATION (IST timestamps) ──\n{transcript}{viz_pass}{codes_block}\n\n"
             f"── REPLY NOW TO ──\n{reply_to}")
 
+    # Every bill read in this chat — this turn's first.
+    bills = [d for ds in invoice_read.values() for d in ds]
+    bills += [d for d in ca.get("extracted_documents") or [] if d not in bills]
     ctx = {"conv": conv, "conv_id": conv_id, "profile": prof,
            "vertical": vertical, "channel": channel, "surface": surface, "escalate": None,
            "all_messages": all_messages, "incoming_all": incoming_texts,
-           "latest_msg_id": latest_msg_id, "latest_message": latest_message}
+           "latest_msg_id": latest_msg_id, "latest_message": latest_message,
+           "bill_phone": chat_invoice.customer_phone(bills)}
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
               "label": "Flow",
               "detail": f"Agent mode ({surface or 'dm'}) on {channel} — "
@@ -6534,7 +6577,19 @@ async def _handle_locked(conv, conv_id, channel, surface,
     tool_results: list[dict] = []     # this turn's evidence for the profile gate
     input_items = [{"role": "system", "content": system},
                    {"role": "user", "content": user}]
-    for _step in range(config.SOCIAL_AGENT_MAX_STEPS):
+    if closing:
+        details = chat_invoice.complaint_details(
+            all_messages, [d for ds in invoice_read.values() for d in ds])
+        ctx["escalate"] = {"category": "complaint", "details": details,
+                           "reason": "complaint — the customer sent the details we asked for"}
+        if not understood:      # a photo has no language: use the chat's
+            new_texts, earlier, _ = _gate_split(all_messages)
+            understood = {"language": _reply_language(new_texts, earlier)}
+        trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                      "label": "Complaint details received",
+                      "detail": "File / photo sent after we asked for the details — "
+                                "handed over in code (ISS-930)"})
+    for _step in range(0 if closing else config.SOCIAL_AGENT_MAX_STEPS):
         # 4000 not 2000: thinking models (DeepSeek default mode) spend their
         # reasoning from this same budget — too tight and the turn ends with
         # thoughts but no reply.
@@ -6744,7 +6799,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
                 fwd = await partnership_forward.run(
                     conv_id, conv, fwd_cat, channel,
                     details=" · ".join(x for x in (esc.get("details"),
-                                                   _known_phone(ctx)) if x))
+                                                   _known_phone(ctx, esc.get("phone"))) if x))
             except Exception as e:  # noqa: BLE001
                 print(f"[agent] {category} forward failed for conv {conv_id}: {e}")
             if fwd.get("forwarded"):
@@ -6760,9 +6815,19 @@ async def _handle_locked(conv, conv_id, channel, surface,
         if category == "complaint" and surface != "comment" and complaint_ticket_hook:
             try:
                 tk = await complaint_ticket_hook(
-                    conv_id, conv, esc.get("details") or "", _known_phone(ctx)) or {}
+                    conv_id, conv, esc.get("details") or "",
+                    _known_phone(ctx, esc.get("phone"))) or {}
             except Exception as e:  # noqa: BLE001
                 print(f"[agent] complaint ticket failed for conv {conv_id}: {e}")
+            # Their bill and damage photos go on the new ticket itself.
+            files, from_msgs = chat_invoice.ticket_files(all_messages)
+            if files and complaint_files_hook and (tk.get("ticket") or {}).get("id"):
+                try:
+                    await complaint_files_hook(
+                        tk["ticket"], conv_id,
+                        [d for d in bills if str(d.get("message_id")) in from_msgs], files)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[agent] complaint file add failed for conv {conv_id}: {e}")
             if tk.get("number") or tk.get("paused"):
                 trace.append({"type": "decision", "source": "rule", "visibility": "internal",
                               "label": "Zoho ticket",
@@ -6804,6 +6869,10 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                         esc.get("customer_message") or ""), lang)
         if line and tk.get("number"):
             line = f"{line}{_complaint_ref(tk['number'], lang)}"
+        if category == "complaint" and surface != "comment":
+            await _label_complaint(conv_id)
+            if line and not _known_phone(ctx, esc.get("phone")):
+                line = f"{line}{_PHONE_STILL_NEEDED.get(lang, _PHONE_STILL_NEEDED['english'])}"
         msg = mask_stored_phone(scrub(line, surface), phone_val or "", typed)
         # A comment never goes silent (convs 9996 / 10009 / 10011): a missing or
         # unsafe handoff line becomes the standard DM invite.
@@ -7398,6 +7467,14 @@ def localize_line(line: str, lang: str) -> str:
     if not pair or lang not in ("hinglish", "hindi"):
         return line
     return pair[0] if lang == "hinglish" else pair[1]
+
+
+# Handed over without a number to call them on (asked once, not given).
+_PHONE_STILL_NEEDED = {
+    "english": " Please also share your contact number so they can call you.",
+    "hinglish": " Kripya apna contact number bhi share karein taaki woh aapko call kar sakein.",
+    "hindi": " कृपया अपना संपर्क नंबर भी साझा करें ताकि वे आपको कॉल कर सकें।",
+}
 
 
 def _complaint_ref(number, lang: str) -> str:
