@@ -60,10 +60,19 @@ def new_customer_messages(messages: list) -> list:
     return list(reversed(out))
 
 
+def details_asked(ca: dict) -> str:
+    """"complaint" / "order_status" when we asked for their order details and are
+    waiting for the answer — the next photo is very likely the bill."""
+    asked = (ca or {}).get("handoff_details_asked") or ""
+    return asked if asked in ("complaint", "order_status") else ""
+
+
 def complaint_context(ca: dict) -> bool:
-    """A complaint / after-sales matter is open in this chat."""
+    """A complaint / after-sales matter is open in this chat — raised already, or
+    we just asked for its details (ISS-930, ISS-263: the bill sent in answer went
+    to the product-photo check and got "doesn't show a product", no reply)."""
     ca = ca or {}
-    return bool(ca.get("zoho_tickets") or ca.get("after_sales")
+    return bool(ca.get("zoho_tickets") or ca.get("after_sales") or details_asked(ca)
                 or ca.get("pending_complaint_details")
                 or ca.get("partnership_forwarded") == "complaint")
 
@@ -79,6 +88,71 @@ def to_read(messages: list, ca: dict) -> list:
             if a.get("data_url") and (is_document(a) or (photos_too and is_image(a)))]
 
 
+_ASK_OPEN_DAYS = 7      # later than this, a photo is not the answer to our ask
+
+
+def answers_our_ask(messages: list, ca: dict) -> bool:
+    """We asked for complaint / order details and they answered with a file or
+    photo, within a week of our last message."""
+    new = new_customer_messages(messages)
+    if not details_asked(ca) or not any(is_document(a) or is_image(a) for m in new
+                                        for a in (m.get("attachments") or [])):
+        return False
+    first = new[0]
+    before = [m for m in messages[:messages.index(first)] if not m.get("private")
+              and m.get("message_type") in (1, "outgoing")]
+    asked, got = _epoch(before[-1]) if before else 0, _epoch(first)
+    return not (asked and got) or got - asked <= _ASK_OPEN_DAYS * 86400
+
+
+def completes_complaint(messages: list, ca: dict) -> bool:
+    """…and it was the complaint's details, sent with at most a short caption:
+    the hand-over happens now, in code."""
+    return (details_asked(ca) == "complaint" and only_about_the_file(messages)
+            and answers_our_ask(messages, ca))
+
+
+_GREETING_ONLY = 4      # a text shorter than this many words says no problem
+
+
+def complaint_details(messages: list, docs: list) -> str:
+    """What the customer wrote about the problem, plus what their bill says."""
+    said = []
+    for m in messages or []:
+        text = " ".join(str(m.get("content") or "").split())
+        if m.get("message_type") in (0, "incoming") and not m.get("private") \
+                and len(text.split()) >= _GREETING_ONLY and text not in said:
+            said.append(text)
+    parts = [t[:700] for t in said[-3:]] + [facts(d) for d in docs or []]
+    return " · ".join(parts) or "The customer sent a photo / file — see the chat."
+
+
+def customer_phone(docs: list) -> str:
+    """The buyer's own number printed on a bill they sent ("" when none)."""
+    return next((str(d["customer_phone"]) for d in docs or [] if d.get("customer_phone")), "")
+
+
+def ticket_files(messages: list) -> tuple[list, set]:
+    """(the photos and files of the customer's last few messages, the ids of
+    those messages) — the damage photos and bill that belong on a complaint
+    ticket raised now. Newest 5 files, from the three days before the latest
+    message (chats live for months)."""
+    mine = [m for m in messages or [] if m.get("message_type") in (0, "incoming")
+            and not m.get("private")][-10:]
+    newest = max((_epoch(m) for m in mine), default=0)
+    found = [(m.get("id"), a) for m in mine if newest - _epoch(m) <= 3 * 86400
+             for a in (m.get("attachments") or [])
+             if a.get("data_url") and (is_document(a) or is_image(a))][-5:]
+    return [a for _id, a in found], {str(i) for i, _a in found}
+
+
+def _epoch(m: dict) -> float:
+    try:
+        return float(m.get("created_at") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def facts(doc: dict) -> str:
     """One line of what was read: 'invoice no X, dated Y, ₹Z, items'."""
     kind = (doc.get("document_type") or "document").replace("_", " ")
@@ -92,6 +166,10 @@ def facts(doc: dict) -> str:
         bits.append(f"{doc.get('currency') or ''} {doc['amount']}".strip())
     if doc.get("merchant"):
         bits.append(f"from {doc['merchant']}")
+    if doc.get("items"):
+        bits.append(f"items: {str(doc['items'])[:200]}")
+    if doc.get("customer_phone"):
+        bits.append(f"customer's phone on it {doc['customer_phone']}")
     extra = [f"{d.get('label')}: {d.get('value')}" for d in (doc.get("other_details") or [])[:3]
              if isinstance(d, dict) and d.get("label") and d.get("value")]
     if extra:
@@ -138,7 +216,8 @@ def agent_marker(read: list) -> str:
     """What the agent is told about a file the customer sent."""
     if read:
         return ("[customer sent " + "; ".join(facts(d) for d in read) + " — use these "
-                "details; do not ask for them again]")
+                "details; do not ask for them again. If they have not said what they "
+                "need, thank them and ask how you can help with this purchase]")
     return ("[customer sent a file (invoice / bill / document). NEVER say you cannot "
             "read, open or check it. If a complaint is already raised, say it is with "
             "the complaint team. If you need its invoice or order number, ask them to "
