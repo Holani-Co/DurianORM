@@ -42,6 +42,7 @@ import product_catalog
 import product_images
 import retail_showrooms as retail
 import review_reply
+import room_preview
 import snapmint
 import social_store_templates
 import store_link_followup
@@ -2631,6 +2632,19 @@ def _viz_used_today(prof: dict) -> int:
                if str(t).startswith(today))
 
 
+def _viz_product_discussed(ctx, family: str) -> bool:
+    """This product came up in the chat (named by the customer, or shown by us
+    in an earlier reply), is an interest on their profile, or is what a product
+    photo of theirs was matched to."""
+    msgs = ctx.get("all_messages") or []
+    known = [str(e.get("what") or "") for e in (ctx.get("profile") or {}).get("events") or []
+             if e.get("kind") in ("interest", "shared_post")]
+    known += [str((_MATCH_CACHE.get((a or {}).get("data_url")) or {}).get("title") or "")
+              for m in msgs if _is_customer_msg(m) for a in m.get("attachments") or []]
+    return room_preview.was_discussed(
+        family, msgs, " ".join(known + [str(ctx.get("latest_message") or "")]))
+
+
 def _viz_mark_used(prof: dict) -> None:
     ops = prof.setdefault("ops", {})
     ops.setdefault("visualized_at", []).append(profile_mod._iso(profile_mod.now()))
@@ -2651,7 +2665,9 @@ def _viz_mark_used(prof: dict) -> None:
     "the customer named or previously discussed one, and `placement` when "
     "they said where it should go. Denials return `denied` with what to do: "
     "need_enquiry → collect their details via the normal flow first; "
-    "need_photo → ask for a photo of their space; need_variant / "
+    "need_photo → ask for a photo of their space; wrong_product → `family` "
+    "must be the product the customer is discussing, never one picked from "
+    "what stands in their room photo; need_variant / "
     "need_placement → ask exactly the ONE question in the note, then call "
     "again with their answer (never more than these two questions in total); "
     "daily_cap → tell them our sales team will prepare more mock-ups and "
@@ -2670,8 +2686,8 @@ def _viz_mark_used(prof: dict) -> None:
                                   "sofa', 'by the window'. NEVER generic "
                                   "phrases like 'in my room'"}},
     {"sent": "bool",
-     "denied": "one of need_enquiry|need_photo|need_variant|need_placement|"
-               "daily_cap|unavailable",
+     "denied": "one of need_enquiry|need_photo|wrong_product|need_variant|"
+               "need_placement|daily_cap|unavailable",
      "note": "what to do next"},
     ({"family": "VERONICA", "variant": "canary yellow",
       "placement": "replace the current sofa"}, {"sent": True}),
@@ -2703,10 +2719,24 @@ async def _sk_visualize_in_room(ctx, family: str = "", variant: str = "",
          for m in reversed(ctx.get("all_messages") or [])
          if m.get("message_type") in (0, "incoming") and m.get("attachments")),
         None)
+    room = ctx.get("room") or {}
+    room_photo = room.get("url") or room_photo
     if not room_photo:
         return {"sent": False, "denied": "need_photo",
                 "note": "ask them to send a photo of their space"}
     fam = (family or "").strip().upper()
+    if not _viz_product_discussed(ctx, fam):
+        # ISS-655: the Fairmont sofa was being discussed, and the preview showed
+        # a chair picked from what happened to stand in the room photo.
+        names = room.get("products") or room_preview.in_play(ctx.get("all_messages"))
+        print(f"[agent] conv {conv_id}: preview of {fam or '(none)'} refused — "
+              f"not discussed in the chat (discussed: {', '.join(names) or 'nothing'})")
+        return {"sent": False, "denied": "wrong_product",
+                "note": (f"{family or 'that product'} was never discussed with this customer. "
+                         + (f"They were discussing: {', '.join(names)} — call again with "
+                            "that one (ask which, if it is not clear)." if names else
+                            "Do not pick a product for them: ask which Durian product "
+                            "they would like to see in their space."))}
     all_vars = product_images.variants(fam, limit=8)
     if not all_vars:
         return {"sent": False, "denied": "unavailable",
@@ -3146,6 +3176,9 @@ async def _vision_verdict(url: str) -> dict | None:
             'invitation, a meme, a chain forward or an advert for something '
             'other than furniture — not the customer\'s own room, home, '
             'measurements, bill or a product>, '
+            '"is_room": <true if it is the customer\'s own photo of a room or space '
+            '(furnished or empty), false if it is a product picture, a screenshot '
+            'or a close-up of one item>, '
             '"is_bill": <true ONLY if it is a photo / screenshot of an invoice, '
             'bill, receipt, order confirmation or payment>, '
             '"category": "<one of: sofa, bed, mattress, dining, chair, '
@@ -3216,6 +3249,9 @@ async def _sk_look_at_photo(ctx, **_) -> dict:
     if not config.PRODUCT_VISION_ENABLED or not config.GEMINI_API_KEY:
         return _escalate
     url = _latest_photo_url(ctx)
+    if url and url == (ctx.get("room") or {}).get("url"):
+        return {"looked": True, "is_product": False, "category": "", "description": "",
+                "note": room_preview.marker(ctx["room"]).strip("[]")}
     if not url:
         return {"looked": False,
                 "note": "no viewable photo found — ask the customer to share a "
@@ -4594,7 +4630,8 @@ async def _late_messages(conv_id: int, seen_in: int, seen_any: int) -> dict:
     newer = sorted((m for m in msgs or [] if _is_customer_msg(m) and _msg_id(m) > seen_in),
                    key=_msg_id)
     posted = any(m.get("message_type") in (1, "outgoing") and not m.get("private")
-                 and _msg_id(m) > seen_any for m in msgs or [])
+                 and _msg_id(m) > seen_any and not room_preview.is_holding(m)
+                 for m in msgs or [])
     return {"newer": newer, "posted": posted, "msgs": msgs or []}
 
 
@@ -5223,7 +5260,9 @@ can tap through — a price without its link is incomplete.
 PASS FREE line, a specific product is in play, and you have not offered it \
 yet in this conversation, offer ONCE — they send a photo of their space and \
 we show the product in it. Previews unlock after the enquiry is registered; \
-follow the skill's `note` on any denial. Never pre-ask colour or placement — \
+follow the skill's `note` on any denial. The product is always the one being \
+discussed ("it" = the last product talked about), never a piece of furniture \
+seen in their room photo. Never pre-ask colour or placement — \
 CALL the skill first (it sees the room photo and placement is often \
 obvious); need_variant / need_placement notes are your script: ask exactly \
 that ONE question (at most these two questions), then call again with the \
@@ -5604,7 +5643,7 @@ def _gate_split(all_messages) -> tuple[list[str], list[str], bool]:
     new, earlier, replied, seen_reply = [], [], False, False
     for m in reversed(all_messages or []):
         mt = m.get("message_type")
-        if m.get("private") or mt in _NOT_A_REPLY:
+        if m.get("private") or mt in _NOT_A_REPLY or room_preview.is_holding(m):
             continue
         text = " ".join((m.get("content") or "").split())
         incoming = mt in (0, "incoming")
@@ -6333,6 +6372,45 @@ async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict 
     return {"handled": "file_added_to_complaint", "ticket": number, "added": added}, read
 
 
+def _is_photo(m: dict) -> bool:
+    """A customer message with a photo we can view (not a file, reel or post)."""
+    atts = m.get("attachments") or []
+    first = (atts[0] or {}) if atts else {}
+    return bool(first.get("data_url") and first.get("file_type") in (None, "", 0, "image")
+                and not _is_unviewable_media(m)
+                and not any(chat_invoice.is_document(a) for a in atts)
+                and not profile_mod.msg_attrs(m).get("shared_post_caption"))
+
+
+async def _room_photo(all_messages, meaning: str = "") -> dict | None:
+    async def look(url):
+        if not (config.PRODUCT_VISION_ENABLED and config.GEMINI_API_KEY):
+            return None
+        return await _vision_verdict(url)
+    try:
+        return await room_preview.find(all_messages, _is_photo, look, meaning)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] room photo check failed: {type(e).__name__}: {e}")
+        return None
+
+
+async def _ack_room_photo(conv_id, channel, room, all_messages, understood) -> None:
+    """Tell them the photo arrived BEFORE the slow part: the first word on
+    ISS-655 came 3.5 minutes after the photo. Once per photo."""
+    if not config.SOCIAL_AUTO_SEND_ENABLED or room_preview.acked(room, all_messages):
+        return
+    new_texts, earlier, _ = _gate_split(all_messages)
+    lang = reply_language({"language": (understood or {}).get("language")
+                           or _reply_language(new_texts, earlier)})
+    try:
+        await chatwoot.create_message(
+            conv_id, room_preview.ack(room, lang), message_type="outgoing",
+            content_attributes={"source": "ai_auto_reply", "via": "agent_mode",
+                                "channel": channel, "short_code": room_preview.ACK_CODE})
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] conv {conv_id}: room photo line not sent ({e})")
+
+
 async def _handle_locked(conv, conv_id, channel, surface,
                          latest_message, latest_msg_id, rerun_ok: bool = True) -> dict:
     now = profile_mod.now()
@@ -6404,13 +6482,20 @@ async def _handle_locked(conv, conv_id, channel, surface,
                  and (bill_read or not await _spam_photos(all_messages)))
     closing = answering and chat_invoice.completes_complaint(all_messages, ca)
 
+    # A photo of the customer's own space, sent to see a product in it, is
+    # never "a product" or "not a product" (ISS-655).
+    previews = (surface != "comment" and config.VISUALIZER_ENABLED and _viz_allowed(conv)
+                and not (answering or bill_read))
+    room = await _room_photo(all_messages) if previews else None
+
     # Guardrail (conv 8457): a photo / shared post that isn't one of ours and
     # isn't a product, with no text (e.g. a customer's selfie), gets NO reply
     # and no agent flag — we answer once they write something. Decided in code
     # before the LLM so the agent can't draft a product question for a selfie.
     # Never for a bill, or a photo sent in answer to our ask for order details.
     if (surface != "comment" and config.PRODUCT_VISION_ENABLED
-            and config.GEMINI_API_KEY and not (answering or bill_read)):
+            and config.GEMINI_API_KEY and not (answering or bill_read)
+            and not (room and room["new"])):
         urls = _silent_photo_burst(all_messages)
         if urls:
             verdicts = [await _vision_verdict(u) for u in urls]
@@ -6551,6 +6636,12 @@ async def _handle_locked(conv, conv_id, channel, surface,
         prof = profile_mod.empty_profile()
         if contact_id:
             prior_block = await profile_mod.prior_transcript(contact_id, conv_id)
+    if previews and (understood or {}).get("kind") == "order_or_complaint":
+        room = None         # a photo of a problem, not of a place for a product
+    elif previews and not room and (understood or {}).get("meaning"):
+        room = await _room_photo(all_messages, str(understood["meaning"]))
+    if room and room["new"] and _viz_used_today(prof) < config.VISUALIZER_DAILY_CAP:
+        await _ack_room_photo(conv_id, channel, room, all_messages, understood)
     await profile_mod.soft_link(prof, contact_id or 0)
     await profile_mod.crm_lookup(prof, conv_id, inbox_name,
                                  zoho_crm.search_contact_by_phone,
@@ -6601,6 +6692,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                                    _stored_docs(ca, m.get("id")))
             elif _is_unviewable_media(m):
                 marker = _ASK_FOR_SCREENSHOT
+            elif room and m.get("id") in room["ids"]:
+                marker = room_preview.marker(room)
             elif config.PRODUCT_VISION_ENABLED:
                 marker = _PHOTO_LOOK
             else:
@@ -6689,6 +6782,8 @@ async def _handle_locked(conv, conv_id, channel, surface,
             viz_pass = ("\n\n── VISUALIZER PASS FREE TODAY ──\n"
                         "A room preview is available for this customer.")
     reply_to = latest or (incoming_texts[-1] if incoming_texts else '')
+    if room and room["new"] and not reply_to.strip():
+        reply_to = room_preview.marker(room)
     if surface == "comment" and is_price_shorthand(reply_to):
         reply_to += '\n(This means "price please" — a price question.)'
     codes_block = item_code_block(incoming_texts) if surface != "comment" else ""
@@ -6703,7 +6798,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
     bills += [d for d in ca.get("extracted_documents") or [] if d not in bills]
     ctx = {"conv": conv, "conv_id": conv_id, "profile": prof,
            "vertical": vertical, "channel": channel, "surface": surface, "escalate": None,
-           "all_messages": all_messages, "incoming_all": incoming_texts,
+           "all_messages": all_messages, "incoming_all": incoming_texts, "room": room,
            "latest_msg_id": latest_msg_id, "latest_message": latest_message,
            "bill_phone": chat_invoice.customer_phone(bills)}
     trace = [{"type": "policy", "source": "system", "visibility": "internal",

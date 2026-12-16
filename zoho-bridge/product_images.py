@@ -21,6 +21,11 @@ def _load() -> dict:
     return _data
 
 
+def families() -> list[str]:
+    """Every catalog family we hold photos for."""
+    return list(_load())
+
+
 def variants(family: str, limit: int = 3) -> list[dict]:
     """[{variant, url, images[]}] for a catalog family, best matches first."""
     d = _load()
