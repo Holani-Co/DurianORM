@@ -5968,18 +5968,124 @@ async def _debounced_run(conv_id, channel, surface, gen) -> None:
         print(f"[agent] debounced run failed for conv {conv_id}: {e}")
 
 
-async def _store_fast_path(conv_id, channel, vertical, all_messages, understood) -> dict | None:
+async def _open_zoho_deal(phone: str) -> dict | None:
+    """The newest OPEN Zoho deal of the customer with this number, or None. A
+    customer with only Closed Won deals returns {"won": True}."""
+    deals = list(await zoho_crm.search_deals_by_phone(phone))
+    contact = await zoho_crm.search_contact_by_phone(phone)
+    if contact and contact.get("id"):
+        deals += await zoho_crm.get_contact_deals(str(contact["id"]), limit=10) or []
+    still_open = [d for d in deals if d.get("id")
+                  and str(d.get("Stage") or "") not in config.ZOHO_CRM_DEAL_CLOSED_STAGES]
+    if still_open:
+        return still_open[0]
+    return {"won": True} if any("won" in str(d.get("Stage") or "").lower() for d in deals) else None
+
+
+async def _store_ask_lead(ctx, line: str, understood) -> tuple[str, str, dict | None]:
+    """What a store question means for the CRM (ISS-932, chat 21729: name, number,
+    pincode and requirement given, "Goregaon" picked as the nearest studio — the
+    address was sent and no deal was made):
+
+      ("register", phone, None)  we hold their number and they have no deal yet;
+      ("note", phone, deal)      already an open lead in Zoho → a note, no 2nd deal;
+      ("", "", None)             nothing to do — no number, a deal for this line in
+                                 this chat, or not a buyer (complaint, after-sales,
+                                 dealership, job, partnership)."""
+    nothing = ("", "", None)
+    ca = ctx["conv"].setdefault("custom_attributes", {})
+    if not (config.STORE_ASK_DEAL_ENABLED and config.SOCIAL_AGENT_AUTO_DEAL and _deal_creator):
+        return nothing
+    if line in _deal_lines(ca) or ca.get("auto_deal_deferred") or ca.get("store_ask_deal_noted"):
+        return nothing
+    if chat_invoice.complaint_context(ca) or campaign_buttons.deals_blocked(ca) \
+            or ca.get("partnership_forwarded") \
+            or (understood or {}).get("kind") not in (None, "durian_enquiry") \
+            or _business_lead(ctx):
+        return nothing
+    phone = ca.get("retail_customer_phone") \
+        or ((ctx["profile"].get("identity") or {}).get("phone") or {}).get("value") \
+        or held_in_chat(_engagement_incoming(ctx["all_messages"])).get("phone") or ""
+    m = _PHONE_DIGITS.search(re.sub(r"[\s-]", "", str(phone)))
+    if not m:
+        return nothing
+    phone = m.group(1)
+    if ca.get("enquiry_line") == line:
+        # They were giving us their details for this very enquiry: register it.
+        return "register", phone, None
+    try:
+        deal = await _open_zoho_deal(phone)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] conv {ctx['conv_id']}: Zoho deal check failed ({e})")
+        deal = None
+    if deal and deal.get("won"):
+        return nothing      # a past buyer asking for a store is often after-sales
+    return ("note", phone, deal) if deal else ("register", phone, None)
+
+
+async def _store_ask_deal(ctx, line: str, store: dict, phone: str) -> bool:
+    """Create the deal for the customer who asked for (or picked) this store,
+    through the same code as register_enquiry. True only when it exists."""
+    conv_id, ca = ctx["conv_id"], ctx["conv"].setdefault("custom_attributes", {})
+    ca["enquiry_line"] = line
+    await chatwoot.merge_custom_attributes(conv_id, {"enquiry_line": line})
+    if not ca.get("enquiry_customer_name"):
+        given = str(((ctx["profile"].get("identity") or {}).get("name") or {}).get("value") or "").strip()
+        if given:
+            ca["enquiry_customer_name"] = given
+            await chatwoot.merge_custom_attributes(conv_id, {"enquiry_customer_name": given})
+    name = store.get("card_name") or ""
+    if line == "furniture":
+        # No deal yet, so an earlier showroom choice is simply replaced by this one.
+        ca.pop("retail_deal_owner", None)
+        if ca.get("pending_showroom_choice"):
+            await _set_pending_showroom(ctx, None)
+        res = await _sk_route_to_showroom(ctx, showroom=name, phone=phone, confirm=True)
+    else:
+        res = await _sk_register_enquiry(ctx, category=line, phone=phone, showroom=name,
+                                         city=store.get("city") or "", confirm=True)
+    return bool((res or {}).get("deal_created"))
+
+
+async def _note_store_ask(ctx, deal: dict, stores: str) -> None:
+    """An existing Zoho lead asked for a store: tell the deal's owner, once."""
+    conv_id, deal_id = ctx["conv_id"], str(deal["id"])
+    if not await _post_deal_note(
+            ctx, deal_id, f"The customer asked for store details in chat #{conv_id} and was "
+                          f"sent: {stores}. No new deal was created, this is an existing lead.",
+            title="Asked for store details (chat)"):
+        return
+    ctx["conv"]["custom_attributes"]["store_ask_deal_noted"] = deal_id
+    await chatwoot.merge_custom_attributes(conv_id, {"store_ask_deal_noted": deal_id})
+    await chatwoot.post_private_note(
+        conv_id, "ℹ️ This customer already has an open deal in Zoho "
+                 f"(“{deal.get('Deal_Name') or deal_id}”, {deal.get('Stage') or 'open'}). "
+                 "Their store question was noted on it, no new deal was created.")
+
+
+async def _store_fast_path(conv_id, channel, vertical, all_messages, understood,
+                           conv=None, latest_message: str = "", latest_msg_id=None) -> dict | None:
     """A customer asking for a store — where it is, its number, its address, the
     area they want — gets the store card straight away, with a greeting and no
-    name / phone / "what are you looking for" first: nothing is being registered
-    (ISS-784, convs 13591 / 18723 / 17182 — asked again and again). The AI takes
-    the next message with the card already in the chat. None → the AI answers."""
+    name / phone / "what are you looking for" first (ISS-784, convs 13591 / 18723 /
+    17182 — asked again and again). When we already hold their number the enquiry
+    is registered as a deal with that store in the same turn (ISS-932); with
+    several stores they are asked which is nearest, and it is registered when
+    they answer. The AI takes the next message with the card already in the
+    chat. None → the AI answers."""
     new_texts, earlier, _ = _gate_split(all_messages)
     raw = " ".join(new_texts)
     meaning = str((understood or {}).get("meaning") or "")
-    if not raw.strip() or not (store_answer.is_store_ask(raw) or store_answer.is_store_ask(meaning)):
+    if not raw.strip() or store_answer.asks_something_else(raw) \
+            or not (store_answer.is_store_ask(raw) or store_answer.is_store_ask(meaning)):
         return None
-    line = store_answer.line_of(f"{raw} {meaning}", _norm_line(vertical) or "furniture")
+    ca = (conv or {}).get("custom_attributes") or {}
+    # An enquiry being registered keeps its line: "Goregaon" in the furniture
+    # account, answering "which Home Studio is nearest?", is a Home Studio.
+    current = _norm_line(ca.get("enquiry_line"))
+    if current in _deal_lines(ca):
+        current = ""
+    line = store_answer.line_of(f"{raw} {meaning}", current or _norm_line(vertical) or "furniture")
     try:
         said = [t.split(":", 1)[1].strip() for t in earlier if t.startswith("Customer:")]
         found = await store_answer.find(line, f"{raw} {meaning}".strip(), said[-3:])
@@ -5988,17 +6094,48 @@ async def _store_fast_path(conv_id, channel, vertical, all_messages, understood)
         return None
     if not found:
         return None
-    msg = store_answer.reply(found, reply_language(understood),
-                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED)
     names = ", ".join(s.get("card_name") or "" for s in found["stores"])
+    one = found["stores"][0] if len(found["stores"]) == 1 else None
+    lead, registered = "", False
+    if conv:
+        # The address always goes out, whatever happens to the deal.
+        try:
+            contact = (conv.get("meta") or {}).get("sender") or {}
+            prof = (await profile_mod.load(contact["id"]) if contact.get("id") else None) \
+                or profile_mod.empty_profile()
+            if channel == "whatsapp":
+                _seed_whatsapp_phone(prof, contact)
+            ctx = {"conv": conv, "conv_id": conv_id, "profile": prof, "vertical": vertical,
+                   "channel": channel, "surface": "", "escalate": None,
+                   "all_messages": all_messages, "latest_msg_id": latest_msg_id,
+                   "latest_message": latest_message or raw,
+                   "incoming_all": [m.get("content") or "" for m in all_messages
+                                    if m.get("message_type") in (0, "incoming")]}
+            lead, phone, deal = await _store_ask_lead(ctx, line, understood)
+            if lead == "register" and one:
+                registered = await _store_ask_deal(ctx, line, one, phone)
+            elif lead == "note":
+                await _note_store_ask(ctx, deal, names)
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] conv {conv_id}: store question — deal step failed ({e})")
+    msg = store_answer.reply(found, reply_language(understood),
+                             visit_offer=config.SOCIAL_AGENT_STORE_VISIT_ENABLED,
+                             registered=registered, which=lead == "register" and not one)
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
               "label": "Flow", "detail": f"Store question on {channel} — answered before the AI"},
              {"type": "decision", "source": "rule", "visibility": "internal",
               "label": "Store found", "detail": f"{found['how']}: {names}"}]
+    if registered:
+        trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                      "label": "Deal created", "detail": f"{_LINE_LABEL[line]} enquiry "
+                      f"registered with {names} — we already had their number"})
     await _send(conv_id, channel, msg, 100, trace,
-                note=f"Store details sent for a store question ({found['how']}: {names}).")
-    print(f"[agent] conv {conv_id}: store fast path ({found['how']}) → {names}")
-    return {"handled": "store_fast_path", "how": found["how"], "stores": names}
+                note=f"Store details sent for a store question ({found['how']}: {names})."
+                     + (" Deal created in Zoho for this store." if registered else ""))
+    print(f"[agent] conv {conv_id}: store fast path ({found['how']}) → {names}"
+          + (f" [{lead}, deal {'created' if registered else 'not created'}]" if lead else ""))
+    return {"handled": "store_fast_path", "how": found["how"], "stores": names,
+            "deal_created": registered}
 
 
 _VISIT_LINES = ("furniture", "doors", "fhc")
@@ -6392,7 +6529,9 @@ async def _handle_locked(conv, conv_id, channel, surface,
     # ── Store questions: answered in code, before the AI (ISS-784) ──────────
     if surface != "comment" and not closing and config.STORE_FAST_PATH_ENABLED \
             and config.STORE_LOCATOR_ENABLED and config.SOCIAL_AUTO_SEND_ENABLED:
-        fast = await _store_fast_path(conv_id, channel, vertical, all_messages, understood)
+        fast = await _store_fast_path(conv_id, channel, vertical, all_messages, understood,
+                                      conv=conv, latest_message=latest_message,
+                                      latest_msg_id=latest_msg_id)
         if fast:
             if latest_msg_id is not None:
                 _last_handled_msgid[conv_id] = latest_msg_id
