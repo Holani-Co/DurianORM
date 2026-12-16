@@ -388,6 +388,17 @@ async def get_contact_deals(contact_id: str, limit: int = 5) -> list:
     return resp.get("data") or []
 
 
+async def search_deals_by_phone(phone: str) -> list:
+    """Deals carrying this number, newest first. Ad-form and CRM leads keep it
+    on the deal (Mobile / Phone Number) while their contact has none, so
+    search_contact_by_phone misses them (ISS-932)."""
+    if not phone:
+        return []
+    resp = await _crm_request("GET", "/Deals/search", params={"phone": phone})
+    return sorted(resp.get("data") or [], key=lambda d: str(d.get("Created_Time") or ""),
+                  reverse=True)
+
+
 async def get_deal_number(deal_id: str, field: str) -> str | None:
     """The value of `field` (e.g. an auto-number like 'D-540071') on a Deal,
     or None. Best-effort: swallows errors so it never blocks deal creation."""

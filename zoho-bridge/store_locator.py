@@ -242,6 +242,9 @@ def named_store(vertical: str, text: str) -> dict | None:
     if len(hits) > 1:
         primary = [s for s in hits if s.get("primary_vertical") == vert]
         hits = primary if len(primary) == 1 else hits
+    if len(hits) == 1 and hits[0].get("primary_vertical") != vert and \
+            any(s.get("primary_vertical") == vert for s in city_stores_raw(vert, text)):
+        return None     # "Gurgaon 67a" for furniture: not the Doors store there (ISS-932)
     return _result(hits[0], None) if len(hits) == 1 else None
 
 
@@ -249,15 +252,17 @@ def city_stores(vertical: str, text: str) -> list:
     """Every store of `vertical` in the city or region the message names
     ("Mumbai" → Thane, Worli, Goregaon; "NCR" doors → Delhi, Gurugram), dedicated
     stores first; [] when it names none."""
-    vert = (vertical or "").strip().lower()
+    return [_result(s, None) for s in city_stores_raw((vertical or "").strip().lower(), text)]
+
+
+def city_stores_raw(vert: str, text: str) -> list:
+    """city_stores as registry records."""
     candidates = [s for s in _stores() if vert in (s.get("verticals") or [])]
     if _region_words(text):
-        hits = _match_region(candidates, text, vert)
-    else:
-        city = _place_words(find_city(text))
-        hits = [s for s in candidates if city and city <= _place_words(s.get("city"))]
-        hits = [s for s in hits if s.get("primary_vertical") == vert] or hits
-    return [_result(s, None) for s in hits]
+        return _match_region(candidates, text, vert)
+    city = _place_words(find_city(text))
+    hits = [s for s in candidates if city and city <= _place_words(s.get("city"))]
+    return [s for s in hits if s.get("primary_vertical") == vert] or hits
 
 
 # A product line with this few stores of its own is answered with its whole

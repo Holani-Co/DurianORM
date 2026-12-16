@@ -5,8 +5,9 @@
 #   → "Thank you for reaching out to us! Here are the store details you asked
 #      for:" + the JP Nagar card.
 # No name / phone / "what are you looking for" first: nothing is being
-# registered. The AI handles whatever comes next (a visit booking, a product
-# question, an enquiry) with the card already in the chat.
+# asked for. A customer whose number we already hold is also registered as a deal
+# with that store (ISS-932, social_agent._store_ask_deal). The AI handles whatever
+# comes next (a visit booking, a product question) with the card already in the chat.
 #
 # How the store is found, in order:
 #   1. a store the message names by its locality ("J P Nagar", "Kirti Nagar");
@@ -40,7 +41,8 @@ _STORE_ASK_RE = re.compile(
 _OTHER_ASK_RE = re.compile(
     r"\b(price|cost|rate|emi|offer|discount|sale|stock|available|availability|sofa|bed|"
     r"table|chair|wardrobe|mattress|recliner|dining|kitchen|order|delivery|refund|"
-    r"complain\w*|warranty|repair|broken|damage\w*|catalog\w*|quotation|quote)\b", re.I)
+    r"complain\w*|warranty|repair|broken|damage\w*|catalog\w*|quotation|quote|"
+    r"leather|fabric|material|colou?rs?|sizes?|dimensions?)\b", re.I)
 # "in Lower Parel", "near Andheri West", "at Baner" — the area they named.
 _AREA_RE = re.compile(
     r"\b(?:in|near|at|around|nearby|close\s+to|from)\s+([a-z][a-z .'-]{2,40}?)"
@@ -60,6 +62,21 @@ GREETING_MANY = {
     "hinglish": "Humse sampark karne ke liye dhanyavaad! Yeh rahe wahan ke hamare stores:",
     "hindi": "हमसे संपर्क करने के लिए धन्यवाद! ये रहे वहाँ के हमारे स्टोर:",
 }
+# Their enquiry has just been registered with this store (ISS-932).
+REGISTERED = {
+    "english": "Thank you! Your enquiry is registered and our team will call you shortly. "
+               "Here are the store details:",
+    "hinglish": "Dhanyavaad! Aapki enquiry register ho gayi hai, hamari team aapko jald hi "
+                "call karegi. Yeh rahe store details:",
+    "hindi": "धन्यवाद! आपकी इन्क्वायरी दर्ज हो गई है, हमारी टीम आपको जल्द ही कॉल करेगी। "
+             "ये रहे स्टोर के विवरण:",
+}
+# Several stores and we hold their number: the one they pick gets their enquiry.
+WHICH_STORE = {
+    "english": "Which of these is nearest to you? We'll ask our team there to call you.",
+    "hinglish": "Inmein se aapke sabse paas kaunsa store hai? Wahan ki hamari team aapko call karegi.",
+    "hindi": "इनमें से आपके सबसे पास कौन सा स्टोर है? वहाँ की हमारी टीम आपको कॉल करेगी।",
+}
 VISIT_OFFER = {
     "english": "Would you like me to book a store visit for you?",
     "hinglish": "Kya aap chahenge ki hum aapke liye store visit book kar dein?",
@@ -70,6 +87,13 @@ VISIT_OFFER = {
 def is_store_ask(text: str) -> bool:
     t = text or ""
     return bool(_STORE_ASK_RE.search(t)) and not _OTHER_ASK_RE.search(t)
+
+
+def asks_something_else(text: str) -> bool:
+    """The customer's own words are about a product, price or order: the AI
+    answers, even when the reading of their message mentions a store (ISS-932:
+    "can I know the type of animal leather" got a store card)."""
+    return bool(_OTHER_ASK_RE.search(text or ""))
 
 
 def line_of(text: str, default: str) -> str:
@@ -161,10 +185,14 @@ async def find(vertical: str, latest: str, earlier: list | None = None, lookup=N
     return None
 
 
-def reply(found: dict, lang: str = "english", visit_offer: bool = True) -> str:
+def reply(found: dict, lang: str = "english", visit_offer: bool = True,
+          registered: bool = False, which: bool = False) -> str:
+    """`registered`: their enquiry was just registered with this store.
+    `which`: ask which of the listed stores is nearest, to register it there."""
     lang = lang if lang in GREETING else "english"
     stores = found.get("stores") or []
-    head = (GREETING if len(stores) == 1 else GREETING_MANY)[lang]
+    head = (REGISTERED if registered else GREETING if len(stores) == 1 else GREETING_MANY)[lang]
     cards = "\n\n".join(store_locator.format_card(s) for s in stores)
-    tail = f"\n\n{VISIT_OFFER[lang]}" if visit_offer else ""
+    tail = f"\n\n{WHICH_STORE[lang]}" if which else \
+        f"\n\n{VISIT_OFFER[lang]}" if visit_offer else ""
     return f"{head}\n\n{cards}{tail}"

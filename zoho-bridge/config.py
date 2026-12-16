@@ -960,6 +960,8 @@ STORE_LOCATOR_ENABLED = _bool("STORE_LOCATOR_ENABLED", "false")
 # Store questions ("JP Nagar showroom contact?") answered in code with the store
 # card before the AI runs (ISS-784, store_answer.py). Needs STORE_LOCATOR_ENABLED.
 STORE_FAST_PATH_ENABLED = _bool("STORE_FAST_PATH_ENABLED", "true")
+# …and a customer whose number we hold gets a CRM deal with that store (ISS-932).
+STORE_ASK_DEAL_ENABLED = _bool("STORE_ASK_DEAL_ENABLED", "true")
 # Per-vertical serviceable radius (km): within it we send that store; beyond it
 # we tell the customer there's none nearby and capture the lead (never a far
 # store). Doors/FHC are sparse, so wider. Client-tunable (env JSON, or live in
