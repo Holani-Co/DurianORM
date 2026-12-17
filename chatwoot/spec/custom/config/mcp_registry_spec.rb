@@ -121,7 +121,7 @@ RSpec.describe 'ORM AI tool registry' do # rubocop:disable RSpec/DescribeClass
   end
 
   it 'keeps its counts' do
-    expect([registry.reads.size, registry.writes.size, registry.web_only.size]).to eq([165, 192, 417])
+    expect([registry.reads.size, registry.writes.size, registry.web_only.size]).to eq([165, 192, 418])
     expect([registry.offered_writes.size, registry.refused_writes.size]).to eq([26, 166])
     expect(registry.reads.count { |entry| entry.http_method == 'POST' }).to eq(12)
   end
