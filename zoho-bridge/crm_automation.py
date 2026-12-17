@@ -268,6 +268,51 @@ WALKIN_REVIEW_RULES = [
           [{"source": "store_review_link", "fallback": ""}],
           language="en", still_in_stage=False, once_per_phone_days=30),
 ]
+# Every automation labels the chat it writes in, so the team can filter the
+# WhatsApp inboxes by automation — one label per automation, not per message.
+# A line not listed here gets "auto-<line id>"; a rule may set its own "label".
+AUTOMATION_LABELS = {
+    "new_enquiry_furniture": "auto-enquiry-registered",
+    "new_enquiry_fhc": "auto-enquiry-registered",
+    "furniture": "auto-furniture-nurture",
+    "doors": "auto-doors-nurture",
+    "franchise": "auto-franchise-nurture",
+    "fb_campaign_furniture": "auto-fb-campaign-form",
+    "fhc": "auto-fhc-workspaces",
+}
+REVIEW_LABEL = "auto-google-review"
+_REVIEW_TEMPLATE = "durian_store_review"
+_LABELS_ENSURED: set = set()
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
+def automation_label(rule: dict) -> str:
+    """The label of the automation `rule` belongs to ("" = none)."""
+    if rule.get("label"):
+        return _slug(rule["label"])
+    if rule.get("template") == _REVIEW_TEMPLATE or "google review" in str(rule.get("name") or "").lower():
+        return REVIEW_LABEL
+    line = str(rule.get("line") or "")
+    return AUTOMATION_LABELS.get(line) or (f"auto-{_slug(line)}" if _slug(line) else "")
+
+
+async def label_chat(conv_id, rule: dict) -> None:
+    """Best-effort: a label never stops or fails a send."""
+    label = automation_label(rule)
+    if not label:
+        return
+    try:
+        if label not in _LABELS_ENSURED:
+            await chatwoot.ensure_label(label, color="#7c3aed")
+            _LABELS_ENSURED.add(label)
+        await chatwoot.add_label(conv_id, label)
+    except Exception as e:
+        print(f"[crm-automation] conv {conv_id}: label {label} failed: {e}")
+
+
 # Furniture rules of the first draft (fur_crm_* templates that were never
 # created): replaced by the nurture rules while still switched off.
 _LEGACY_FURNITURE_IDS = {"fur_qualified", "fur_followup_1", "fur_followup_2",
@@ -911,6 +956,8 @@ async def send_rule(rule: dict, deal: dict, doc: dict, *, to_phone: str = "",
         await chatwoot.post_private_note(
             conv_id, f"📲 CRM automation{' TEST' if test else ''}: sent `{tpl.get('name')}`{how} — "
                      f"{where} (rule “{rule.get('name') or rule.get('id')}”).")
+        if not test:
+            await label_chat(conv_id, rule)
     except Exception as e:
         return {"status": "failed", "phone": phone, "detail": str(e)[:300]}
     return {"status": "sent", "phone": phone, "conv_id": conv_id, "message_id": message_id,
