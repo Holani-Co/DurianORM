@@ -649,6 +649,11 @@ const menuItems = computed(() => {
           to: accountScopedRoute('conversation_export_reports'),
         },
         {
+          name: 'Report Campaign Chats',
+          label: t('SIDEBAR.REPORTS_CAMPAIGN_CHATS'),
+          to: accountScopedRoute('campaign_chats_reports'),
+        },
+        {
           name: 'Report Overview',
           label: t('SIDEBAR.REPORTS_OVERVIEW'),
           to: accountScopedRoute('account_overview_reports'),

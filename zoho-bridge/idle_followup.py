@@ -128,7 +128,13 @@ async def _draft(conv: dict, messages: list, vertical: str) -> str:
     return text
 
 
-async def _list_open(inbox_id: int, max_pages: int = 20) -> list[dict]:
+# Chats the customer never wrote in, by the activity time they were read at:
+# nothing to follow up there until something new happens (ISS-944: thousands of
+# CRM-automation chats sat open, and only the newest 500 were ever read).
+_silent: dict = {}
+
+
+async def _list_open(inbox_id: int, max_pages: int = 400) -> list[dict]:
     out = []
     async with httpx.AsyncClient(timeout=20) as client:
         for page in range(1, max_pages + 1):
@@ -155,8 +161,13 @@ async def sweep_once(now: float | None = None) -> dict:
             if now - float(conv.get("last_activity_at") or now) < _EARLIEST:
                 continue             # active in the last 12h — nothing due
             cid = conv["id"]
+            if _silent.get(cid) == conv.get("last_activity_at"):
+                continue
             try:
                 msgs = await chatwoot.get_conversation_messages_raw(cid)
+                if not any(m.get("message_type") in (0, "incoming") for m in msgs):
+                    _silent[cid] = conv.get("last_activity_at")
+                    continue
                 action = decide(conv, msgs, now)
                 if action == "follow_up":
                     last_in = [m for m in msgs if m.get("message_type") in (0, "incoming")][-1]

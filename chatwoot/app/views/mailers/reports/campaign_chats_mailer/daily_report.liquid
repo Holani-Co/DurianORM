@@ -1,0 +1,22 @@
+<tr>
+  <td>
+    <h1 style="color: #0F172A; font-size: 22px; line-height: 30px; margin: 0 0 6px;">Campaign chats auto-resolved</h1>
+    <p style="color: #64748B; font-size: 14px; line-height: 20px; margin: 0 0 4px;">{{ day_label }}</p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 12px 0;">Hello,</p>
+    <p style="color: #334155; font-size: 15px; line-height: 24px; margin: 0 0 8px;">
+      {{ total }} WhatsApp chats were resolved automatically: their CRM deal is created and the customer did not reply.
+      The attached Excel lists every conversation ID.
+    </p>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="width: 100%; max-width: 360px;">
+      {% for campaign in campaigns %}
+      <tr>
+        <td style="padding: 4px 0; color: #64748B; font-size: 13px; border-bottom: 1px solid #E2E8F0;">{{ campaign.name }}</td>
+        <td style="padding: 4px 0; color: #0F172A; font-size: 13px; font-weight: 600; text-align: right; border-bottom: 1px solid #E2E8F0;">{{ campaign.count }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <p style="color: #64748B; font-size: 13px; line-height: 20px; margin: 12px 0 0;">
+      A chat reopens if the customer writes. Reports for any period and campaign: ORM, Reports, Campaign Chats.
+    </p>
+  </td>
+</tr>

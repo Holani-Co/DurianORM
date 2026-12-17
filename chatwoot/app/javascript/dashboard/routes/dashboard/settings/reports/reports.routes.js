@@ -30,6 +30,7 @@ import ReviewsReports from './ReviewsReports.vue';
 import FollowUpReports from './FollowUpReports.vue';
 import ForwardedEmailReports from './ForwardedEmailReports.vue';
 import ConversationExportReports from './ConversationExportReports.vue';
+import CampaignChatsReports from './CampaignChatsReports.vue';
 
 const meta = {
   featureFlag: FEATURE_FLAGS.REPORTS,
@@ -184,6 +185,12 @@ export default {
           name: 'conversation_export_reports',
           meta,
           component: ConversationExportReports,
+        },
+        {
+          path: 'campaign-chats',
+          name: 'campaign_chats_reports',
+          meta,
+          component: CampaignChatsReports,
         },
         {
           path: 'overview',

@@ -100,7 +100,27 @@ class Api::V1::Accounts::OrmExportsController < Api::V1::Accounts::BaseControlle
     end
   end
 
+  # Campaign chats (ISS-944): the WhatsApp chats CRM automation opened for new
+  # deals, by campaign (Zoho lead source) and the date the message went out.
+  # GET …/orm_exports/campaign_chats?since=&until= → counts per campaign;
+  # with file_format=xlsx (and campaign=…) → the Excel.
+  def campaign_chats
+    return render json: { error: 'Pick a period of at most 3 months.' }, status: :unprocessable_entity if range.end - range.begin > 93.days
+
+    chats = Reports::CampaignChats.new(account: Current.account, range: range, campaign: params[:campaign])
+    return render json: { campaigns: chats.summary, totals: chats.totals } unless params[:file_format] == 'xlsx'
+
+    send_campaign_chats(chats)
+  end
+
   private
+
+  def send_campaign_chats(chats)
+    file_name = "durian-campaign-chats-#{Date.current}.xlsx"
+    send_data Reports::CampaignChatsXlsx.new(account: Current.account, chats: chats).render,
+              filename: file_name, type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    log_export('Campaign chats', file_name) { [chats.rows.size, period_filters.merge(campaign: params[:campaign].presence || 'all')] }
+  end
 
   # Durian OS's data export log (ISS-601): who took which file, never its rows. The block gives [rows, filters];
   # nothing in it can break the download already sent.

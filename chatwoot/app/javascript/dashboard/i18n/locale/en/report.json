@@ -126,6 +126,24 @@
     "TOO_LONG": "Pick a period of at most 3 months — download longer periods in parts.",
     "ERROR": "Could not prepare the export. Please try a shorter period."
   },
+  "CAMPAIGN_CHATS_REPORTS": {
+    "HEADER": "Campaign Chats",
+    "DESCRIPTION": "WhatsApp chats opened by a new CRM deal, by campaign (the deal's lead source in Zoho). The dates are when the deal message was sent. Each download has the counts and every conversation ID.",
+    "CAMPAIGN": "Campaign",
+    "CHATS": "Chats",
+    "REPLIED": "Customer replied",
+    "AUTO_RESOLVED": "Resolved automatically",
+    "RESOLVED": "Resolved by the team / AI",
+    "OPEN": "Open",
+    "TOTAL": "All campaigns",
+    "DOWNLOAD": "Download Excel",
+    "DOWNLOAD_ALL": "Download all campaigns",
+    "DOWNLOADING": "Preparing the file…",
+    "LOADING": "Loading…",
+    "EMPTY": "No campaign chats in this period.",
+    "TOO_LONG": "Pick a period of at most 3 months.",
+    "ERROR": "Could not load the report. Please try again."
+  },
   "ORM_OVERVIEW_REPORTS": {
     "HEADER": "ORM Overview",
     "FETCH_ERROR": "Failed to load the ORM overview, please try again.",

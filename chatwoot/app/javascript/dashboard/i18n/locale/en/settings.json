@@ -1153,6 +1153,7 @@
     "REPORTS_FOLLOW_UPS": "Follow-ups",
     "REPORTS_FORWARDED_EMAILS": "Forwarded Emails",
     "REPORTS_CONVERSATION_EXPORT": "Conversation Export",
+    "REPORTS_CAMPAIGN_CHATS": "Campaign Chats",
     "REAUTHORIZE": "Your inbox connection has expired, please reconnect\n to continue receiving and sending messages",
     "HELP_CENTER": {
       "TITLE": "Help Center",
