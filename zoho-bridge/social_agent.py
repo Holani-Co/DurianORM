@@ -48,6 +48,7 @@ import social_store_templates
 import store_link_followup
 import store_locator
 import campaign_buttons
+import catalogues
 import chat_invoice
 import website_search
 import item_codes
@@ -6729,6 +6730,15 @@ async def _handle_locked(conv, conv_id, channel, surface,
         transcript += _AFTER_SALES_HINT
     if transcript and surface != "comment":
         transcript += _not_sold_hint(_gate_split(all_messages)[0] or [latest or ""])
+    catalogue = ""
+    if surface != "comment":
+        new_texts, earlier, _ = _gate_split(all_messages)
+        asked = " ".join(new_texts) or latest
+        if catalogues.asks(asked, (understood or {}).get("kind")):
+            said = [t.split(":", 1)[1] for t in earlier if t.startswith("Customer:")]
+            catalogue = catalogues.pick(
+                asked, said, _norm_line(ca.get("enquiry_line")) or _norm_line(vertical))
+            transcript += catalogues.hint(catalogue, asked)
     if not transcript:
         return {"ignored": True, "reason": "no_customer_message"}
     n_customer = _engagement_incoming_count(all_messages)
@@ -7275,6 +7285,15 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "detail": "Removed a product link already in this chat "
                                     f"(ISS-654). Draft was: {reply[:300]}"})
             reply = trimmed
+    if catalogue and not over_budget:
+        # ISS-933: asked for the catalogue, got three sofas — the link always goes.
+        full = catalogues.ensure(reply, catalogue, reply_language(understood))
+        if full != reply:
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Catalogue link added",
+                          "detail": f"They asked for a catalogue ({catalogue}); the draft had "
+                                    f"no current link. Draft was: {reply[:300]}"})
+            reply = full
     # Send or hold is decided by code, from things it can point at (see
     # hold_reason) — never from the model's opinion of its own reply. What the
     # turn may legitimately quote: this turn's skill results, the approved
@@ -7287,7 +7306,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
         routed=_already_routed(conv),
         sources="\n".join(
             [json.dumps(tool_results, ensure_ascii=False, default=str),
-             templates or "", client_guidance or "", care_line()] +
+             templates or "", client_guidance or "", care_line(), catalogues.sources()] +
             [str(m.get("content") or "") for m in all_messages if not m.get("private")]))
     trace.append({"type": "decision", "source": "model", "visibility": "internal",
                   "label": "Draft decided",
