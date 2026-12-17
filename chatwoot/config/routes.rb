@@ -116,6 +116,7 @@ Rails.application.routes.draw do
             get :overview
             get :monthly
             get :conversations
+            get :campaign_chats
           end
           # Durian OS data export log (ISS-601): a file the dashboard built in the browser, reported by ORM's server.
           resources :durian_os_exports, only: [:create]

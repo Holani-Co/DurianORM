@@ -50,6 +50,18 @@ send_daily_orm_report_job:
   class: 'Reports::SendDailyOrmReportJob'
   queue: scheduled_jobs
 
+# closes WhatsApp chats opened by a CRM deal message that got no reply, hourly (off until CRM_CHAT_AUTO_RESOLVE_CAMPAIGNS is set)
+resolve_campaign_chats_job:
+  cron: '20 * * * *'
+  class: 'Conversations::ResolveCampaignChatsJob'
+  queue: scheduled_jobs
+
+# emails the campaign chats auto-resolved the previous day, 9:30 AM IST (off until CRM_CHAT_REPORT_RECIPIENTS is set)
+send_campaign_chats_report_job:
+  cron: '30 9 * * * Asia/Kolkata'
+  class: 'Reports::SendCampaignChatsReportJob'
+  queue: scheduled_jobs
+
 # emails the deal owners (routing config + stores) whose Zoho user is deactivated or deleted, 9:15 AM IST
 send_owner_sync_alert_job:
   cron: '15 9 * * * Asia/Kolkata'
