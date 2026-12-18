@@ -4,7 +4,8 @@
 # reopens the chat, and the deal's scheduled messages still go out.
 #
 # Off until CRM_CHAT_AUTO_RESOLVE_CAMPAIGNS names the campaigns (Zoho lead
-# sources, comma-separated), e.g. "FB Campaign Form".
+# sources, comma-separated), e.g. "FB Campaign Form", or is "*" for every chat
+# a CRM automation wrote in (any lead source, nurture-only chats too).
 class Conversations::ResolveCampaignChatsJob < ApplicationJob
   queue_as :scheduled_jobs
 
@@ -29,7 +30,7 @@ class Conversations::ResolveCampaignChatsJob < ApplicationJob
     conversation.messages.create!(
       account_id: conversation.account_id, inbox_id: conversation.inbox_id, sender: Current.user,
       message_type: :outgoing, private: true,
-      content: "🤖 Auto-resolved — the CRM deal is created and the customer didn't reply in #{hours} hours. " \
+      content: "🤖 Auto-resolved — the CRM automation messaged this customer and they didn't reply in #{hours} hours. " \
                'It reopens automatically if they write.'
     )
     conversation.update!(

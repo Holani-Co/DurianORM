@@ -50,7 +50,7 @@ send_daily_orm_report_job:
   class: 'Reports::SendDailyOrmReportJob'
   queue: scheduled_jobs
 
-# closes WhatsApp chats opened by a CRM deal message that got no reply, hourly (off until CRM_CHAT_AUTO_RESOLVE_CAMPAIGNS is set)
+# closes WhatsApp chats opened by a CRM deal message that got no reply, hourly (off until CRM_CHAT_AUTO_RESOLVE_CAMPAIGNS is set; "*" = every automation chat)
 resolve_campaign_chats_job:
   cron: '20 * * * *'
   class: 'Conversations::ResolveCampaignChatsJob'
