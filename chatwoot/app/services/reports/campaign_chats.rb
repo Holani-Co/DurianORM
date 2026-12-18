@@ -10,6 +10,8 @@ class Reports::CampaignChats
   NOTE_LIKE = '%CRM automation: sent%new deal %'.freeze
   NOTE_REGEX = 'new deal (\S+) \((.+?)\) \(rule'.freeze
   STATUSES = %w[auto_resolved resolved open].freeze
+  ANY_CAMPAIGN = '*'.freeze
+  AUTOMATION_LIKE = '%CRM automation: sent%'.freeze
 
   Row = Struct.new(:conversation, :campaign, :deal_no, :deal_at, :last_customer_at, :resolved_at, :auto_resolved, keyword_init: true) do
     def replied?
@@ -33,13 +35,26 @@ class Reports::CampaignChats
 
   # Chats the customer never wrote in, nobody is assigned to, and whose deal
   # message is older than `before` — the ones the auto-resolve job closes.
+  # campaigns ["*"]: every chat a CRM automation wrote in (any lead source,
+  # nurture-only too) whose last outgoing message is older than `before`.
   def self.resolvable(account:, campaigns:, inbox_ids:, before:, limit:)
     open_chats = account.conversations.open.where(inbox_id: inbox_ids, assignee_id: nil)
                         .where.not(id: Message.incoming.where(inbox_id: inbox_ids).reorder(nil).select(:conversation_id))
-    ids = new(account: account, conversations: open_chats).deals
-                                                          .select { |d| campaigns.include?(d[:campaign]) && d[:at] < before }
-                                                          .sort_by { |d| d[:at] }.first(limit).pluck(:conversation_id)
+    ids = if campaigns.include?(ANY_CAMPAIGN)
+            quiet_automation_chats(open_chats, before, limit)
+          else
+            new(account: account, conversations: open_chats).deals
+                                                            .select { |d| campaigns.include?(d[:campaign]) && d[:at] < before }
+                                                            .sort_by { |d| d[:at] }.first(limit).pluck(:conversation_id)
+          end
     account.conversations.where(id: ids)
+  end
+
+  def self.quiet_automation_chats(chats, before, limit)
+    automated = Message.where(private: true).where('messages.content LIKE ?', AUTOMATION_LIKE).reorder(nil).select(:conversation_id)
+    Message.outgoing.where(conversation_id: chats.where(id: automated).select(:id)).reorder(nil)
+           .group(:conversation_id).having('MAX(messages.created_at) < ?', before)
+           .order(Arel.sql('MAX(messages.created_at)')).limit(limit).pluck(:conversation_id)
   end
 
   def rows
