@@ -385,6 +385,13 @@ JOB_HR_FORWARD_ENABLED       = _bool("JOB_HR_FORWARD_ENABLED", "true")
 # switch; a new complaint in the same chat re-forwards after this many days.
 COMPLAINT_SUPPORT_FORWARD_ENABLED = _bool("COMPLAINT_SUPPORT_FORWARD_ENABLED", "true")
 COMPLAINT_REFORWARD_DAYS = int(os.environ.get("COMPLAINT_REFORWARD_DAYS", "7") or 7)
+# A customer chasing the showroom (a follow-up call, an update on a product or a
+# store visit) while their Zoho deal is still Qualified — the store hasn't
+# contacted them — is NOT a complaint (ISS-958, conv 22518): no Desk ticket, no
+# customer-support email. The query is emailed to the deal owner's store team,
+# cc SHOWROOM_FOLLOWUP_CC, at most once a day per chat. Kill switch.
+SHOWROOM_FOLLOWUP_ENABLED = _bool("SHOWROOM_FOLLOWUP_ENABLED", "true")
+SHOWROOM_FOLLOWUP_CC = os.environ.get("SHOWROOM_FOLLOWUP_CC", "sujitha.acharya@durian.in").strip()
 # The email-channel inbox used to SEND the forward (a social inbox can't email).
 # Defaults to the review-escalation inbox (both are hello@durian.in).
 PARTNERSHIP_FORWARD_INBOX_ID = int(os.environ.get("PARTNERSHIP_FORWARD_INBOX_ID", "0") or 0) \

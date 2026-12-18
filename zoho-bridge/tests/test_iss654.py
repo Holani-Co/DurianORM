@@ -84,6 +84,9 @@ def _escalate_ctx(ca, latest):
 
 
 def test_complaint_with_deal_becomes_chase_up(monkeypatch):
+    async def _fields(*a):
+        return {"Stage": "Follow Up"}
+    monkeypatch.setattr(sa.zoho_crm, "get_deal_fields", _fields)
     ctx = _escalate_ctx({"crm_deal_id": "999", "phase2_category": "product_enquiry"},
                         "No call from your store")
     res = asyncio.run(sa._sk_escalate(ctx, reason="no call", category="complaint",
