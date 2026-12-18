@@ -402,15 +402,21 @@ async def search_deals_by_phone(phone: str) -> list:
 async def get_deal_number(deal_id: str, field: str) -> str | None:
     """The value of `field` (e.g. an auto-number like 'D-540071') on a Deal,
     or None. Best-effort: swallows errors so it never blocks deal creation."""
-    if not (deal_id and field):
-        return None
-    try:
-        resp = await _crm_request("GET", f"/Deals/{deal_id}", params={"fields": field})
-    except Exception as e:  # best-effort: a timeout here must not drop crm_deal_id
-        print(f"[crm] get_deal_number error for {deal_id!r}: {e}")
-        return None
-    value = ((resp.get("data") or [{}])[0]).get(field)
+    value = (await get_deal_fields(deal_id, field)).get(field) if field else None
     return str(value).strip() if value not in (None, "") else None
+
+
+async def get_deal_fields(deal_id: str, fields: str) -> dict:
+    """The Deal's `fields` (comma-separated, e.g. 'Stage,Owner'), or {}.
+    Best-effort: swallows errors so it never blocks the caller."""
+    if not (deal_id and fields):
+        return {}
+    try:
+        resp = await _crm_request("GET", f"/Deals/{deal_id}", params={"fields": fields})
+    except Exception as e:  # best-effort: a timeout here must not drop crm_deal_id
+        print(f"[crm] get_deal_fields error for {deal_id!r}: {e}")
+        return {}
+    return (resp.get("data") or [{}])[0] or {}
 
 
 async def update_deal(deal_id: str, fields: dict) -> bool:

@@ -270,26 +270,8 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
     subject, body = build_email(category, display, channel, account, name,
                                 received, message, details, link)
 
-    # Send through the email inbox (a social inbox can't email) — same pattern as
-    # the low-star review escalation.
-    # The thread's contact is the team it goes to (customersupport@, hrcoordinator@
-    # …), so a reply in the thread reaches that team — the old shared placeholder
-    # orm-forwarding@durian.in was not a real mailbox. The thread is marked
-    # internal: the team's replies in it never run the customer email pipeline.
-    contact_id, _source = await chatwoot.ensure_email_contact(
-        config.PARTNERSHIP_FORWARD_INBOX_ID, forward_to.split(",")[0].strip().lower(),
-        name=display)
-    # A unique source_id per social conversation so each forward is its own email
-    # thread (not all threaded onto the shared forwarding contact).
-    fwd_conv = await chatwoot.create_conversation(
-        source_id=f"pitchfwd_{conv_id}",
-        inbox_id=config.PARTNERSHIP_FORWARD_INBOX_ID, contact_id=contact_id,
-        additional_attributes={"mail_subject": subject},
-        custom_attributes={FORWARD_THREAD_ATTR: category})
-    await chatwoot.send_email_with_attachment(
-        fwd_conv, body, to_emails=forward_to,
-        filename=f"durian-conversation-{conv_id}.pdf", data=pdf,
-        ctype="application/pdf", cc_emails=cc or None)
+    await _send(conv_id, category, f"pitchfwd_{conv_id}", forward_to, cc, display,
+                subject, body, pdf)
 
     # Assign the ORIGINAL social conversation to the category's Chatwoot team.
     assigned_team = None
@@ -324,3 +306,120 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
 
     return {"forwarded": True, "team": assigned_team, "recipient": forward_to,
             "display": display}
+
+
+async def _send(conv_id: int, category: str, source_id: str, forward_to: str, cc: str,
+                contact_name: str, subject: str, body: str, pdf: bytes) -> None:
+    """Email the forward through the email inbox (a social inbox can't email) —
+    same pattern as the low-star review escalation. The thread's contact is the
+    team it goes to (customersupport@, hrcoordinator@ …), so a reply in the
+    thread reaches that team — the old shared placeholder orm-forwarding@durian.in
+    was not a real mailbox. The thread is marked internal: the team's replies in
+    it never run the customer email pipeline. A unique source_id per social
+    conversation makes each forward its own email thread."""
+    contact_id, _source = await chatwoot.ensure_email_contact(
+        config.PARTNERSHIP_FORWARD_INBOX_ID, forward_to.split(",")[0].strip().lower(),
+        name=contact_name)
+    fwd_conv = await chatwoot.create_conversation(
+        source_id=source_id,
+        inbox_id=config.PARTNERSHIP_FORWARD_INBOX_ID, contact_id=contact_id,
+        additional_attributes={"mail_subject": subject},
+        custom_attributes={FORWARD_THREAD_ATTR: category})
+    await chatwoot.send_email_with_attachment(
+        fwd_conv, body, to_emails=forward_to,
+        filename=f"durian-conversation-{conv_id}.pdf", data=pdf,
+        ctype="application/pdf", cc_emails=cc or None)
+
+
+# ── Showroom follow-up on a Qualified deal (ISS-958) ──────────────────────────
+SHOWROOM_FOLLOWUP = "showroom_followup"
+_FOLLOWUP_ATTR = "showroom_followup_forwarded_at"
+_FOLLOWUP_DISPLAY = "Showroom follow-up request"
+_FOLLOWUP_STEPS = (
+    "Call the customer today on the number above and give them the update they "
+    "asked for (product, stock, price or store visit).",
+    "Update the Zoho deal with the outcome.",
+    "Note the outcome in the ORM conversation (link above) so the team knows it "
+    "has been handled.",
+)
+
+
+def build_followup_email(display_store: str, channel: str, account: str, name: str,
+                         received: str, message: str, details: str, deals: str,
+                         link: str) -> tuple[str, str]:
+    """(subject, body) — the same action-brief shape as the other forwards."""
+    channel_label = _CHANNEL_LABELS.get(channel, channel.title() if channel else "social media")
+    subject = (f"Action Required: {_FOLLOWUP_DISPLAY} from {channel_label} — "
+               f"{name or 'Durian customer'}")
+    rows = [
+        ("Channel", f"{channel_label} — {account}" if account else channel_label),
+        ("From", name or "a customer"),
+        ("Date", received),
+        ("Showroom", display_store),
+        ("CRM deal", deals),
+        ("Details shared", (details or "").strip()),
+        ("Message", f'"{message}"' if message else ""),
+        ("Conversation in ORM", link),
+        ("Full conversation", "attached as a PDF"),
+    ]
+    body = "\n".join([
+        "Dear Team,", "",
+        f"The customer below is waiting for a follow-up from the showroom on "
+        f"{channel_label}. Their CRM deal is still at the Qualified stage — "
+        "nobody has contacted them yet.", "",
+        "Enquiry Details:",
+        *[f"• {k}: {v}" for k, v in rows if v], "",
+        "Action required:",
+        *[f"{i}. {step}" for i, step in enumerate(_FOLLOWUP_STEPS, 1)], "",
+        "Regards,", "Customer Support Team",
+    ])
+    return subject, body
+
+
+async def forward_followup(conv_id: int, conv: dict, channel: str, deals: list,
+                           details: str = "") -> dict:
+    """Email the customer's follow-up request to the store team(s) owning their
+    Qualified deal(s), cc SHOWROOM_FOLLOWUP_CC. `deals`: [{deal_id, deal_no,
+    store, owner_email}]. At most once a day per chat — a repeat in the same day
+    is already with the store. Returns {forwarded, recipient, already?} or
+    {forwarded: False, reason}."""
+    if not config.PARTNERSHIP_FORWARD_INBOX_ID:
+        return {"forwarded": False, "reason": "not_configured"}
+    ca = conv.get("custom_attributes") or {}
+    if ca.get(_FOLLOWUP_ATTR) and _recent(ca.get(_FOLLOWUP_ATTR), 1):
+        return {"forwarded": True, "already": True, "recipient": ""}
+    cc_addr = config.SHOWROOM_FOLLOWUP_CC
+    stores = list(dict.fromkeys(d["owner_email"].strip().lower()
+                                for d in deals if d.get("owner_email")))
+    forward_to = ", ".join(stores) or cc_addr
+    cc = cc_addr if stores and cc_addr.lower() not in stores else ""
+    if not forward_to:
+        return {"forwarded": False, "reason": "no_recipient"}
+    override = os.environ.get("LOCAL_FORWARD_OVERRIDE", "").strip()
+    if override:
+        forward_to, cc = override, ""
+
+    try:
+        messages = await chatwoot.get_conversation_messages(conv_id)
+    except Exception:
+        messages = []
+    account = (conv.get("inbox") or {}).get("name") or ""
+    if not account and conv.get("inbox_id"):
+        try:
+            account = await chatwoot.get_inbox_name(conv["inbox_id"])
+        except Exception:
+            account = ""
+    message, received = _customer_text(messages)
+    subject, body = build_followup_email(
+        ", ".join(dict.fromkeys(d["store"] for d in deals if d.get("store"))),
+        channel, account, _sender_name(conv), received, message, details,
+        ", ".join(d.get("deal_no") or d["deal_id"] for d in deals), _conv_link(conv_id))
+    pdf = build_pdf(conv, channel, _FOLLOWUP_DISPLAY, messages)
+    await _send(conv_id, SHOWROOM_FOLLOWUP, f"followupfwd_{conv_id}", forward_to, cc,
+                "Showroom team", subject, body, pdf)
+    try:
+        await chatwoot.merge_custom_attributes(conv_id, {_FOLLOWUP_ATTR: _now_iso()})
+    except Exception as e:
+        print(f"[followup-forward] flag merge failed for conv {conv_id}: {e}")
+    return {"forwarded": True, "recipient": forward_to, "cc": cc}
+

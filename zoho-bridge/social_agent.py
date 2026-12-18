@@ -3347,6 +3347,49 @@ def is_chase_up(text: str) -> bool:
     return bool(_CHASE_UP_RE.search(t)) and not _CHASE_NOT_RE.search(t)
 
 
+# Asking the showroom for a follow-up or an update (ISS-958, conv 22518: "When
+# they can able to share the update?" after the agent said the showroom would
+# confirm stock). On a deal still at Qualified this goes to the store team.
+_FOLLOWUP_ASK_RE = re.compile(
+    r"\b(?:(?:any|the|an|share|give|send)\s+(?:\w+\s+)?update|updates?\s+(?:on|about|regarding)"
+    r"|follow[\s-]?up|call\s*(?:me|back)|callback|get\s+back\s+to\s+me|contact\s+me"
+    r"|when\s+(?:will|can|would|do|does|is|are)\s+(?:\w+\s+){0,3}?(?:call|contact|confirm|update|"
+    r"share|reply|respond|revert|get\s+back|let\s+me\s+know|inform)"
+    r"|kab\s+(?:tak\s+)?(?:batao?ge|batayenge|update|bataenge)|update\s+(?:do|dijiye|dena|kab))", re.I)
+_QUALIFIED_STAGE_RE = re.compile(r"^\s*qualified", re.I)
+
+
+def is_showroom_followup(text: str) -> bool:
+    """Chasing a call or an update from the showroom — no product problem."""
+    t = text or ""
+    return bool(_CHASE_UP_RE.search(t) or _FOLLOWUP_ASK_RE.search(t)) \
+        and not _CHASE_NOT_RE.search(t)
+
+
+async def _qualified_deals(ca: dict) -> list:
+    """This chat's open deals whose LIVE Zoho Stage is still Qualified (the
+    store hasn't contacted the customer), each with its owner's email — the
+    store team. The stored crm_deal_stage stands in when Zoho can't be read."""
+    out = []
+    retail = ca.get("retail_deal_owner") or {}
+    for line, did in _deal_lines(ca).items():
+        rec = await zoho_crm.get_deal_fields(did, "Stage,Owner")
+        stage = str(rec.get("Stage") or (ca.get("crm_deal_stage")
+                                         if did == str(ca.get("crm_deal_id")) else "") or "")
+        if not _QUALIFIED_STAGE_RE.match(stage):
+            continue
+        owner = rec.get("Owner") or {}
+        use_retail = line == "furniture" and retail
+        out.append({"deal_id": did, "line": line,
+                    "deal_no": str(ca.get("crm_deal_no") or "")
+                    if did == str(ca.get("crm_deal_id")) else "",
+                    "owner_email": str(owner.get("email") or
+                                       (retail.get("crm_email") if use_retail else "") or ""),
+                    "store": str((retail.get("location") if use_retail else "")
+                                 or owner.get("name") or "")})
+    return out
+
+
 # A complaint needs a stated problem: "we have purchased recliner sofa" alone
 # was escalated as a complaint + emailed to support (conv 13266).
 _PROBLEM_RE = re.compile(
@@ -3594,8 +3637,16 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
                 "note": "the online sales team already has this chat — just reply"}
     conv = ctx.get("conv") or {}
     ca = conv.setdefault("custom_attributes", {}) if isinstance(conv, dict) else {}
+    latest = ctx.get("latest_message") or ""
+    if (config.SHOWROOM_FOLLOWUP_ENABLED and category in ("complaint", "other")
+            and ctx.get("surface") != "comment" and _deal_lines(ca)
+            and is_showroom_followup(latest)):
+        qualified = await _qualified_deals(ca)
+        if qualified:
+            category = "showroom_followup"
+            ctx["followup_deals"] = qualified
     if (category == "complaint" and ctx.get("surface") != "comment" and _deal_lines(ca)
-            and is_chase_up(ctx.get("latest_message") or "")):
+            and is_chase_up(latest)):
         category = "chase_up"
     if ctx.get("surface") != "comment":
         if category in _NEEDS_REGISTRATION and not _deal_lines(ca):
@@ -7087,6 +7138,19 @@ async def _handle_locked(conv, conv_id, channel, surface,
                           "detail": ("reminder note on the Zoho deal" if chase.get("noted")
                                      else "no deal note could be added") +
                                     " — no ticket, not emailed to support (ISS-654)"})
+        followup = {}
+        if category == "showroom_followup":
+            followup = await _showroom_followup(conv_id, conv, channel, latest_message,
+                                                ctx.get("followup_deals") or [],
+                                                esc.get("details") or "")
+            trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                          "label": "Showroom follow-up, not a complaint",
+                          "detail": ("already sent to the store today" if followup.get("already")
+                                     else f"emailed {followup.get('recipient')}"
+                                     + (f" cc {followup['cc']}" if followup.get("cc") else "")
+                                     if followup.get("forwarded") else "email failed")
+                                    + " — deal still Qualified; no ticket, not emailed to "
+                                      "support (ISS-958)"})
         if category in _AFTER_SALES_CATEGORIES and surface != "comment":
             await _mark_after_sales(conv_id, conv, category, str(tk.get("number") or ""))
         # A dealership goes to the team of the line it was registered for (a door
@@ -7100,13 +7164,16 @@ async def _handle_locked(conv, conv_id, channel, surface,
         if team:
             trace.append({"type": "decision", "source": "rule", "visibility": "internal",
                           "label": "Routed", "detail": f"{category} → team '{team}'"})
-        routed = bool(team) or bool(ctx.get("keep_team")) or bool(fwd.get("forwarded"))
+        routed = bool(team) or bool(ctx.get("keep_team")) or bool(fwd.get("forwarded")) \
+            or bool(followup.get("forwarded"))
         lang = reply_language(understood) if surface != "comment" else "english"
         desk_email = (_franchise_desk().get("owner_email") or "") \
             if category == "dealer" and route_vertical != "doors" else ""
         line = (esc.get("customer_message") or "") if ctx.get("keep_team") else \
             localize_line(_CHASE_UP_LINES[1 if chase.get("noted") else 0], lang) \
             if category == "chase_up" else \
+            localize_line(_FOLLOWUP_LINE if followup.get("forwarded") else _CHASE_UP_LINES[0],
+                          lang) if category == "showroom_followup" else \
             _job_hr_line(hr.get("recipient"), lang) if hr.get("forwarded") else \
             _franchise_line(desk_email, lang) if desk_email and surface != "comment" else \
             localize_line(_handoff_line(category, surface, routed,
@@ -7546,6 +7613,9 @@ _CHASE_UP_LINES = (
     "shortly.",
     "Sorry for the wait. We've sent a reminder to the showroom team handling "
     "your enquiry, and they'll call you soon.")
+# Showroom follow-up on a Qualified deal (ISS-958), once it is with the store.
+_FOLLOWUP_LINE = ("Sorry for the wait. We've passed your request to the showroom "
+                  "team handling your enquiry, and they'll get in touch with you soon.")
 _DM_OTHER_LINE = "Thank you — a member of our team will reply to you here shortly."
 
 _COMMENT_COMPLAINT_LINE = ("We're really sorry to hear this. Please DM us your "
@@ -7596,6 +7666,44 @@ async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
     except Exception:
         pass
     return {"noted": bool(noted), "store": store}
+
+
+async def _showroom_followup(conv_id, conv: dict, channel: str, text: str, deals: list,
+                             details: str = "") -> dict:
+    """ISS-958: the customer wants a follow-up / an update and their deal is
+    still Qualified — email the store team (cc SHOWROOM_FOLLOWUP_CC), note it
+    on the Zoho deal, and tell the ORM team. Not a complaint: no Desk ticket,
+    no customer-support email."""
+    try:
+        res = await partnership_forward.forward_followup(conv_id, conv, channel, deals, details)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] showroom follow-up forward failed for conv {conv_id}: {e}")
+        res = {"forwarded": False, "reason": str(e)[:120]}
+    if res.get("already"):
+        return res
+    body = (f"The customer wrote on {channel or 'chat'}: \u201c{(text or '').strip()[:300]}\u201d\n"
+            "They are waiting for a follow-up from the showroom and the deal is still "
+            "Qualified. Please call them.")
+    noted = []
+    for d in deals:
+        try:
+            await zoho_crm.create_note("Deals", d["deal_id"], "Customer asked for a follow-up", body)
+            noted.append(d["deal_id"])
+        except Exception as e:  # noqa: BLE001
+            print(f"[agent] follow-up note failed on deal {d['deal_id']} (conv {conv_id}): {e}")
+    stores = ", ".join(dict.fromkeys(d["store"] for d in deals if d.get("store")))
+    try:
+        await chatwoot.post_private_note(
+            conv_id, "📞 **Showroom follow-up — the deal is still Qualified** (not a "
+            "complaint: no ticket, not emailed to support). "
+            + (f"Emailed {res['recipient']}" + (f" (cc {res['cc']})" if res.get("cc") else "")
+               + " with the ORM link + transcript PDF" if res.get("forwarded")
+               else "The email to the store could not be sent — please forward it")
+            + (f"; store: {stores}" if stores else "") + "."
+            + (" Reminder note added to the Zoho deal." if noted else ""))
+    except Exception:
+        pass
+    return res
 
 
 async def _route_handoff(conv_id, category: str, vertical: str) -> str:
@@ -7651,6 +7759,11 @@ def _job_hr_line(hr_email: str, lang: str = "english") -> str:
 # match the customer's language — conv 15622 "Aapke yahan job mil jaega" got
 # the English HR line). Keyed by the English line; anything not here stays as is.
 _LINE_TRANSLATIONS = {
+    _FOLLOWUP_LINE: (
+        "Intezaar ke liye maafi chahte hain. Humne aapki request aapki enquiry dekh rahi "
+        "showroom team ko bhej di hai, aur woh jaldi hi aapse sampark karenge.",
+        "इंतज़ार के लिए क्षमा करें। हमने आपका अनुरोध आपकी पूछताछ देख रही शोरूम टीम को भेज दिया है, "
+        "और वे जल्द ही आपसे संपर्क करेंगे।"),
     _CHASE_UP_LINES[0]: (
         "Intezaar ke liye maafi chahte hain. Hamari team ka koi sadasya jaldi hi aapki "
         "enquiry par follow up karega.",
