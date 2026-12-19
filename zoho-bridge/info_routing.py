@@ -287,6 +287,31 @@ def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) ->
     return out
 
 
+_ADDR_RE = re.compile(r"[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[A-Za-z]{2,}")
+
+
+def email_addresses(*values) -> set[str]:
+    """Every address in To / Cc values (lists or "Name <a@b>, c@d" strings), lowercased."""
+    found = set()
+    for v in values:
+        for item in (v if isinstance(v, (list, tuple)) else [v]):
+            found.update(a.lower() for a in _ADDR_RE.findall(str(item or "")))
+    return found
+
+
+def already_addressed(decision: dict, rules: dict, addressed: set) -> list[str]:
+    """The category's own team addresses the sender already wrote to (ISS-959:
+    a complaint sent To customersupport@ with info@ copied). Forwarding it again
+    adds nothing — the team has it. Team addresses = the category's forward_to,
+    cc and handled_by. Only for a confident forward / hold decision."""
+    if decision.get("route") not in ("forward", "hold"):
+        return []
+    cfg = categories(rules).get(decision.get("category")) or {}
+    team = [*recipients(cfg.get("forward_to")), *recipients(cfg.get("cc")),
+            *recipients(cfg.get("handled_by"))]
+    return [a for a in dict.fromkeys(t.lower() for t in team) if a in addressed]
+
+
 async def decide(content: str, sender_email: str, subject: str,
                  lf_parent: Optional[dict] = None) -> dict:
     """Sender rule first (no AI), otherwise the AI — then route()."""

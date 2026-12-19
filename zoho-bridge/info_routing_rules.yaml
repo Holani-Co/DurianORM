@@ -16,6 +16,9 @@
 #                  hold    → no owner yet: label + note, left open in the inbox
 #   forward_to     comma-separated recipients (forward only)
 #   cc             list of extra recipients (forward only)
+#   handled_by     the team's own addresses: an email the sender already sent
+#                  To / Cc one of these (or forward_to / cc) is not forwarded
+#                  again — labelled, noted and resolved (ISS-959)
 #   description    LLM-facing sentence: when to pick this category
 #   examples       subject lines from the review (customer names removed); where
 #                  the review had none (job, other pitch, group company) they
@@ -84,6 +87,9 @@ categories:
     display_name: Customer complaint
     group: Needs a business owner
     action: hold
+    # Already sent To / Cc this team → nothing to forward; resolved (ISS-959).
+    handled_by:
+      - customersupport@durian.in
     description: |
       A customer unhappy with a Durian product, delivery, installation, store,
       service or refund — defects, damage, delays, refund disputes.

@@ -1,12 +1,15 @@
 # Durian — Campaign Chats as Excel: a Summary sheet (counts per campaign) and a
-# Chats sheet (one row per chat with its ID, link, deal and how it ended).
+# Chats sheet (one row per chat with its ID, link, deal, how it ended and the
+# conversation itself, so a showroom reading it knows what the customer said).
 class Reports::CampaignChatsXlsx
   TZ = 'Asia/Kolkata'.freeze
   SUMMARY_HEADERS = ['Campaign', 'Chats', 'Customer replied', 'Resolved automatically', 'Resolved by the team / AI', 'Open'].freeze
   HEADERS = ['Conversation ID', 'Link', 'Campaign', 'Deal No', 'Inbox', 'Deal message sent', 'Customer replied',
-             'Last customer message', 'Status', 'Resolved on', 'Customer name', 'Phone', 'Assigned agent'].freeze
+             'Last customer message', 'Status', 'Resolved on', 'Customer name', 'Phone', 'Assigned agent',
+             'Conversation'].freeze
   TYPES = [:string] * HEADERS.size
-  WIDTHS = [14, 46, 24, 14, 20, 18, 12, 18, 24, 18, 26, 18, 18].freeze
+  WIDTHS = [14, 46, 24, 14, 20, 18, 12, 18, 24, 18, 26, 18, 18, 80].freeze
+  TRANSCRIPT_MAX = 4000 # characters per cell, newest messages kept
   OUTCOMES = { 'auto_resolved' => 'Resolved automatically', 'resolved' => 'Resolved', 'open' => 'Open' }.freeze
 
   def initialize(account:, chats:)
@@ -53,7 +56,28 @@ class Reports::CampaignChatsXlsx
     conv = row.conversation
     [conv.display_id.to_s, link(conv), row.campaign, row.deal_no, conv.inbox&.name, time(row.deal_at),
      row.replied? ? 'Yes' : 'No', time(row.last_customer_at), OUTCOMES[row.outcome], time(row.resolved_at),
-     conv.contact&.name, conv.contact&.phone_number, conv.assignee&.name]
+     *people(conv), transcripts[conv.id]]
+  end
+
+  def people(conv)
+    [conv.contact&.name, conv.contact&.phone_number, conv.assignee&.name]
+  end
+
+  # conversation id → "17 Dec 11:47 Durian: …\n17 Dec 12:02 Customer: …" (no internal notes).
+  def transcripts
+    @transcripts ||= Message.where(conversation_id: @chats.rows.map { |row| row.conversation.id },
+                                   private: false, message_type: %i[incoming outgoing])
+                            .where.not(content: [nil, '']).reorder(:created_at)
+                            .pluck(:conversation_id, :message_type, :created_at, :content)
+                            .group_by(&:first)
+                            .transform_values { |messages| transcript(messages) }
+  end
+
+  def transcript(messages)
+    text = messages.map do |_id, type, at, content|
+      "#{time(at)} #{type == 'incoming' ? 'Customer' : 'Durian'}: #{content.squish}"
+    end.join("\n")
+    text.length > TRANSCRIPT_MAX ? "…#{text.last(TRANSCRIPT_MAX - 1)}" : text
   end
 
   def link(conv)
