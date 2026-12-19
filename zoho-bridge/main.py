@@ -3654,6 +3654,17 @@ def _complaint_fallback_ask(name: str, missing: list) -> str:
             "team right away.\n\nRegards,\nTeam Durian")
 
 
+_ASK_ORDER_RE = re.compile(r"\b(order\s*(id|number|no)|invoice|bill\s*(number|no)?)\b", re.I)
+_ASK_PHONE_RE = re.compile(r"\b(?:phone|mobile)\b|\bcontact\s*(?:number|no)\b", re.I)
+
+
+def _ask_repeats_known(ask: str, have_order: bool, have_phone: bool) -> bool:
+    """The AI's ask requests something we already have (ISS-263: only the phone
+    was missing, yet it asked for the order ID) — use the fixed ask instead."""
+    return bool((have_order and _ASK_ORDER_RE.search(ask or ""))
+                or (have_phone and _ASK_PHONE_RE.search(ask or "")))
+
+
 def _complaint_text_reason(text: str) -> str:
     """When the AI is down: the customer's own words as the complaint reason,
     if they wrote more than a line ("mirror found broken in a sealed pack").
@@ -3757,6 +3768,11 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
     text = f"{subject}\n{body}"
     order_ids = _extract_order_ids(text)
     phones    = _extract_phones(text)
+    # What the customer's attachment shows counts too (ISS-263, conv 19897: the
+    # invoice PDF carried the order numbers and contact number, and the gate
+    # still asked for the order ID).
+    doc_ref, doc_phones = _document_refs(await _extracted_documents(conv_id))
+    phones = list(dict.fromkeys(phones + doc_phones))
     have_phone = bool(phones)
     name = _resolve_customer_name(sender_name, sender_email)
 
@@ -3770,7 +3786,7 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
     # accept the bare order id / invoice-bill number the LLM pulled from the
     # message — so a customer who just replies "83452 HG" (no keyword) is
     # recognised, and an offline invoice/bill number counts too.
-    order_ref = order_ids[0] if order_ids else (gate.get("order_ref") or "").strip()
+    order_ref = order_ids[0] if order_ids else ((gate.get("order_ref") or "").strip() or doc_ref)
     # A product item code is not an order / invoice number (ISS-647: the agent
     # asked whether "RICH/37827/HB" was an order reference).
     if order_ref and item_codes.resolve(order_ref):
@@ -3816,7 +3832,9 @@ async def _run_complaint_details_gate(conv_id: int, sender_name: str,
             print(f"[complaint-gate] conv {conv_id}: AI unavailable — not repeating the ask for {missing}")
             return [f"🎫 Complaint details ({missing}) still missing and the AI could not read "
                     f"the reply — the ask was NOT sent again; flagged for the team."], False
-    ask = gate.get("ask_reply") or _complaint_fallback_ask(name, missing_list)
+    ask = gate.get("ask_reply")
+    if not ask or _ask_repeats_known(ask, have_order, have_phone):
+        ask = _complaint_fallback_ask(name, missing_list)
     await chatwoot.merge_custom_attributes(conv_id, {
         "pending_complaint_details": {"attempts": attempt + 1, "asked_at": _now_iso()}})
     if sender_email:
@@ -4482,10 +4500,47 @@ _EXTRACTION_TASKS: set = set()
 _EXTRACTION_WRITE_LOCK = asyncio.Lock()
 
 
+# conv id → its newest extraction task, so the complaint gate can wait for the
+# attachment to be read before deciding what's missing (ISS-263).
+_EXTRACTION_BY_CONV: dict = {}
+
+
 def _schedule_document_extraction(data: dict) -> None:
     task = asyncio.create_task(_maybe_extract_documents(data))
     _EXTRACTION_TASKS.add(task)
     task.add_done_callback(_EXTRACTION_TASKS.discard)
+    conv_id = (data.get("conversation") or {}).get("id")
+    if conv_id:
+        _EXTRACTION_BY_CONV[conv_id] = task
+        task.add_done_callback(lambda t, c=conv_id: _EXTRACTION_BY_CONV.get(c) is t
+                               and _EXTRACTION_BY_CONV.pop(c, None))
+
+
+async def _extracted_documents(conv_id: int, wait: float = 20.0) -> list:
+    """The bills / invoices read from this chat's attachments — after waiting
+    (up to `wait` s) for a read still running on the newest message."""
+    task = _EXTRACTION_BY_CONV.get(conv_id)
+    if task and not task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), wait)
+        except Exception:  # noqa: BLE001 — slow or failed read: go with what's stored
+            pass
+    try:
+        return ((await chatwoot.get_conversation(conv_id)).get("custom_attributes") or {}) \
+            .get("extracted_documents") or []
+    except Exception:
+        return []
+
+
+def _document_refs(docs: list) -> tuple[str, list[str]]:
+    """(order / invoice number, phones) printed on the customer's attachments."""
+    ref, phones = "", []
+    for d in docs or []:
+        ref = ref or str(d.get("order_id") or d.get("invoice_number") or "").split(",")[0].strip()
+        details = " ".join(f"{x.get('label')}: {x.get('value')}"
+                           for x in d.get("other_details") or [] if isinstance(x, dict))
+        phones += _extract_phones(details)
+    return ref, list(dict.fromkeys(phones))
 
 
 def _format_document_note(doc: dict) -> str:
@@ -4702,7 +4757,17 @@ async def _handle_info_inbox(data: dict) -> dict:
     lines = info_routing.note_header(d)
     to, cc = list(d.get("forward_to") or []), list(d.get("cc") or [])
     forwarded = False
-    if d["route"] == "forward":
+    mail = msg_attrs(data).get("email") or {}
+    team_has_it = info_routing.already_addressed(
+        d, info_routing.load_rules(),
+        info_routing.email_addresses(mail.get("to"), mail.get("cc")))
+    if team_has_it:
+        # ISS-959: the sender already wrote to the right team (a complaint To
+        # customersupport@ with info@ in copy) — forwarding it again adds nothing.
+        lines.append(f"✉️ Already sent to {', '.join(team_has_it)} by the sender — "
+                     "nothing to forward.")
+        d = {**d, "route": "already_addressed"}
+    elif d["route"] == "forward":
         if _LOCAL_FORWARD_OVERRIDE:
             to, cc = [_LOCAL_FORWARD_OVERRIDE], []
             lines.append(f"🧪 Local test: forward redirected to {_LOCAL_FORWARD_OVERRIDE}.")
@@ -4749,12 +4814,16 @@ async def _handle_info_inbox(data: dict) -> dict:
         await chatwoot.merge_custom_attributes(conv_id, {"info_routing": state})
     except Exception as e:
         print(f"[info] conv {conv_id}: saving routing state failed: {e}")
-    if forwarded and config.RESOLVE_AFTER_FORWARD:
-        try:
-            await chatwoot.toggle_status(conv_id, "resolved")
-            lines.append("✅ Resolved — the owner has it now.")
-        except Exception as e:
-            print(f"[info] conv {conv_id}: resolve failed: {e}")
+    if (forwarded or team_has_it) and config.RESOLVE_AFTER_FORWARD:
+        if team_has_it and config.INFO_ROUTING_DRY_RUN:
+            lines.append("🧪 Trial run — would resolve it. Left open.")
+        else:
+            try:
+                await chatwoot.toggle_status(conv_id, "resolved")
+                lines.append("✅ Resolved — the owner has it now." if forwarded else
+                             "✅ Resolved — the team already has it.")
+            except Exception as e:
+                print(f"[info] conv {conv_id}: resolve failed: {e}")
     try:
         await chatwoot.post_private_note(conv_id, "\n".join(lines))
     except Exception as e:
