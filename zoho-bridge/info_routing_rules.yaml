@@ -12,7 +12,7 @@
 # complaints / business enquiries / other pitches follow the hello@ owner of the
 # same kind of mail, and mail nobody needs to act on (job applications, legal
 # notices, group-company mail, staff notices, events, newsletters, promotions)
-# is resolved automatically.
+# is resolved automatically. So is every email from HDFC Bank (by sender).
 #
 # Schema per category:
 #   display_name   label shown in the private note
@@ -177,11 +177,23 @@ categories:
       mobile and utility bills and their payment receipts), statements and
       balance confirmations.
     examples:
-      - "Loan Closure Confirmation (HDFC Bank)"
+      - "Loan Account Statement (Axis Bank)"
       - "Payment Notification from Valor Innovation"
       - "PVR INOX E-Invoices - Durian Industries Ltd"
     keywords: [Bank, Loan Account, Loan Closure, Payment Notification, Payment Advice,
       Remittance, Invoice, E-Invoice, Bill, Statement, Balance Confirmation, NEFT, RTGS]
+
+  hdfc_bank_mail:
+    display_name: HDFC Bank mail
+    group: Finance, tax and shipments
+    action: resolve
+    description: |
+      Any email sent by HDFC Bank itself — alerts, loan statements and
+      closure confirmations, notices. Sorted by the sender's address (see
+      sender_rules), not by the AI.
+    examples:
+      - "Loan Closure Confirmation"
+      - "Outstanding Loan Statement"
 
   finance_tax_regulatory:
     display_name: Tax, regulators and certification
@@ -391,6 +403,15 @@ categories:
 sender_rules:
   - sender: "erp@durian.in"
     category: erp_po_copy
+  # HDFC Bank's own mail (Durian, 21 Dec 2026: resolve, do not forward).
+  - sender: "@hdfcbank.bank.in"
+    category: hdfc_bank_mail
+  - sender: "@hdfc.bank.in"
+    category: hdfc_bank_mail
+  - sender: "@hdfcbank.com"
+    category: hdfc_bank_mail
+  - sender: "@hdfcbank.net"
+    category: hdfc_bank_mail
   - sender: "@durian.in"
     category: internal_notice
   - sender: "no-reply@accounts.google.com"

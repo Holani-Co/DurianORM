@@ -74,7 +74,7 @@ def test_nothing_is_left_on_hold():
 
 def test_mail_nobody_acts_on_is_auto_resolved():
     resolved = {k for k, v in RULES["categories"].items() if v.get("action") == "resolve"}
-    assert resolved == {"erp_po_copy", "legal_ip_notice", "job_application", "internal_notice",
+    assert resolved == {"erp_po_copy", "hdfc_bank_mail", "legal_ip_notice", "job_application", "internal_notice",
                         "industry_events", "newsletters", "promotions_other", "group_company"}
     d = ir.route({"category": "erp_po_copy", "confidence": 1.0}, RULES)
     assert d["route"] == "resolve" and d["forward_to"] == []
@@ -110,6 +110,10 @@ def test_recipients_parsing():
     ("erp@durian.in", "erp_po_copy"),
     ("ERP@Durian.in", "erp_po_copy"),
     ("hr.team@durian.in", "internal_notice"),
+    ("alerts@hdfcbank.bank.in", "hdfc_bank_mail"),
+    ("Statements@HDFC.bank.in", "hdfc_bank_mail"),
+    ("alerts@hdfcbank.net", "hdfc_bank_mail"),
+    ("alerts@axisbank.com", None),
     ("no-reply@accounts.google.com", "internal_notice"),
     ("mailer-daemon@googlemail.com", "internal_notice"),
     ("postmaster@outlook.com", "internal_notice"),
@@ -347,6 +351,15 @@ def test_complaint_is_forwarded_to_customer_support_and_resolved(env, monkeypatc
     assert fake.sent[0]["to_emails"] == "customersupport@durian.in"
     assert fake.sent[0]["cc_emails"] == "Jeevan.jyoti@durian.in"
     assert "info-customer-complaint" in fake.labels and "auto-forwarded" in fake.labels
+
+
+def test_hdfc_bank_mail_is_resolved_without_the_ai(env, monkeypatch):
+    stub, calls = env
+    stub("finance_bank_payments")
+    fake = FakeChatwoot(sender_email="alerts@hdfcbank.bank.in")
+    _run(fake, monkeypatch, _event("alerts@hdfcbank.bank.in"))
+    assert calls == [] and fake.sent == []               # no AI call, nothing forwarded
+    assert fake.status == "resolved" and fake.labels == ["info-hdfc-bank-mail"]
 
 
 def test_newsletter_is_resolved_without_forwarding(env, monkeypatch):
