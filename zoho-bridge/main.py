@@ -4789,6 +4789,8 @@ async def _handle_info_inbox(data: dict) -> dict:
     elif d["route"] == "hold":
         lines.append("⏸️ No owner is set for this category yet, so it was left "
                      "here — not forwarded.")
+    elif d["route"] == "resolve":
+        lines.append("📥 Automatic mail with nothing to action — not forwarded.")
     else:
         lines.append("⏸️ Left here for a person to check — nothing was sent. To "
                      "send it on, use ⋮ → Forward email.")
@@ -4814,7 +4816,16 @@ async def _handle_info_inbox(data: dict) -> dict:
         await chatwoot.merge_custom_attributes(conv_id, {"info_routing": state})
     except Exception as e:
         print(f"[info] conv {conv_id}: saving routing state failed: {e}")
-    if (forwarded or team_has_it) and config.RESOLVE_AFTER_FORWARD:
+    if d["route"] == "resolve":
+        # ERP purchase-order / invoice copies: kept for the record, never left
+        # in the open or unassigned lists.
+        try:
+            await chatwoot.toggle_status(conv_id, "resolved")
+            lines.append("✅ Resolved automatically.")
+        except Exception as e:
+            print(f"[info] conv {conv_id}: resolve failed: {e}")
+            lines.append(f"⚠️ Could not resolve it automatically ({e}) — left open.")
+    elif (forwarded or team_has_it) and config.RESOLVE_AFTER_FORWARD:
         if team_has_it and config.INFO_ROUTING_DRY_RUN:
             lines.append("🧪 Trial run — would resolve it. Left open.")
         else:
@@ -4837,6 +4848,13 @@ async def _info_followup(conv_id: int, full: dict, state: dict, data: dict) -> d
     """A new email in a thread we already routed. Only a thread we FORWARDED
     passes it on — to the same owners — and only mail from the outside sender
     (see info_routing.followup_check). Everything else stays as it is."""
+    if state.get("route") == "resolve":
+        # More automatic mail in an auto-resolved thread: keep it resolved.
+        try:
+            await chatwoot.toggle_status(conv_id, "resolved")
+        except Exception as e:
+            print(f"[info] conv {conv_id}: resolve failed: {e}")
+        return {"ignored": True, "reason": "info_followup_auto_resolved"}
     if not config.INFO_ROUTING_FOLLOWUPS_ENABLED:
         return {"ignored": True, "reason": "info_followups_off"}
     frm = _message_from(data)
