@@ -7565,3 +7565,25 @@ def test_expo_button_tap_gets_the_fixed_reply_not_the_agent(monkeypatch):
     assert out == {"handled": "campaign_button_reply", "button": "I'll Visit the Expo"}
     assert fake.sent[0].startswith("Great! We look forward to meeting you at WOFX.")
     assert fake.labels == ["franchise-expo-visit"] and fake.attrs[0]["no_new_deal_until"]
+
+
+# --- ISS-974 (chat 24122): a "Nice" comment on a post got no reply — "nice" was
+#     on the silent low-value list. Praise gets its thank-you; bare filler doesn't.
+
+def test_praise_comment_is_not_low_value():
+    import main
+    for praise in ("Nice", "nice", "Very nice", "Beautiful", "Superb 👍", "Wow"):
+        assert not sa.is_low_value_comment(praise), praise
+        assert not main._is_low_value_comment(praise), praise
+        assert sa.is_praise_comment(praise), praise
+    for filler in ("ok", "Okay", "hi", "gm", "🙏", "👍"):
+        assert sa.is_low_value_comment(filler), filler
+
+
+def test_praise_comment_read_as_unclear_still_reaches_the_agent(monkeypatch):
+    unclear = {"language": "english", "kind": "unclear", "meaning": "Nice."}
+    for praise in ("Nice", "Beautiful"):
+        msgs = [{"message_type": 0, "content": praise}]
+        res, fake, _ = _run_gate(monkeypatch, dict(unclear), msgs=msgs,
+                                 surface="comment", latest=praise)
+        assert res == "agent" and not fake.notes and fake.status is None, praise
