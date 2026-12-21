@@ -7,7 +7,7 @@
 #      account alerts and bounces — otherwise the AI picks one info@ category;
 #   2. route():  forward  → owner set and the AI is confident: email the trail
 #                           to the owner, tag, resolve;
-#                hold     → no owner set yet: label + note, left in the inbox;
+#                hold     → no owner set: label + note, left in the inbox;
 #                resolve  → nothing to action (ERP copies): label + note, resolved;
 #                review   → AI not sure: label + note, left for a person.
 # A later email in a thread we forwarded goes to the same owners
@@ -77,6 +77,26 @@ def recipients(value) -> list[str]:
     return out
 
 
+def _hello_category(key: str) -> dict:
+    """A hello@durian.in category as it is live (YAML + the ORM Settings
+    override), or {} when it cannot be read."""
+    try:
+        return ((classifier._effective_rules() or {}).get("categories") or {}).get(key) or {}
+    except Exception as e:  # noqa: BLE001
+        print(f"[info] hello@ rules unreadable ({type(e).__name__}: {e})")
+        return {}
+
+
+def owners(cfg: dict) -> tuple[list[str], list[str]]:
+    """(to, cc) for a forward category: its own forward_to / cc, or — with
+    same_as_hello — the owner of that hello@ category, so the same kind of
+    mail reaches the same person whichever mailbox it arrived at."""
+    cfg = cfg or {}
+    src = _hello_category(cfg["same_as_hello"]) if cfg.get("same_as_hello") else cfg
+    to = recipients(src.get("forward_to"))
+    return to, [c for c in recipients(src.get("cc")) if c.lower() not in {t.lower() for t in to}]
+
+
 def validate(rules: dict) -> list[str]:
     """Problems that would make routing misbehave (empty list = fine)."""
     problems = []
@@ -87,10 +107,12 @@ def validate(rules: dict) -> list[str]:
         if action not in ("forward", "hold", "resolve"):
             problems.append(f"{key}: action must be forward, hold or resolve (got {action!r})")
         if action == "forward":
-            to = recipients(cfg.get("forward_to"))
+            to, cc = owners(cfg)
             if not to:
-                problems.append(f"{key}: forward category without forward_to")
-            for addr in to + recipients(cfg.get("cc")):
+                problems.append(f"{key}: forward category without an owner (forward_to"
+                                + (f", or hello@ category {cfg['same_as_hello']!r} has none)"
+                                   if cfg.get("same_as_hello") else ")"))
+            for addr in to + cc:
                 if not _EMAIL_RE.match(addr):
                     problems.append(f"{key}: not an email address: {addr!r}")
     for r in (rules or {}).get("sender_rules") or []:
@@ -277,12 +299,9 @@ def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) ->
     elif float(result.get("confidence") or 0) < bar:
         out["route"] = "review"
         out["guess"] = cat
-    elif cfg.get("action") == "forward" and recipients(cfg.get("forward_to")):
-        to = recipients(cfg.get("forward_to"))
+    elif cfg.get("action") == "forward" and owners(cfg)[0]:
         out["route"] = "forward"
-        out["forward_to"] = to
-        out["cc"] = [c for c in recipients(cfg.get("cc"))
-                     if c.lower() not in {t.lower() for t in to}]
+        out["forward_to"], out["cc"] = owners(cfg)
     elif cfg.get("action") == "resolve":
         out["route"] = "resolve"
     else:
@@ -310,8 +329,8 @@ def already_addressed(decision: dict, rules: dict, addressed: set) -> list[str]:
     if decision.get("route") not in ("forward", "hold"):
         return []
     cfg = categories(rules).get(decision.get("category")) or {}
-    team = [*recipients(cfg.get("forward_to")), *recipients(cfg.get("cc")),
-            *recipients(cfg.get("handled_by"))]
+    to, cc = owners(cfg)
+    team = [*to, *cc, *recipients(cfg.get("handled_by"))]
     return [a for a in dict.fromkeys(t.lower() for t in team) if a in addressed]
 
 
