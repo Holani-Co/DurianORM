@@ -133,8 +133,9 @@ _EMOJI_RE = re.compile(
     "\U00002600-\U000026FF\U0001F900-\U0001F9FF]")
 _KEEP_GLYPHS = {"📞", "🗺️"}          # part of the approved store-card text
 
+# Praise ("nice") is NOT here — it gets a thank-you (PR #314; ISS-974).
 _LOW_VALUE = {"hi", "hii", "hiii", "hello", "hey", "gm", "gn", "good morning",
-              "good evening", "good night", "namaste", "nice", "ok", "okay",
+              "good evening", "good night", "namaste", "ok", "okay",
               "🙏", "❤️", "🔥", "👍"}
 
 # Inbox → vertical: decides DEAL ROUTING default, never the customer's
@@ -6635,8 +6636,10 @@ async def _handle_locked(conv, conv_id, channel, surface,
             # "unclear" path so a customer is never silenced by a misread.
             if understood.get("kind") == "gibberish" and (new_media or _could_be_real(raw)):
                 understood["kind"] = "unclear"
-            # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776).
-            if understood.get("kind") in ("unclear", "gibberish") and is_short_ask(raw):
+            # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776); a
+            # praise comment ("Nice", "Beautiful") gets its thank-you (ISS-974).
+            if understood.get("kind") in ("unclear", "gibberish") and (
+                    is_short_ask(raw) or (surface == "comment" and is_praise_comment(raw))):
                 understood["kind"] = "durian_enquiry"
             print(f"[agent] conv {conv_id} understood as {understood.get('kind')} "
                   f"({understood.get('language')})")
