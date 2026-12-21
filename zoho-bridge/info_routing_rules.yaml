@@ -14,6 +14,8 @@
 #   group          the review's top-level group (shown before the category)
 #   action         forward → email the trail to forward_to (+ cc), tag, resolve
 #                  hold    → no owner yet: label + note, left open in the inbox
+#                  resolve → nothing to action (automatic mail): label + note,
+#                            resolved at once, kept resolved if more mail arrives
 #   forward_to     comma-separated recipients (forward only)
 #   cc             list of extra recipients (forward only)
 #   handled_by     the team's own addresses: an email the sender already sent
@@ -198,7 +200,7 @@ categories:
   erp_po_copy:
     display_name: ERP purchase order copy
     group: Internal Durian mail
-    action: hold
+    action: resolve
     description: |
       An automatic purchase-order copy or status mail from Durian's ERP
       (erp@durian.in).

@@ -48,10 +48,17 @@ def test_owners_match_durians_notes():
 def test_categories_without_an_owner_are_held():
     held = {k for k, v in RULES["categories"].items() if v.get("action") == "hold"}
     assert held == {"legal_ip_notice", "customer_complaint", "business_enquiry", "oem_supply",
-                    "job_application", "erp_po_copy", "internal_notice", "pitch_other",
+                    "job_application", "internal_notice", "pitch_other",
                     "industry_events", "newsletters", "promotions_other", "group_company"}
     for k in held:
         assert not RULES["categories"][k].get("forward_to"), k
+
+
+def test_erp_copies_are_auto_resolved():
+    resolved = {k for k, v in RULES["categories"].items() if v.get("action") == "resolve"}
+    assert resolved == {"erp_po_copy"}
+    d = ir.route({"category": "erp_po_copy", "confidence": 1.0}, RULES)
+    assert d["route"] == "resolve" and d["forward_to"] == []
 
 
 def test_validate_catches_broken_rules():
@@ -325,6 +332,21 @@ def test_erp_copy_is_sorted_without_the_ai(env, monkeypatch):
     _run(fake, monkeypatch, _event("erp@durian.in"))
     assert calls == []                                  # no AI call
     assert fake.sent == [] and fake.labels == ["info-erp-po-copy"]
+    assert fake.status == "resolved"                    # never left open / unassigned
+    assert fake.attrs["info_routing"]["route"] == "resolve"
+    assert "Automatic mail with nothing to action" in fake.notes[0]
+    assert "✅ Resolved automatically." in fake.notes[0]
+
+
+def test_more_mail_in_an_erp_thread_stays_resolved(env, monkeypatch):
+    stub, _ = env
+    stub("govt_psu_business")
+    monkeypatch.setattr(config, "INFO_ROUTING_FOLLOWUPS_ENABLED", False)
+    fake = FakeChatwoot(attrs={"info_routing": {"route": "resolve", "forwarded": False}},
+                        sender_email="erp@durian.in")
+    out = _run(fake, monkeypatch, _event("erp@durian.in", mid=6))
+    assert out["reason"] == "info_followup_auto_resolved"
+    assert fake.status == "resolved" and fake.sent == [] and fake.notes == []
 
 
 def test_followup_from_sender_is_forwarded_once(env, monkeypatch):

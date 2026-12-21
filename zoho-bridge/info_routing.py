@@ -8,6 +8,7 @@
 #   2. route():  forward  → owner set and the AI is confident: email the trail
 #                           to the owner, tag, resolve;
 #                hold     → no owner set yet: label + note, left in the inbox;
+#                resolve  → nothing to action (ERP copies): label + note, resolved;
 #                review   → AI not sure: label + note, left for a person.
 # A later email in a thread we forwarded goes to the same owners
 # (followup_check stops loops: internal senders, bounces, a daily cap).
@@ -83,8 +84,8 @@ def validate(rules: dict) -> list[str]:
     for key, cfg in cats.items():
         cfg = cfg or {}
         action = cfg.get("action")
-        if action not in ("forward", "hold"):
-            problems.append(f"{key}: action must be forward or hold (got {action!r})")
+        if action not in ("forward", "hold", "resolve"):
+            problems.append(f"{key}: action must be forward, hold or resolve (got {action!r})")
         if action == "forward":
             to = recipients(cfg.get("forward_to"))
             if not to:
@@ -261,7 +262,7 @@ async def classify(content: str, sender_email: str = "", subject: str = "",
 # ── Routing decision ─────────────────────────────────────────────────────────
 
 def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) -> dict:
-    """Turn a classification into what to do: forward / hold / review."""
+    """Turn a classification into what to do: forward / hold / resolve / review."""
     bar = config.INFO_ROUTING_AUTO_CONFIDENCE if auto_confidence is None else auto_confidence
     cats = categories(rules)
     cat = result.get("category") or FALLBACK
@@ -282,6 +283,8 @@ def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) ->
         out["forward_to"] = to
         out["cc"] = [c for c in recipients(cfg.get("cc"))
                      if c.lower() not in {t.lower() for t in to}]
+    elif cfg.get("action") == "resolve":
+        out["route"] = "resolve"
     else:
         out["route"] = "hold"
     return out
