@@ -111,6 +111,8 @@ export default {
     return {
       message: '',
       inReplyTo: {},
+      // Durian (ISS-947): hide the composer so the whole email / chat is visible.
+      isReplyCollapsed: false,
       isFocused: false,
       showEmojiPicker: false,
       attachedFiles: [],
@@ -902,6 +904,7 @@ export default {
       this.hideContentTemplatesModal();
     },
     setReplyMode(mode = REPLY_EDITOR_MODES.REPLY) {
+      this.isReplyCollapsed = false;
       // Clear attachments when switching between private note and reply modes
       // This is to prevent from breaking the upload rules
       if (this.attachedFiles.length > 0) this.attachedFiles = [];
@@ -1166,6 +1169,7 @@ export default {
       });
     },
     onReplyToMessage() {
+      this.isReplyCollapsed = false;
       this.fetchAndSetReplyTo();
       if (this.inReplyTo) {
         this.$nextTick(() => {
@@ -1231,7 +1235,9 @@ export default {
       :is-message-length-reaching-threshold="isMessageLengthReachingThreshold"
       :characters-remaining="charactersRemaining"
       :editor-content="message"
+      :is-collapsed="isReplyCollapsed"
       @set-reply-mode="setReplyMode"
+      @toggle-collapse="isReplyCollapsed = !isReplyCollapsed"
       @toggle-editor-size="toggleEditorSize"
       @toggle-copilot="copilot.toggleEditor"
       @execute-copilot-action="executeCopilotAction"
@@ -1242,168 +1248,170 @@ export default {
       @insert="handleInsert"
       @close="onSearchPopoverClose"
     />
-    <Transition
-      mode="out-in"
-      enter-active-class="transition-all duration-300 ease-out"
-      enter-from-class="opacity-0 translate-y-2 scale-[0.98]"
-      enter-to-class="opacity-100 translate-y-0 scale-100"
-      leave-active-class="transition-all duration-200 ease-in"
-      leave-from-class="opacity-100 translate-y-0 scale-100"
-      leave-to-class="opacity-0 translate-y-2 scale-[0.98]"
-    >
-      <div :key="copilot.editorTransitionKey.value" class="reply-box__top">
-        <ReplyToMessage
-          v-if="shouldShowReplyToMessage"
-          :message="inReplyTo"
-          @dismiss="resetReplyToMessage"
-        />
-        <EmojiInput
-          v-if="showEmojiPicker"
-          v-on-clickaway="hideEmojiPicker"
-          :class="{
-            'emoji-dialog--expanded': isOnExpandedLayout,
-          }"
-          :on-click="addIntoEditor"
-        />
-        <ReplyEmailHead
-          v-if="showReplyHead && isDefaultEditorMode"
-          v-model:cc-emails="ccEmails"
-          v-model:bcc-emails="bccEmails"
-          v-model:to-emails="toEmails"
-        />
-        <AudioRecorder
-          v-if="showAudioRecorderEditor"
-          ref="audioRecorderInput"
-          :audio-record-format="audioRecordFormat"
-          @recorder-progress-changed="onRecordProgressChanged"
-          @finish-record="onFinishRecorder"
-          @play="recordingAudioState = 'playing'"
-          @pause="recordingAudioState = 'paused'"
-        />
-        <CopilotEditorSection
-          v-if="copilot.isActive.value && !showAudioRecorderEditor"
-          :show-copilot-editor="copilot.showEditor.value"
-          :is-generating-content="copilot.isGenerating.value"
-          :generated-content="copilot.generatedContent.value"
-          :placeholder="$t('CONVERSATION.FOOTER.COPILOT_MSG_INPUT')"
-          @focus="onFocus"
-          @blur="onBlur"
-          @clear-selection="clearEditorSelection"
-          @close="copilot.showEditor.value = false"
-          @content-ready="copilot.setContentReady"
-          @send="copilot.sendFollowUp"
-        />
-        <WootMessageEditor
-          v-else-if="!showAudioRecorderEditor"
-          ref="messageEditor"
-          v-model="message"
-          :conversation-id="conversationId"
-          :editor-id="editorStateId"
-          class="input popover-prosemirror-menu"
-          :is-private="isOnPrivateNote"
-          :placeholder="messagePlaceHolder"
-          :update-selection-with="updateEditorSelectionWith"
-          :min-height="4"
-          :disabled="isEditorDisabled"
-          enable-variables
-          :variables="messageVariables"
-          :signature="messageSignature"
-          allow-signature
-          :channel-type="channelType"
-          :medium="inbox.medium"
-          @typing-off="onTypingOff"
-          @typing-on="onTypingOn"
-          @focus="onFocus"
-          @blur="onBlur"
-          @toggle-user-mention="toggleUserMention"
-          @toggle-canned-menu="toggleCannedMenu"
-          @toggle-variables-menu="toggleVariablesMenu"
-          @clear-selection="clearEditorSelection"
-          @execute-copilot-action="executeCopilotAction"
-        />
+    <div v-show="!isReplyCollapsed">
+      <Transition
+        mode="out-in"
+        enter-active-class="transition-all duration-300 ease-out"
+        enter-from-class="opacity-0 translate-y-2 scale-[0.98]"
+        enter-to-class="opacity-100 translate-y-0 scale-100"
+        leave-active-class="transition-all duration-200 ease-in"
+        leave-from-class="opacity-100 translate-y-0 scale-100"
+        leave-to-class="opacity-0 translate-y-2 scale-[0.98]"
+      >
+        <div :key="copilot.editorTransitionKey.value" class="reply-box__top">
+          <ReplyToMessage
+            v-if="shouldShowReplyToMessage"
+            :message="inReplyTo"
+            @dismiss="resetReplyToMessage"
+          />
+          <EmojiInput
+            v-if="showEmojiPicker"
+            v-on-clickaway="hideEmojiPicker"
+            :class="{
+              'emoji-dialog--expanded': isOnExpandedLayout,
+            }"
+            :on-click="addIntoEditor"
+          />
+          <ReplyEmailHead
+            v-if="showReplyHead && isDefaultEditorMode"
+            v-model:cc-emails="ccEmails"
+            v-model:bcc-emails="bccEmails"
+            v-model:to-emails="toEmails"
+          />
+          <AudioRecorder
+            v-if="showAudioRecorderEditor"
+            ref="audioRecorderInput"
+            :audio-record-format="audioRecordFormat"
+            @recorder-progress-changed="onRecordProgressChanged"
+            @finish-record="onFinishRecorder"
+            @play="recordingAudioState = 'playing'"
+            @pause="recordingAudioState = 'paused'"
+          />
+          <CopilotEditorSection
+            v-if="copilot.isActive.value && !showAudioRecorderEditor"
+            :show-copilot-editor="copilot.showEditor.value"
+            :is-generating-content="copilot.isGenerating.value"
+            :generated-content="copilot.generatedContent.value"
+            :placeholder="$t('CONVERSATION.FOOTER.COPILOT_MSG_INPUT')"
+            @focus="onFocus"
+            @blur="onBlur"
+            @clear-selection="clearEditorSelection"
+            @close="copilot.showEditor.value = false"
+            @content-ready="copilot.setContentReady"
+            @send="copilot.sendFollowUp"
+          />
+          <WootMessageEditor
+            v-else-if="!showAudioRecorderEditor"
+            ref="messageEditor"
+            v-model="message"
+            :conversation-id="conversationId"
+            :editor-id="editorStateId"
+            class="input popover-prosemirror-menu"
+            :is-private="isOnPrivateNote"
+            :placeholder="messagePlaceHolder"
+            :update-selection-with="updateEditorSelectionWith"
+            :min-height="4"
+            :disabled="isEditorDisabled"
+            enable-variables
+            :variables="messageVariables"
+            :signature="messageSignature"
+            allow-signature
+            :channel-type="channelType"
+            :medium="inbox.medium"
+            @typing-off="onTypingOff"
+            @typing-on="onTypingOn"
+            @focus="onFocus"
+            @blur="onBlur"
+            @toggle-user-mention="toggleUserMention"
+            @toggle-canned-menu="toggleCannedMenu"
+            @toggle-variables-menu="toggleVariablesMenu"
+            @clear-selection="clearEditorSelection"
+            @execute-copilot-action="executeCopilotAction"
+          />
 
-        <QuotedEmailPreview
-          v-if="shouldShowQuotedPreview && isDefaultEditorMode"
-          :quoted-email-text="quotedEmailText"
-          :preview-text="quotedEmailPreviewText"
-          class="mb-2"
-          @toggle="toggleQuotedReply"
-        />
+          <QuotedEmailPreview
+            v-if="shouldShowQuotedPreview && isDefaultEditorMode"
+            :quoted-email-text="quotedEmailText"
+            :preview-text="quotedEmailPreviewText"
+            class="mb-2"
+            @toggle="toggleQuotedReply"
+          />
 
-        <div
-          v-if="hasAttachments && isDefaultEditorMode"
-          class="bg-transparent py-0 mb-2"
-          @paste="onPaste"
-        >
-          <AttachmentPreview
-            class="mt-2"
-            :attachments="attachedFiles"
-            @remove-attachment="removeAttachment"
+          <div
+            v-if="hasAttachments && isDefaultEditorMode"
+            class="bg-transparent py-0 mb-2"
+            @paste="onPaste"
+          >
+            <AttachmentPreview
+              class="mt-2"
+              :attachments="attachedFiles"
+              @remove-attachment="removeAttachment"
+            />
+          </div>
+          <MessageSignatureMissingAlert
+            v-if="
+              isSignatureEnabledForInbox &&
+              !isSignatureAvailable &&
+              isDefaultEditorMode
+            "
+            class="mb-2"
           />
         </div>
-        <MessageSignatureMissingAlert
-          v-if="
-            isSignatureEnabledForInbox &&
-            !isSignatureAvailable &&
-            isDefaultEditorMode
-          "
-          class="mb-2"
-        />
-      </div>
-    </Transition>
+      </Transition>
 
-    <Transition
-      mode="out-in"
-      enter-active-class="transition-all duration-300 ease-out"
-      enter-from-class="opacity-0 translate-y-2 scale-[0.98]"
-      enter-to-class="opacity-100 translate-y-0 scale-100"
-      leave-active-class="transition-all duration-200 ease-in"
-      leave-from-class="opacity-100 translate-y-0 scale-100"
-      leave-to-class="opacity-0 translate-y-2 scale-[0.98]"
-    >
-      <CopilotReplyBottomPanel
-        v-if="copilot.isActive.value"
-        key="copilot-bottom-panel"
-        :is-generating-content="copilot.isButtonDisabled.value"
-        @submit="onSubmitCopilotReply"
-        @cancel="copilot.reset"
-      />
-      <ReplyBottomPanel
-        v-else
-        key="reply-bottom-panel"
-        :conversation-id="conversationId"
-        :enable-multiple-file-upload="enableMultipleFileUpload"
-        :enable-whats-app-templates="showWhatsappTemplates"
-        :enable-content-templates="showContentTemplates"
-        :inbox="inbox"
-        :is-on-private-note="isOnPrivateNote"
-        :is-recording-audio="isRecordingAudio"
-        :is-send-disabled="isReplyButtonDisabled"
-        :is-note="isPrivate"
-        :is-editor-disabled="isEditorDisabled"
-        :on-file-upload="onFileUpload"
-        :on-send="onSendReply"
-        :conversation-type="conversationType"
-        :recording-audio-duration-text="recordingAudioDurationText"
-        :recording-audio-state="recordingAudioState"
-        :send-button-text="replyButtonLabel"
-        :show-audio-recorder="showAudioRecorder"
-        :show-emoji-picker="showEmojiPicker"
-        :show-file-upload="showFileUpload"
-        :show-quoted-reply-toggle="shouldShowQuotedReplyToggle"
-        :quoted-reply-enabled="quotedReplyPreference"
-        :toggle-audio-recorder-play-pause="toggleAudioRecorderPlayPause"
-        :toggle-audio-recorder="toggleAudioRecorder"
-        :toggle-emoji-picker="toggleEmojiPicker"
-        :message="message"
-        :portal-slug="connectedPortalSlug"
-        :new-conversation-modal-active="newConversationModalActive"
-        @select-whatsapp-template="openWhatsappTemplateModal"
-        @select-content-template="openContentTemplateModal"
-        @toggle-insert-article="toggleInsertArticle"
-        @toggle-quoted-reply="toggleQuotedReply"
-      />
-    </Transition>
+      <Transition
+        mode="out-in"
+        enter-active-class="transition-all duration-300 ease-out"
+        enter-from-class="opacity-0 translate-y-2 scale-[0.98]"
+        enter-to-class="opacity-100 translate-y-0 scale-100"
+        leave-active-class="transition-all duration-200 ease-in"
+        leave-from-class="opacity-100 translate-y-0 scale-100"
+        leave-to-class="opacity-0 translate-y-2 scale-[0.98]"
+      >
+        <CopilotReplyBottomPanel
+          v-if="copilot.isActive.value"
+          key="copilot-bottom-panel"
+          :is-generating-content="copilot.isButtonDisabled.value"
+          @submit="onSubmitCopilotReply"
+          @cancel="copilot.reset"
+        />
+        <ReplyBottomPanel
+          v-else
+          key="reply-bottom-panel"
+          :conversation-id="conversationId"
+          :enable-multiple-file-upload="enableMultipleFileUpload"
+          :enable-whats-app-templates="showWhatsappTemplates"
+          :enable-content-templates="showContentTemplates"
+          :inbox="inbox"
+          :is-on-private-note="isOnPrivateNote"
+          :is-recording-audio="isRecordingAudio"
+          :is-send-disabled="isReplyButtonDisabled"
+          :is-note="isPrivate"
+          :is-editor-disabled="isEditorDisabled"
+          :on-file-upload="onFileUpload"
+          :on-send="onSendReply"
+          :conversation-type="conversationType"
+          :recording-audio-duration-text="recordingAudioDurationText"
+          :recording-audio-state="recordingAudioState"
+          :send-button-text="replyButtonLabel"
+          :show-audio-recorder="showAudioRecorder"
+          :show-emoji-picker="showEmojiPicker"
+          :show-file-upload="showFileUpload"
+          :show-quoted-reply-toggle="shouldShowQuotedReplyToggle"
+          :quoted-reply-enabled="quotedReplyPreference"
+          :toggle-audio-recorder-play-pause="toggleAudioRecorderPlayPause"
+          :toggle-audio-recorder="toggleAudioRecorder"
+          :toggle-emoji-picker="toggleEmojiPicker"
+          :message="message"
+          :portal-slug="connectedPortalSlug"
+          :new-conversation-modal-active="newConversationModalActive"
+          @select-whatsapp-template="openWhatsappTemplateModal"
+          @select-content-template="openContentTemplateModal"
+          @toggle-insert-article="toggleInsertArticle"
+          @toggle-quoted-reply="toggleQuotedReply"
+        />
+      </Transition>
+    </div>
 
     <WhatsappTemplates
       :inbox-id="inbox.id"
