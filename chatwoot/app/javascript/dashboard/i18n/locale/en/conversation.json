@@ -291,6 +291,8 @@
       "WHATSAPP_TEMPLATES": "Whatsapp Templates"
     },
     "REPLYBOX": {
+      "COLLAPSE_COMPOSER": "Hide the reply box",
+      "EXPAND_COMPOSER": "Show the reply box",
       "REPLY": "Reply",
       "PRIVATE_NOTE": "Private Note",
       "SEND": "Send",

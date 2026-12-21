@@ -53,8 +53,17 @@ export default {
       type: String,
       default: undefined,
     },
+    isCollapsed: {
+      type: Boolean,
+      default: false,
+    },
   },
-  emits: ['setReplyMode', 'toggleEditorSize', 'executeCopilotAction'],
+  emits: [
+    'setReplyMode',
+    'toggleEditorSize',
+    'executeCopilotAction',
+    'toggleCollapse',
+  ],
   setup(props, { emit }) {
     const setReplyMode = mode => {
       emit('setReplyMode', mode);
@@ -161,35 +170,49 @@ export default {
         </span>
       </div>
     </div>
-    <div v-if="captainTasksEnabled" class="flex items-center gap-2">
-      <div class="relative">
+    <div class="flex items-center gap-2">
+      <template v-if="captainTasksEnabled">
+        <div class="relative">
+          <NextButton
+            ghost
+            :disabled="disabled || isEditorDisabled"
+            :class="{
+              'text-n-violet-9 hover:enabled:!bg-n-violet-3': !showCopilotMenu,
+              'text-n-violet-9 bg-n-violet-3': showCopilotMenu,
+            }"
+            sm
+            icon="i-ph-sparkle-fill"
+            @click="toggleCopilotMenu"
+          />
+          <CopilotMenuBar
+            v-if="showCopilotMenu"
+            v-on-click-outside="handleClickOutside"
+            :has-selection="false"
+            :editor-content="editorContent"
+            :conversation-id="conversationId"
+            class="ltr:right-0 rtl:left-0 bottom-full mb-2"
+            @execute-copilot-action="handleCopilotAction"
+          />
+        </div>
         <NextButton
           ghost
-          :disabled="disabled || isEditorDisabled"
-          :class="{
-            'text-n-violet-9 hover:enabled:!bg-n-violet-3': !showCopilotMenu,
-            'text-n-violet-9 bg-n-violet-3': showCopilotMenu,
-          }"
+          class="text-n-slate-11"
           sm
-          icon="i-ph-sparkle-fill"
-          @click="toggleCopilotMenu"
+          icon="i-lucide-maximize-2"
+          @click="$emit('toggleEditorSize')"
         />
-        <CopilotMenuBar
-          v-if="showCopilotMenu"
-          v-on-click-outside="handleClickOutside"
-          :has-selection="false"
-          :editor-content="editorContent"
-          :conversation-id="conversationId"
-          class="ltr:right-0 rtl:left-0 bottom-full mb-2"
-          @execute-copilot-action="handleCopilotAction"
-        />
-      </div>
+      </template>
       <NextButton
+        v-tooltip.top="
+          isCollapsed
+            ? $t('CONVERSATION.REPLYBOX.EXPAND_COMPOSER')
+            : $t('CONVERSATION.REPLYBOX.COLLAPSE_COMPOSER')
+        "
         ghost
         class="text-n-slate-11"
         sm
-        icon="i-lucide-maximize-2"
-        @click="$emit('toggleEditorSize')"
+        :icon="isCollapsed ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+        @click="$emit('toggleCollapse')"
       />
     </div>
   </div>
