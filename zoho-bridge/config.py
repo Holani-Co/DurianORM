@@ -522,7 +522,7 @@ INFO_ROUTING_INBOXES = _csv("INFO_ROUTING_INBOXES", "Durian Info")   # names or 
 INFO_ROUTING_DRY_RUN = _bool("INFO_ROUTING_DRY_RUN", "true")
 # The AI forwards on its own only at/above this confidence; below it the email
 # is left in the inbox with a "not sure" note.
-INFO_ROUTING_AUTO_CONFIDENCE = float(os.environ.get("INFO_ROUTING_AUTO_CONFIDENCE", "0.85"))
+INFO_ROUTING_AUTO_CONFIDENCE = float(os.environ.get("INFO_ROUTING_AUTO_CONFIDENCE", "0.60"))
 # A later email from the outside sender in a thread we forwarded goes to the
 # same owners (internal senders and bounces never do), at most N per thread/24h.
 INFO_ROUTING_FOLLOWUPS_ENABLED = _bool("INFO_ROUTING_FOLLOWUPS_ENABLED", "true")

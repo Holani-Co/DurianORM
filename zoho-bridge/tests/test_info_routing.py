@@ -28,37 +28,63 @@ def test_rules_file_is_valid():
 
 
 def test_owners_match_durians_notes():
-    """Owners exactly as Durian wrote them on the review (3 Nov 2026)."""
+    """Owners as Durian wrote them on the review (3 Nov 2026), plus the
+    21 Dec 2026 decisions: OEM → Mr Ram Sai, and complaints / business
+    enquiries / franchise / other pitches follow the hello@ owner."""
     cats = RULES["categories"]
-    owners = {k: ir.recipients(v.get("forward_to")) for k, v in cats.items()
-              if v.get("action") == "forward"}
+    owners = {k: ir.owners(v) for k, v in cats.items() if v.get("action") == "forward"}
     assert owners == {
-        "govt_psu_business": ["marketing@durian.in"],
-        "govt_psu_notice": ["marketing@durian.in", "saharsh@durian.in"],
-        "finance_bank_payments": FINANCE,
-        "finance_tax_regulatory": FINANCE,
-        "own_shipments": LOGISTICS,
-        "pitch_raw_material": ["shivshankar.kushwah@durian.in"],
-        "pitch_services": ["itsupport@durian.in"],
-        "pitch_freight": LOGISTICS,
-        "pitch_listings_pr": ["shilpa@durian.in"],
+        "govt_psu_business": (["marketing@durian.in"], []),
+        "govt_psu_notice": (["marketing@durian.in", "saharsh@durian.in"], []),
+        "customer_complaint": (["customersupport@durian.in"], ["Jeevan.jyoti@durian.in"]),
+        "business_enquiry": (["marketing@durian.in"], []),
+        "franchise_dealership": (["ram.sai@durian.in"], []),
+        "oem_supply": (["ram.sai@durian.in"], []),
+        "finance_bank_payments": (FINANCE, []),
+        "finance_tax_regulatory": (FINANCE, []),
+        "own_shipments": (LOGISTICS, []),
+        "pitch_raw_material": (["shivshankar.kushwah@durian.in"], []),
+        "pitch_services": (["itsupport@durian.in"], []),
+        "pitch_freight": (LOGISTICS, []),
+        "pitch_listings_pr": (["shilpa@durian.in"], []),
+        "pitch_other": (["ganguli@durian.in"], []),
     }
 
 
-def test_categories_without_an_owner_are_held():
-    held = {k for k, v in RULES["categories"].items() if v.get("action") == "hold"}
-    assert held == {"legal_ip_notice", "customer_complaint", "business_enquiry", "oem_supply",
-                    "job_application", "internal_notice", "pitch_other",
-                    "industry_events", "newsletters", "promotions_other", "group_company"}
-    for k in held:
-        assert not RULES["categories"][k].get("forward_to"), k
+def test_hello_owner_is_read_live(monkeypatch):
+    """same_as_hello follows the hello@ category as it is now — an owner
+    changed in ORM Settings applies to info@ mail too."""
+    import classifier
+    monkeypatch.setattr(classifier, "_effective_rules", lambda: {"categories": {
+        "vendor_supplier_enquiry": {"forward_to": "new.owner@example.com",
+                                    "cc": ["new.owner@example.com", "second@example.com"]}}})
+    cfg = RULES["categories"]["pitch_other"]
+    assert ir.owners(cfg) == (["new.owner@example.com"], ["second@example.com"])
+    d = ir.route({"category": "pitch_other", "confidence": 0.9}, RULES)
+    assert d["route"] == "forward" and d["forward_to"] == ["new.owner@example.com"]
+    # the hello@ category lost its owner → nothing is sent, the email stays open
+    monkeypatch.setattr(classifier, "_effective_rules", lambda: {"categories": {}})
+    assert ir.route({"category": "pitch_other", "confidence": 0.9}, RULES)["route"] == "hold"
+    assert any("pitch_other" in p for p in ir.validate(RULES))
 
 
-def test_erp_copies_are_auto_resolved():
+def test_nothing_is_left_on_hold():
+    assert not [k for k, v in RULES["categories"].items() if v.get("action") == "hold"]
+
+
+def test_mail_nobody_acts_on_is_auto_resolved():
     resolved = {k for k, v in RULES["categories"].items() if v.get("action") == "resolve"}
-    assert resolved == {"erp_po_copy"}
+    assert resolved == {"erp_po_copy", "legal_ip_notice", "job_application", "internal_notice",
+                        "industry_events", "newsletters", "promotions_other", "group_company"}
     d = ir.route({"category": "erp_po_copy", "confidence": 1.0}, RULES)
     assert d["route"] == "resolve" and d["forward_to"] == []
+
+
+def test_confidence_bar_is_sixty_percent():
+    assert config.INFO_ROUTING_AUTO_CONFIDENCE == 0.60
+    for cat, route in (("pitch_other", "forward"), ("newsletters", "resolve")):
+        assert ir.route({"category": cat, "confidence": 0.62}, RULES, auto_confidence=0.60)["route"] == route
+        assert ir.route({"category": cat, "confidence": 0.55}, RULES, auto_confidence=0.60)["route"] == "review"
 
 
 def test_validate_catches_broken_rules():
@@ -67,7 +93,7 @@ def test_validate_catches_broken_rules():
                           "z": {"action": "send"}},
            "sender_rules": [{"sender": "a@b.com", "category": "nope"}]}
     problems = " ".join(ir.validate(bad))
-    assert "x: forward category without forward_to" in problems
+    assert "x: forward category without an owner" in problems
     assert "not an email address" in problems and "z: action must be" in problems
     assert "unknown category" in problems
 
@@ -110,8 +136,15 @@ def test_confident_owned_category_forwards():
     assert d["group"] == "Needs a business owner"
 
 
-def test_category_without_owner_is_held():
+def test_complaint_goes_to_the_hello_complaint_owner():
     d = _route("customer_complaint")
+    assert d["route"] == "forward" and d["forward_to"] == ["customersupport@durian.in"]
+    assert d["cc"] == ["Jeevan.jyoti@durian.in"]
+
+
+def test_category_set_to_hold_is_held():
+    rules = {"categories": {"x": {"action": "hold", "display_name": "X"}}}
+    d = ir.route({"category": "x", "confidence": 0.95}, rules, auto_confidence=0.85)
     assert d["route"] == "hold" and d["forward_to"] == []
 
 
@@ -251,7 +284,7 @@ def env(monkeypatch):
     monkeypatch.setattr(config, "INFO_ROUTING_INBOXES", {"durian info"})
     monkeypatch.setattr(config, "SILENT_EMAIL_INBOXES", {"durian info"})
     monkeypatch.setattr(config, "INFO_ROUTING_DRY_RUN", False)
-    monkeypatch.setattr(config, "INFO_ROUTING_AUTO_CONFIDENCE", 0.85)
+    monkeypatch.setattr(config, "INFO_ROUTING_AUTO_CONFIDENCE", 0.60)
     monkeypatch.setattr(config, "INFO_ROUTING_FOLLOWUPS_ENABLED", True)
     monkeypatch.setattr(config, "INFO_ROUTING_FOLLOWUP_MAX_PER_DAY", 3)
     monkeypatch.setattr(config, "RESOLVE_AFTER_FORWARD", True)
@@ -305,24 +338,35 @@ def test_trial_run_sends_nothing(env, monkeypatch):
     assert "auto-forwarded" not in fake.labels
 
 
-def test_category_without_owner_is_left_open(env, monkeypatch):
+def test_complaint_is_forwarded_to_customer_support_and_resolved(env, monkeypatch):
     stub, _ = env
-    stub("customer_complaint")
-    fake = FakeChatwoot(sender_email="buyer@gmail.com")
-    _run(fake, monkeypatch, _event("buyer@gmail.com"))
-    assert fake.sent == [] and fake.status == "open"
-    assert "No owner is set for this category yet" in fake.notes[0]
-    assert fake.labels == ["info-customer-complaint"]
+    stub("customer_complaint", conf=0.65)                # 60% bar: forwarded
+    fake = FakeChatwoot(sender_email="buyer@example.com")
+    _run(fake, monkeypatch, _event("buyer@example.com"))
+    assert len(fake.sent) == 1 and fake.status == "resolved"
+    assert fake.sent[0]["to_emails"] == "customersupport@durian.in"
+    assert fake.sent[0]["cc_emails"] == "Jeevan.jyoti@durian.in"
+    assert "info-customer-complaint" in fake.labels and "auto-forwarded" in fake.labels
+
+
+def test_newsletter_is_resolved_without_forwarding(env, monkeypatch):
+    stub, _ = env
+    stub("newsletters", conf=0.7)
+    fake = FakeChatwoot(sender_email="news@example.com")
+    _run(fake, monkeypatch, _event("news@example.com"))
+    assert fake.sent == [] and fake.status == "resolved"
+    assert fake.labels == ["info-newsletters"]
+    assert "Nothing to action for this kind of mail" in fake.notes[0]
 
 
 def test_unsure_email_gets_only_the_not_sure_label(env, monkeypatch):
     stub, _ = env
-    stub("finance_bank_payments", conf=0.7)
+    stub("finance_bank_payments", conf=0.5)
     fake = FakeChatwoot(sender_email="x@bank.com")
     _run(fake, monkeypatch, _event("x@bank.com"))
     assert fake.sent == [] and fake.status == "open"
     assert fake.labels == [ir.NOT_SURE_LABEL]
-    assert "not sure" in fake.notes[0] and "Bank, payments and bills (70%)" in fake.notes[0]
+    assert "not sure" in fake.notes[0] and "Bank, payments and bills (50%)" in fake.notes[0]
 
 
 def test_erp_copy_is_sorted_without_the_ai(env, monkeypatch):
@@ -334,7 +378,7 @@ def test_erp_copy_is_sorted_without_the_ai(env, monkeypatch):
     assert fake.sent == [] and fake.labels == ["info-erp-po-copy"]
     assert fake.status == "resolved"                    # never left open / unassigned
     assert fake.attrs["info_routing"]["route"] == "resolve"
-    assert "Automatic mail with nothing to action" in fake.notes[0]
+    assert "Nothing to action for this kind of mail" in fake.notes[0]
     assert "✅ Resolved automatically." in fake.notes[0]
 
 

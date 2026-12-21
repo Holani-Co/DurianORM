@@ -4790,7 +4790,7 @@ async def _handle_info_inbox(data: dict) -> dict:
         lines.append("⏸️ No owner is set for this category yet, so it was left "
                      "here — not forwarded.")
     elif d["route"] == "resolve":
-        lines.append("📥 Automatic mail with nothing to action — not forwarded.")
+        lines.append("📥 Nothing to action for this kind of mail — not forwarded.")
     else:
         lines.append("⏸️ Left here for a person to check — nothing was sent. To "
                      "send it on, use ⋮ → Forward email.")
@@ -4817,8 +4817,8 @@ async def _handle_info_inbox(data: dict) -> dict:
     except Exception as e:
         print(f"[info] conv {conv_id}: saving routing state failed: {e}")
     if d["route"] == "resolve":
-        # ERP purchase-order / invoice copies: kept for the record, never left
-        # in the open or unassigned lists.
+        # ERP copies, newsletters, staff notices and the like: kept for the
+        # record, never left in the open or unassigned lists.
         try:
             await chatwoot.toggle_status(conv_id, "resolved")
             lines.append("✅ Resolved automatically.")
