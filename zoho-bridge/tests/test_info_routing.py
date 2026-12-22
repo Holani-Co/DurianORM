@@ -37,6 +37,7 @@ def test_owners_match_durians_notes():
         "govt_psu_business": (["marketing@durian.in"], []),
         "govt_psu_notice": (["marketing@durian.in", "saharsh@durian.in"], []),
         "customer_complaint": (["customersupport@durian.in"], ["Jeevan.jyoti@durian.in"]),
+        "customer_legal_grievance": (["escalation@durian.in"], ["customersupport@durian.in"]),
         "business_enquiry": (["marketing@durian.in"], []),
         "franchise_dealership": (["ram.sai@durian.in"], []),
         "oem_supply": (["ram.sai@durian.in"], []),
@@ -144,6 +145,18 @@ def test_complaint_goes_to_the_hello_complaint_owner():
     d = _route("customer_complaint")
     assert d["route"] == "forward" and d["forward_to"] == ["customersupport@durian.in"]
     assert d["cc"] == ["Jeevan.jyoti@durian.in"]
+
+
+def test_grievance_goes_to_escalation_with_support_in_cc_and_jeevan_in_bcc():
+    # ISS-982: same people as a legal complaint on hello@.
+    d = _route("customer_legal_grievance")
+    assert d["route"] == "forward" and d["forward_to"] == ["escalation@durian.in"]
+    assert d["cc"] == ["customersupport@durian.in"] and d["bcc"] == ["Jeevan.jyoti@durian.in"]
+    assert ir.sender_rule("nch-ca@gov.in", RULES) == "customer_legal_grievance"
+    # customer support in Cc of the customer's own email is not enough —
+    # escalation@ still has to get it.
+    assert ir.already_addressed(d, RULES, {"customersupport@durian.in"}) == []
+    assert ir.already_addressed(d, RULES, {"escalation@durian.in"}) == ["escalation@durian.in"]
 
 
 def test_category_set_to_hold_is_held():
@@ -351,6 +364,22 @@ def test_complaint_is_forwarded_to_customer_support_and_resolved(env, monkeypatc
     assert fake.sent[0]["to_emails"] == "customersupport@durian.in"
     assert fake.sent[0]["cc_emails"] == "Jeevan.jyoti@durian.in"
     assert "info-customer-complaint" in fake.labels and "auto-forwarded" in fake.labels
+
+
+def test_consumer_helpline_grievance_is_forwarded_with_bcc(env, monkeypatch):
+    stub, calls = env
+    stub("customer_complaint")                           # the AI is not asked
+    fake = FakeChatwoot(sender_email="nch-ca@gov.in")
+    _run(fake, monkeypatch, _event("nch-ca@gov.in"))
+    assert calls == [] and len(fake.sent) == 1 and fake.status == "resolved"
+    sent = fake.sent[0]
+    assert sent["to_emails"] == "escalation@durian.in"
+    assert sent["cc_emails"] == "customersupport@durian.in"
+    assert sent["bcc_emails"] == "Jeevan.jyoti@durian.in"
+    assert "info-customer-legal-grievance" in fake.labels
+    assert fake.attrs["info_routing"]["bcc"] == ["Jeevan.jyoti@durian.in"]
+    assert ("📨 Forwarded to escalation@durian.in (Cc customersupport@durian.in, "
+            "Bcc Jeevan.jyoti@durian.in).") in fake.notes[0]
 
 
 def test_hdfc_bank_mail_is_resolved_without_the_ai(env, monkeypatch):

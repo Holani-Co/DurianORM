@@ -69,6 +69,56 @@ def test_html_only_first_email_keeps_quoted_history():
     assert "<" not in t.split(":\n", 1)[1]            # tags stripped
 
 
+def _photo(name, n):
+    return (f'<img src="https://orm.example/rails/active_storage/blobs/redirect/k{n}/{name}" '
+            f'alt="{name}" width="560">')
+
+
+def test_photo_pasted_into_the_email_is_in_the_trail():
+    # ISS-979: a photo pasted into the email body is not an attachment — the
+    # forward showed only "[image: image.png]".
+    first = {"email": {"text_content": {"full": "Door not delivered."},
+                       "html_content": {"full": "<div>Door not delivered.</div>"}}}
+    later = {"email": {
+        "text_content": {"full": "Payment proof below.\n[image: image.png]\n\n> [image: old.png]",
+                         "quoted": "Payment proof below.\n[image: image.png]"},
+        "html_content": {"full": "<div>Payment proof below.</div>" + _photo("image.png", 1)
+                                 + "<blockquote>" + _photo("old.png", 2) + "</blockquote>"}}}
+    t = main._email_thread([_msg(1, 0, "Door not delivered.", attrs=first),
+                            _msg(2, 0, "Payment proof below.", 60, attrs=later)], CUSTOMER, EMAIL)
+    link = "https://orm.example/rails/active_storage/blobs/redirect/k1/image.png"
+    assert f"![image.png](<{link}>)\n{link}" in t
+    assert "[image: image.png]" not in t
+    assert "old.png" not in t            # the quoted history's photo is not repeated
+
+
+def test_html_only_email_keeps_its_photo_in_place_and_its_links():
+    # HTML-only mail (ISS-982: a consumer-helpline grievance whose only way to
+    # respond is a "Click here" link).
+    page = "https://portal.example/remark.php?g=1&amp;k=2"
+    first = {"email": {"html_content": {"full": (
+        "<p>See the damage.</p>" + _photo("chair.jpg", 3) + "<p>After the photo.</p>"
+        f'<p><a href="{page}" target="_blank"><b>Click here</b> to take action</a></p>'
+        '<p><a href="https://durian.example/">https://durian.example</a> '
+        '<a href="mailto:care@example.com">care@example.com</a></p>'
+        '<img src="https://tracker.example/open.gif">')}}}
+    t = main._email_thread([_msg(1, 0, "See the damage.", attrs=first)], CUSTOMER, EMAIL)
+    link = "https://orm.example/rails/active_storage/blobs/redirect/k3/chair.jpg"
+    assert t.index("See the damage.") < t.index(f"![chair.jpg](<{link}>)") < t.index("After the photo.")
+    assert "[Click here to take action](https://portal.example/remark.php?g=1&k=2)" in t
+    assert "https://durian.example " in t and "(https://durian.example" not in t
+    assert "care@example.com" in t and "mailto:" not in t
+    assert "<img" not in t and "tracker.example" not in t
+
+
+def test_plain_text_email_with_a_stored_photo_tag():
+    # Plain-text mail: Chatwoot writes the stored photo's tag into the text itself.
+    first = {"email": {"text_content": {"full": "Bill attached here:\n" + _photo("bill.png", 4)}}}
+    t = main._email_thread([_msg(1, 0, "Bill attached here:", attrs=first)], CUSTOMER, EMAIL)
+    link = "https://orm.example/rails/active_storage/blobs/redirect/k4/bill.png"
+    assert f"![bill.png](<{link}>)\n{link}" in t and "<img" not in t
+
+
 def test_trail_is_capped_with_a_note():
     msgs = [_msg(i, 0, "x" * 5000, i) for i in range(20)]
     t = main._email_thread(msgs, CUSTOMER, EMAIL, max_chars=10000)

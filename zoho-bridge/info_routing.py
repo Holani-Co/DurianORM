@@ -97,6 +97,15 @@ def owners(cfg: dict) -> tuple[list[str], list[str]]:
     return to, [c for c in recipients(src.get("cc")) if c.lower() not in {t.lower() for t in to}]
 
 
+def blind_copies(cfg: dict) -> list[str]:
+    """Bcc for a forward category — its own bcc, or the hello@ category's with
+    same_as_hello. Anyone already in To / Cc is left out."""
+    cfg = cfg or {}
+    src = _hello_category(cfg["same_as_hello"]) if cfg.get("same_as_hello") else cfg
+    seen = {a.lower() for a in sum(owners(cfg), [])}
+    return [b for b in recipients(src.get("bcc")) if b.lower() not in seen]
+
+
 def validate(rules: dict) -> list[str]:
     """Problems that would make routing misbehave (empty list = fine)."""
     problems = []
@@ -112,7 +121,7 @@ def validate(rules: dict) -> list[str]:
                 problems.append(f"{key}: forward category without an owner (forward_to"
                                 + (f", or hello@ category {cfg['same_as_hello']!r} has none)"
                                    if cfg.get("same_as_hello") else ")"))
-            for addr in to + cc:
+            for addr in to + cc + blind_copies(cfg):
                 if not _EMAIL_RE.match(addr):
                     problems.append(f"{key}: not an email address: {addr!r}")
     for r in (rules or {}).get("sender_rules") or []:
@@ -289,7 +298,7 @@ def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) ->
     cats = categories(rules)
     cat = result.get("category") or FALLBACK
     cfg = cats.get(cat) if cat != FALLBACK else None
-    out = {**result, "category": cat, "forward_to": [], "cc": [],
+    out = {**result, "category": cat, "forward_to": [], "cc": [], "bcc": [],
            "display_name": display_name(rules, cat) if cfg else "Not sure",
            "group": (cfg or {}).get("group") or ""}
     if not cfg:
@@ -302,6 +311,7 @@ def route(result: dict, rules: dict, auto_confidence: Optional[float] = None) ->
     elif cfg.get("action") == "forward" and owners(cfg)[0]:
         out["route"] = "forward"
         out["forward_to"], out["cc"] = owners(cfg)
+        out["bcc"] = blind_copies(cfg)
     elif cfg.get("action") == "resolve":
         out["route"] = "resolve"
     else:
@@ -324,13 +334,14 @@ def email_addresses(*values) -> set[str]:
 def already_addressed(decision: dict, rules: dict, addressed: set) -> list[str]:
     """The category's own team addresses the sender already wrote to (ISS-959:
     a complaint sent To customersupport@ with info@ copied). Forwarding it again
-    adds nothing — the team has it. Team addresses = the category's forward_to,
-    cc and handled_by. Only for a confident forward / hold decision."""
+    adds nothing — the team has it. Team addresses = the category's forward_to
+    and handled_by; a Cc-only address does not count, because the owner in To
+    still has not seen the email (ISS-982: a grievance sent to customer support
+    must still reach escalation@). Only for a confident forward / hold decision."""
     if decision.get("route") not in ("forward", "hold"):
         return []
     cfg = categories(rules).get(decision.get("category")) or {}
-    to, cc = owners(cfg)
-    team = [*to, *cc, *recipients(cfg.get("handled_by"))]
+    team = [*owners(cfg)[0], *recipients(cfg.get("handled_by"))]
     return [a for a in dict.fromkeys(t.lower() for t in team) if a in addressed]
 
 

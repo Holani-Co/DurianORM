@@ -3853,11 +3853,39 @@ _HTML_BREAKS = re.compile(r"<\s*(br|/p|/div|/tr|/li|/h[1-6])\b[^>]*>", re.I)
 _HTML_DROP = re.compile(r"<(style|script|head)\b.*?</\1>", re.I | re.S)
 
 
+_HTML_LINK = re.compile(r'<a\b[^>]*?\bhref\s*=\s*"([^"]*)"[^>]*>(.*?)</a>', re.I | re.S)
+
+
+def _html_link(found) -> str:
+    """A link in an HTML email, kept as a link: "Click here" on its own tells
+    the reader of a forward nothing (ISS-982). Links to a web page only, and
+    not when the words already are the address."""
+    url, inner = found.group(1).strip(), found.group(2)
+    label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", inner)).strip()
+    if not url.lower().startswith(("http://", "https://")) or not label \
+            or html.unescape(url).rstrip("/") in html.unescape(label):
+        return inner
+    if re.search(r"[\[\]<>()\s]", url) or re.search(r"[\[\]]", label):
+        return f"{inner} ({url})"
+    return f"[{label}]({url})"
+
+
+def _html_image(found) -> str:
+    """A stored photo keeps its place as the "[image: name]" marker that
+    _place_inline_images fills in; any other picture is dropped."""
+    tag = found.group(0)
+    if "/rails/active_storage/" not in _img_attr(tag, "src"):
+        return ""
+    return f"[image: {_img_attr(tag, 'alt') or 'photo'}]"
+
+
 def _html_to_text(markup: str) -> str:
-    """Plain text from an HTML email body — keeps line breaks, drops tags."""
+    """Plain text from an HTML email body — keeps line breaks, links and where
+    the stored photos were; drops every other tag."""
     if not markup:
         return ""
-    text = _HTML_BREAKS.sub("\n", _HTML_DROP.sub("", markup))
+    text = _HTML_LINK.sub(_html_link, _IMG_TAG.sub(_html_image, _HTML_DROP.sub("", markup)))
+    text = _HTML_BREAKS.sub("\n", text)
     text = html.unescape(re.sub(r"<[^>]+>", "", text))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(l.rstrip() for l in text.splitlines())).strip()
 
@@ -3876,6 +3904,66 @@ def _email_body(m: dict, full: bool) -> str:
     return (body or m.get("content") or "").strip()
 
 
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+_IMG_PLACEHOLDER = re.compile(r"\[(?:image: [^\]\n]+|cid:[^\]\s]+)\]")
+
+
+def _img_attr(tag: str, name: str) -> str:
+    found = re.search(rf'\b{name}\s*=\s*"([^"]*)"', tag, re.I)
+    return html.unescape(found.group(1)).strip() if found else ""
+
+
+def _inline_images(m: dict) -> list:
+    """(name, link) of each photo pasted INTO an email's body rather than
+    attached to it. Chatwoot stores those and points the email's HTML at the
+    stored copy, so they are not in the message's attachments (ISS-979)."""
+    email = msg_attrs(m).get("email") or {}
+    markup = ((email.get("html_content") or {}).get("full")
+              or (email.get("text_content") or {}).get("full") or "")
+    out = []
+    for tag in _IMG_TAG.findall(markup):
+        src = _img_attr(tag, "src")
+        if "/rails/active_storage/" in src and src not in [u for _, u in out]:
+            out.append((_img_attr(tag, "alt") or "photo", src))
+    return out
+
+
+def _show_image(name: str, url: str) -> str:
+    """A photo in a forward: shown in the email, with its link underneath for
+    mail apps that block pictures."""
+    label = name.replace("[", "").replace("]", "")
+    return f"![{label}](<{url}>)\n{url}"
+
+
+def _place_inline_images(body: str, images: list, keep_rest: bool) -> str:
+    """Put each pasted photo where the email's text says it was (Gmail writes
+    `[image: name]`, Outlook `[cid:…]`). keep_rest adds the ones with no such
+    marker at the end — only for an email shown in full, since a later email's
+    unmarked photos are usually the quoted history's."""
+    left = list(images)
+
+    def stored(found):
+        url = _img_attr(found.group(0), "src")
+        hit = next((i for i in left if i[1] == url), None)
+        if not hit:
+            return found.group(0)
+        left.remove(hit)
+        return _show_image(*hit)
+
+    def marked(found):
+        if not left:
+            return found.group(0)
+        named = found.group(0)[1:-1].removeprefix("image: ")
+        hit = next((i for i in left if i[0] == named), left[0])
+        left.remove(hit)
+        return _show_image(*hit)
+
+    body = _IMG_PLACEHOLDER.sub(marked, _IMG_TAG.sub(stored, body))
+    if keep_rest and left:
+        body = "\n\n".join([body] + [_show_image(*i) for i in left]).strip()
+    return body
+
+
 def _is_team_forward(m: dict, customer_email: str) -> bool:
     """An email WE sent to someone other than the customer (a team forward, a
     forwarder confirmation) — not part of the customer's trail."""
@@ -3890,7 +3978,8 @@ def _email_thread(messages: list, customer_name: str, customer_email: str,
                   max_chars: int = 50000) -> str:
     """The whole email trail for a team forward, oldest first: every customer
     email and every reply we sent the customer (our own team forwards are left
-    out), each with who/when and any attachment links. The FIRST customer
+    out), each with who/when, any attachment links and the photos the customer
+    pasted into the email itself. The FIRST customer
     email keeps its full text, quoted history included (it may carry an older
     thread); later ones show only what's new, since each reply already quotes
     the previous one. Private notes / activity rows never appear."""
@@ -3902,6 +3991,8 @@ def _email_thread(messages: list, customer_name: str, customer_email: str,
             continue
         incoming = mtype in (0, "incoming")
         body = _email_body(m, full=first_incoming) if incoming else (m.get("content") or "").strip()
+        if incoming:
+            body = _place_inline_images(body, _inline_images(m), keep_rest=first_incoming)
         first_incoming = first_incoming and not incoming
         links = [a.get("data_url") for a in (m.get("attachments") or []) if a.get("data_url")]
         if not body and not links:
@@ -4721,9 +4812,16 @@ def _info_trail_messages(messages: list) -> list:
     return keep
 
 
-async def _info_send(conv_id: int, body: str, to: list, cc: list) -> None:
+async def _info_send(conv_id: int, body: str, to: list, cc: list, bcc: Optional[list] = None) -> None:
     await chatwoot.send_outgoing_message(
-        conv_id, body, to_emails=", ".join(to), cc_emails=", ".join(cc) if cc else None)
+        conv_id, body, to_emails=", ".join(to), cc_emails=", ".join(cc) if cc else None,
+        bcc_emails=", ".join(bcc) if bcc else None)
+
+
+def _info_dest(to: list, cc: list, bcc: list) -> str:
+    """"a@x (Cc b@x, Bcc c@x)" for the private note."""
+    extra = [f"{k} {', '.join(v)}" for k, v in (("Cc", cc), ("Bcc", bcc)) if v]
+    return ", ".join(to) + (f" ({', '.join(extra)})" if extra else "")
 
 
 async def _handle_info_inbox(data: dict) -> dict:
@@ -4756,6 +4854,7 @@ async def _handle_info_inbox(data: dict) -> dict:
 
     lines = info_routing.note_header(d)
     to, cc = list(d.get("forward_to") or []), list(d.get("cc") or [])
+    bcc = list(d.get("bcc") or [])
     forwarded = False
     mail = msg_attrs(data).get("email") or {}
     team_has_it = info_routing.already_addressed(
@@ -4769,9 +4868,9 @@ async def _handle_info_inbox(data: dict) -> dict:
         d = {**d, "route": "already_addressed"}
     elif d["route"] == "forward":
         if _LOCAL_FORWARD_OVERRIDE:
-            to, cc = [_LOCAL_FORWARD_OVERRIDE], []
+            to, cc, bcc = [_LOCAL_FORWARD_OVERRIDE], [], []
             lines.append(f"🧪 Local test: forward redirected to {_LOCAL_FORWARD_OVERRIDE}.")
-        dest = ", ".join(to) + (f" (Cc {', '.join(cc)})" if cc else "")
+        dest = _info_dest(to, cc, bcc)
         if config.INFO_ROUTING_DRY_RUN:
             lines.append(f"🧪 Trial run — would forward to {dest}. Nothing was sent.")
         else:
@@ -4780,7 +4879,7 @@ async def _handle_info_inbox(data: dict) -> dict:
                 trail = _email_thread(_info_trail_messages(messages), sender_name,
                                       sender_email) or content.strip()
                 await _info_send(conv_id, info_routing.forward_body(
-                    sender_name, sender_email, subject, trail), to, cc)
+                    sender_name, sender_email, subject, trail), to, cc, bcc)
                 forwarded = True
                 lines.append(f"📨 Forwarded to {dest}.")
             except Exception as e:
@@ -4809,6 +4908,7 @@ async def _handle_info_inbox(data: dict) -> dict:
              "confidence": d.get("confidence"), "source": d.get("source"),
              "forward_to": to if d["route"] == "forward" else [],
              "cc": cc if d["route"] == "forward" else [],
+             "bcc": bcc if d["route"] == "forward" else [],
              "forwarded": forwarded,
              "dry_run": bool(d["route"] == "forward" and config.INFO_ROUTING_DRY_RUN),
              "handled_at": _now_iso(), "first_message_id": data.get("id")}
@@ -4893,8 +4993,9 @@ async def _info_followup(conv_id: int, full: dict, state: dict, data: dict) -> d
         return {"ignored": True, "reason": f"info_followup_{why}"}
 
     to, cc = list(state.get("forward_to") or []), list(state.get("cc") or [])
+    bcc = list(state.get("bcc") or [])
     if _LOCAL_FORWARD_OVERRIDE:
-        to, cc = [_LOCAL_FORWARD_OVERRIDE], []
+        to, cc, bcc = [_LOCAL_FORWARD_OVERRIDE], [], []
     sender = (full.get("meta") or {}).get("sender") or {}
     contact_name, contact_email = sender.get("name") or "", (sender.get("email") or "").lower()
     subject = (full.get("additional_attributes") or {}).get("mail_subject") or ""
@@ -4904,7 +5005,7 @@ async def _info_followup(conv_id: int, full: dict, state: dict, data: dict) -> d
         trail = _email_thread(_info_trail_messages(messages), contact_name, contact_email) \
             or (data.get("content") or "").strip()
         await _info_send(conv_id, info_routing.forward_body(
-            who, frm, subject, trail, followup=True), to, cc)
+            who, frm, subject, trail, followup=True), to, cc, bcc)
     except Exception as e:
         print(f"[info] conv {conv_id}: follow-up forward failed: {e}")
         try:
