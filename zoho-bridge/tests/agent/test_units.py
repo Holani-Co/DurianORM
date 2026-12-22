@@ -2467,6 +2467,15 @@ def test_partnership_run_idempotent_disabled_and_bad_category(monkeypatch):
     assert asyncio.run(pf.run(1, {"custom_attributes": {"partnership_forwarded": "x"}},
                               "collaboration_request", "instagram"))["reason"] == "already_forwarded"
     assert not fake.emails
+    # forwarded moments ago by another turn of the same chat: the copy this
+    # turn holds has no flag yet, the live conversation does (ISS-983)
+    async def live(conv_id):
+        return {"custom_attributes": {"partnership_forwarded": "marketing_advertising"}}
+    monkeypatch.setattr(fake, "get_conversation", live, raising=False)
+    assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "marketing_advertising",
+                              "whatsapp"))["reason"] == "already_forwarded"
+    assert not fake.emails
+    monkeypatch.delattr(fake, "get_conversation")
     # not a partnership category
     assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "legal_complaint",
                               "instagram"))["reason"] == "category_not_forwardable"
@@ -7260,6 +7269,79 @@ def test_maybe_handle_reruns_with_the_newest_message(monkeypatch):
     assert res == {"handled": "agent_sent"}
     # still allowed to re-run again if they keep writing (ISS-883)
     assert calls == [("Ravi", 7, True), ("Pune 411001", 9, True)]
+
+
+def _waiting_turn(monkeypatch, msgs, seen_upto=None):
+    """Run maybe_handle for chat 91 while another turn holds its lock."""
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((conv.get("fresh"), latest_message, latest_msg_id))
+        return {"handled": "agent_sent"}
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "fresh": True}
+
+        async def get_conversation_messages_raw(self, conv_id):
+            return msgs
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    sa._locks.pop(91, None)
+    sa._seen_upto.pop(91, None)
+    if seen_upto is not None:
+        sa._seen_upto[91] = seen_upto
+
+    async def run():
+        lock = sa._locks.setdefault(91, asyncio.Lock())
+        await lock.acquire()                       # the turn already running
+        waiting = asyncio.create_task(sa.maybe_handle({"id": 91}, "whatsapp", "", "", 3))
+        await asyncio.sleep(0)
+        lock.release()
+        return await waiting
+    res = asyncio.run(run())
+    sa._locks.pop(91, None)
+    sa._seen_upto.pop(91, None)
+    return res, calls
+
+
+def test_turn_that_waited_stops_when_the_chat_was_answered_meanwhile(monkeypatch):
+    # ISS-983: a burst of photos started several turns; the first one forwarded
+    # the pitch and replied, then every waiting turn did the same again.
+    msgs = [{"id": 1, "message_type": 0, "content": "I am from an ad agency"},
+            {"id": 3, "message_type": 0, "content": ""},
+            {"id": 5, "message_type": 1, "content": "Thank you, shared with our team.",
+             "sender": {"name": "DurianAI"}}]
+    res, calls = _waiting_turn(monkeypatch, msgs, seen_upto=3)
+    assert res == {"ignored": True, "reason": "answered_while_waiting"} and calls == []
+
+
+def test_turn_that_waited_answers_what_came_after_the_last_reply(monkeypatch):
+    msgs = [{"id": 1, "message_type": 0, "content": "Hi"},
+            {"id": 5, "message_type": 1, "content": "Hello!", "sender": {"name": "DurianAI"}},
+            {"id": 6, "message_type": 0, "content": "Sofa price?"}]
+    res, calls = _waiting_turn(monkeypatch, msgs)
+    assert res == {"handled": "agent_sent"}
+    assert calls == [(True, "Sofa price?", 6)]     # fresh chat, newest message
+
+
+def test_turn_that_did_not_wait_runs_as_before(monkeypatch):
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((latest_message, latest_msg_id))
+        return {"handled": "agent_sent"}
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    sa._locks.pop(92, None)
+    asyncio.run(sa.maybe_handle({"id": 92}, "whatsapp", "", "Hi", 4))
+    assert calls == [("Hi", 4)]
+    sa._locks.pop(92, None)
 
 
 def test_ready_made_rule_on_every_channel_and_account():

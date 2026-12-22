@@ -5934,8 +5934,23 @@ async def maybe_handle(conv: dict, channel: str, surface: str = "",
         return None
     async with _locks_guard:
         lock = _locks.setdefault(conv_id, asyncio.Lock())
+    waited = lock.locked()
     async with lock:
         try:
+            if waited and surface != "comment":
+                # Another turn for this chat was running while this one waited
+                # (ISS-983: 13 messages in a minute started several turns, the
+                # first took minutes on slow photo checks, and each waiting
+                # turn then forwarded the pitch and thanked the customer
+                # again). What this turn was started with is out of date: read
+                # the chat again and stop if it has been answered meanwhile.
+                conv = await chatwoot.get_conversation(conv_id) or conv
+                msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+                pending = last_unanswered_incoming(msgs) or unread_incoming(conv_id, msgs)
+                if not pending:
+                    return {"ignored": True, "reason": "answered_while_waiting"}
+                latest_message = pending.get("content") or ""
+                latest_msg_id = pending.get("id")
             res = await _handle_locked(conv, conv_id, channel, surface,
                                        latest_message, latest_msg_id)
             reruns = 0
