@@ -3469,9 +3469,37 @@ def test_blessing_only_detection():
         assert not sa.is_blessing_only(t), t
     # plain greetings count only for public comments
     for t in ("hi", "Hello!", "good morning 🙏", "namaste ji", "नमस्ते", "hi durian"):
-        assert sa.is_blessing_only(t, plain=True) and sa.is_low_value_comment(t), t
+        assert sa.is_blessing_only(t, plain=True), t
+    for t in ("good morning 🙏", "namaste ji", "नमस्ते"):
+        assert sa.is_low_value_comment(t), t
     assert not sa.is_blessing_only("hello is this available", plain=True)
     assert sa.is_low_value_comment("जय श्री कृष्ण 🙏")
+
+
+def test_hi_comment_is_not_silenced_and_gets_the_dm_invite():
+    # Durian, 22 Dec 2026: "Hi" under a post is someone trying to start a chat —
+    # it gets a greeting and a DM invite, not silence.
+    for t in ("hi", "Hi", "Hii", "hiii 👋", "Hello!", "hey", "Hlo", "hi sir", "Hello Durian",
+              "hi hello"):
+        assert sa.is_greeting_comment(t), t
+        assert not sa.is_low_value_comment(t) and not sa.is_meaningless_comment(t), t
+    for t in ("hi price?", "hello is this available", "good morning", "namaste", "ok",
+              "🙏", "hi i want a sofa for my home", "", "sir"):
+        assert not sa.is_greeting_comment(t), t
+    for t in ("good morning", "namaste", "ok", "🙏", "gm"):
+        assert sa.is_low_value_comment(t), t                    # still no reply
+    # the model ignored it, or replied without a DM invite → the fixed line
+    assert sa.greeting_comment_line("Hi", "") == sa._COMMENT_GREETING_LINE
+    assert sa.greeting_comment_line("Hi", "Hello! How can we help?") == sa._COMMENT_GREETING_LINE
+    assert sa._DM_INVITE_RE.search(sa._COMMENT_GREETING_LINE)
+    # a reply that already invites a DM is kept; other comments are untouched
+    assert sa.greeting_comment_line("Hi", "Hello! Please DM us and we'll help.") == ""
+    assert sa.greeting_comment_line("sofa price?", "") == ""
+    # a greeting the model could not read is still a greeting, never gibberish
+    assert sa._could_be_real("hii")
+    from datetime import datetime
+    assert "ONLY A GREETING" in sa._comment_prompt("durianfurniture_official", "furniture",
+                                                   datetime(2026, 12, 22), "P", "T")
 
 
 def test_comment_blessing_gets_no_reply(monkeypatch):
@@ -7658,7 +7686,7 @@ def test_praise_comment_is_not_low_value():
         assert not sa.is_low_value_comment(praise), praise
         assert not main._is_low_value_comment(praise), praise
         assert sa.is_praise_comment(praise), praise
-    for filler in ("ok", "Okay", "hi", "gm", "🙏", "👍"):
+    for filler in ("ok", "Okay", "gm", "🙏", "👍"):
         assert sa.is_low_value_comment(filler), filler
 
 
