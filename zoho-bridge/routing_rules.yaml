@@ -391,7 +391,7 @@ categories:
     action: forward
     forward_to: escalation@durian.in
     cc: [customersupport@durian.in]
-    bcc: []
+    bcc: [Jeevan.jyoti@durian.in]   # Durian, 22 Dec 2026 (ISS-982)
     include_customer_in_cc: true
     description: |
       Communication that explicitly invokes legal channels: legal

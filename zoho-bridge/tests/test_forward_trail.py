@@ -92,12 +92,23 @@ def test_photo_pasted_into_the_email_is_in_the_trail():
     assert "old.png" not in t            # the quoted history's photo is not repeated
 
 
-def test_photo_without_a_marker_is_kept_on_the_first_email():
-    # HTML-only mail: the text has no "[image: …]" marker to put the photo at.
-    first = {"email": {"html_content": {"full": "<p>See the damage.</p>" + _photo("chair.jpg", 3)}}}
+def test_html_only_email_keeps_its_photo_in_place_and_its_links():
+    # HTML-only mail (ISS-982: a consumer-helpline grievance whose only way to
+    # respond is a "Click here" link).
+    page = "https://portal.example/remark.php?g=1&amp;k=2"
+    first = {"email": {"html_content": {"full": (
+        "<p>See the damage.</p>" + _photo("chair.jpg", 3) + "<p>After the photo.</p>"
+        f'<p><a href="{page}" target="_blank"><b>Click here</b> to take action</a></p>'
+        '<p><a href="https://durian.example/">https://durian.example</a> '
+        '<a href="mailto:care@example.com">care@example.com</a></p>'
+        '<img src="https://tracker.example/open.gif">')}}}
     t = main._email_thread([_msg(1, 0, "See the damage.", attrs=first)], CUSTOMER, EMAIL)
     link = "https://orm.example/rails/active_storage/blobs/redirect/k3/chair.jpg"
-    assert "See the damage." in t and f"![chair.jpg](<{link}>)" in t and "<img" not in t
+    assert t.index("See the damage.") < t.index(f"![chair.jpg](<{link}>)") < t.index("After the photo.")
+    assert "[Click here to take action](https://portal.example/remark.php?g=1&k=2)" in t
+    assert "https://durian.example " in t and "(https://durian.example" not in t
+    assert "care@example.com" in t and "mailto:" not in t
+    assert "<img" not in t and "tracker.example" not in t
 
 
 def test_plain_text_email_with_a_stored_photo_tag():

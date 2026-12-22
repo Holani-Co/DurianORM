@@ -26,6 +26,8 @@
 #                  (routing_rules.yaml) whose owner gets this mail too — read
 #                  live, so an owner changed in ORM Settings applies here as well
 #   cc             list of extra recipients (forward only)
+#   bcc            list of blind-copied recipients (forward only); with
+#                  same_as_hello it is the hello@ category's bcc
 #   handled_by     the team's own addresses: an email the sender already sent
 #                  To / Cc one of these (or forward_to / cc) is not forwarded
 #                  again — labelled, noted and resolved (ISS-959)
@@ -87,7 +89,8 @@ categories:
     description: |
       Notices from courts, tribunals, lawyers, or the Trade Marks Registry /
       IP India (trademark applications, oppositions, hearings) that are NOT a
-      government buyer acting on a Durian contract (that is govt_psu_notice).
+      government buyer acting on a Durian contract (that is govt_psu_notice)
+      and NOT about a customer's purchase (that is customer_legal_grievance).
     examples:
       - "Adjournment Notice for Application No. 4725118 and Opposition No. 1101433 (Trade Marks Registry)"
     keywords: [Trade Marks Registry, Trademark, IP India, Opposition, Hearing,
@@ -108,6 +111,27 @@ categories:
       - "Request for Immediate Rectification of Modular Kitchen Defects"
       - "Received a damaged Sofa"
       - "Issue in Sofa - Berry"
+
+  customer_legal_grievance:
+    display_name: Customer grievance or legal complaint
+    group: Needs a business owner
+    action: forward
+    # Same people as a legal complaint on hello@: escalation@, Cc customer
+    # support, Bcc Jeevan (Durian, 22 Dec 2026 — ISS-982).
+    same_as_hello: legal_complaint
+    description: |
+      A customer's complaint that has gone to a consumer body or to law: a
+      grievance passed on by the National Consumer Helpline, a public grievance
+      portal, a consumer forum or a consumer court, or a legal notice / threat
+      of legal action from a customer or the customer's lawyer about a Durian
+      product, order, delivery, service or refund.
+    examples:
+      - "Grievance lodged by your customer on the Public Grievance portal"
+      - "Legal notice on behalf of my client regarding a defective sofa"
+      - "Will approach the consumer court if my refund is not processed"
+    keywords: [National Consumer Helpline, Grievance Number, Public Grievance,
+      Consumer Forum, Consumer Court, Consumer Commission, Legal Notice,
+      Advocate, On behalf of my client]
 
   business_enquiry:
     display_name: Business enquiry or order (private company)
@@ -412,6 +436,9 @@ sender_rules:
     category: hdfc_bank_mail
   - sender: "@hdfcbank.net"
     category: hdfc_bank_mail
+  # National Consumer Helpline grievances (ISS-982).
+  - sender: "nch-ca@gov.in"
+    category: customer_legal_grievance
   - sender: "@durian.in"
     category: internal_notice
   - sender: "no-reply@accounts.google.com"
@@ -428,7 +455,8 @@ category_ai_rules:
   - "A company selling raw material, machinery, tools or plant to Durian is pitch_raw_material. A maker of finished furniture offering to supply Durian or to make products under Durian's brand is oem_supply."
   - "A private company asking Durian for a quotation or sending a purchase or work order is business_enquiry — even for doors, windows or plywood, and even when it does government projects. Only a government department, PSU, public institute or government portal makes it govt_psu_business."
   - "Someone who wants a Durian franchise, dealership, distributorship or retail partnership is franchise_dealership, not business_enquiry — even in a follow-up or reminder."
-  - "Courts, tribunals, lawyers and the Trade Marks Registry / IP India are legal_ip_notice, not finance_tax_regulatory."
+  - "Courts, tribunals, lawyers and the Trade Marks Registry / IP India are legal_ip_notice, not finance_tax_regulatory — unless the matter is a customer's purchase (see customer_legal_grievance)."
+  - "A customer's grievance that reaches Durian through a consumer body (National Consumer Helpline, a public grievance portal, a consumer forum or consumer court), and a legal notice or threat of legal action from a customer or the customer's lawyer about a Durian product, order, delivery, service or refund, is customer_legal_grievance — not customer_complaint and not legal_ip_notice. An unhappy customer who mentions no consumer body and no legal action is customer_complaint."
   - "pitch_services is ONLY IT, telecom, software, devices, travel and testing or lab services. Consultancy (tax, accounting, payroll, legal, HR, staffing), digital marketing and other services are pitch_other. Plant equipment such as cooling towers, compressors or boilers is pitch_raw_material."
   - "Festival greetings and wishes (Diwali, New Year and the like) are promotions_other, whoever sends them — even a logistics or supplier company."
   - "Mass-mailed stock-lot or liquidation offers (container loads, closeouts, 'one time deal', 'new low price') are promotions_other, not a raw-material pitch."
