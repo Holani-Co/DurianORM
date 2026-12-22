@@ -134,7 +134,9 @@ _EMOJI_RE = re.compile(
 _KEEP_GLYPHS = {"📞", "🗺️"}          # part of the approved store-card text
 
 # Praise ("nice") is NOT here — it gets a thank-you (PR #314; ISS-974).
-_LOW_VALUE = {"hi", "hii", "hiii", "hello", "hey", "gm", "gn", "good morning",
+# Comments that get no reply. "Hi" / "Hello" / "Hey" are NOT here: a greeting
+# under a post gets a DM invite (Durian, 22 Dec 2026 — see is_greeting_comment).
+_LOW_VALUE = {"gm", "gn", "good morning",
               "good evening", "good night", "namaste", "ok", "okay",
               "🙏", "❤️", "🔥", "👍"}
 
@@ -4543,6 +4545,33 @@ def is_inflammatory_redirect(comment: str, reply: str) -> bool:
                 and not _ISSUE_RE.search(comment or ""))
 
 
+# "Hi", "Hii", "Hello", "Hey sir" under a post. Durian (22 Dec 2026): these are
+# people trying to start a chat — greet them and invite them to DM, instead of
+# leaving the comment unanswered.
+_GREETING_WORD_RE = re.compile(r"h+i+|he+l+o+|hl+o+|he+y+", re.I)
+_GREETING_ADDRESS = {"sir", "mam", "maam", "madam", "ji", "dear", "team", "durian"}
+_COMMENT_GREETING_LINE = ("Hello! Thank you for reaching out. Please DM us and our "
+                          "team will be happy to help you.")
+
+
+def is_greeting_comment(text: str) -> bool:
+    """Nothing but a hello: one to three words, at least one of them "hi" /
+    "hello" / "hey" (any spelling), the rest a form of address."""
+    words = [w.lower() for w in _comment_words(_EMOJI_RE.sub("", text or ""))]
+    if not words or len(words) > 3:
+        return False
+    greets = [w for w in words if _GREETING_WORD_RE.fullmatch(w)]
+    return bool(greets) and all(w in _GREETING_ADDRESS for w in words if w not in greets)
+
+
+def greeting_comment_line(comment: str, reply: str) -> str:
+    """The fixed DM invite that replaces a reply to a bare greeting when that
+    reply invites no DM (or there is no reply), or "" to keep it."""
+    if is_greeting_comment(comment) and not _DM_INVITE_RE.search(reply or ""):
+        return _COMMENT_GREETING_LINE
+    return ""
+
+
 # Short words that ARE a request on their own ("Pp", "Rs?", "DM").
 _SHORT_ASKS = {"pp", "rs", "dm", "mrp", "emi"}
 
@@ -4552,7 +4581,7 @@ def is_meaningless_comment(text: str) -> bool:
     d d. .cb.hk", "5"; ISS-638). A lone "?" / "??" is kept (usually "price?"),
     as are short asks like "Pp", "Rs?" and "DM"."""
     t = _EMOJI_RE.sub("", (text or "")).strip()
-    if not t or is_price_shorthand(t):
+    if not t or is_price_shorthand(t) or is_greeting_comment(t):
         return False
     if _SIZE_RE.search(t) or len(re.sub(r"\D", "", t)) >= 10:
         return False                 # a size ("7*8", "8x3.5") or their phone number
@@ -4579,6 +4608,8 @@ def _comment_words(text: str) -> list[str]:
 
 def is_low_value_comment(text: str) -> bool:
     t = (text or "").strip().lower()
+    if is_greeting_comment(t):
+        return False                 # "Hi" / "Hello" gets the DM invite
     return (not t) or t in _LOW_VALUE or _EMOJI_RE.sub("", t).strip() == "" \
         or is_blessing_only(t, plain=True) or is_meaningless_comment(t)
 
@@ -4965,6 +4996,9 @@ finish(action=send).
 is your store", "showroom near me", "address?") -> warmly invite them to DM \
 us to know more about our stores near them. No address, no link. \
 finish(action=send).
+- ONLY A GREETING ("Hi", "Hii", "Hello", "Hey") -> greet them back in one warm \
+line and invite them to DM us so our team can help with what they are looking \
+for. Never ignore it. finish(action=send).
 - A PRICE / VALUE OBJECTION ("too expensive", "very costly", "not worth it", \
 "overpriced") -> one empathetic line that respects their view, and invite \
 them to DM us so we can suggest options that suit their budget. Never argue, \
@@ -5835,7 +5869,8 @@ def _could_be_real(text: str) -> bool:
             or order_status.refs([t]):
         return True
     words = [w.lower() for w in _comment_words(t)]
-    if any(w in _SHORT_ASKS or w in _LOW_VALUE for w in words):
+    if any(w in _SHORT_ASKS or w in _LOW_VALUE or _GREETING_WORD_RE.fullmatch(w)
+           for w in words):
         return True
     return any(not ("a" <= ch.lower() <= "z") for w in words for ch in w)
 
@@ -5934,8 +5969,23 @@ async def maybe_handle(conv: dict, channel: str, surface: str = "",
         return None
     async with _locks_guard:
         lock = _locks.setdefault(conv_id, asyncio.Lock())
+    waited = lock.locked()
     async with lock:
         try:
+            if waited and surface != "comment":
+                # Another turn for this chat was running while this one waited
+                # (ISS-983: 13 messages in a minute started several turns, the
+                # first took minutes on slow photo checks, and each waiting
+                # turn then forwarded the pitch and thanked the customer
+                # again). What this turn was started with is out of date: read
+                # the chat again and stop if it has been answered meanwhile.
+                conv = await chatwoot.get_conversation(conv_id) or conv
+                msgs = await chatwoot.get_conversation_messages_raw(conv_id)
+                pending = last_unanswered_incoming(msgs) or unread_incoming(conv_id, msgs)
+                if not pending:
+                    return {"ignored": True, "reason": "answered_while_waiting"}
+                latest_message = pending.get("content") or ""
+                latest_msg_id = pending.get("id")
             res = await _handle_locked(conv, conv_id, channel, surface,
                                        latest_message, latest_msg_id)
             reruns = 0
@@ -6641,6 +6691,11 @@ async def _handle_locked(conv, conv_id, channel, surface,
             if understood.get("kind") in ("unclear", "gibberish") and (
                     is_short_ask(raw) or (surface == "comment" and is_praise_comment(raw))):
                 understood["kind"] = "durian_enquiry"
+            # A bare "Hi" under a post is a greeting, never "unclear": it gets
+            # the DM invite (once — a repeat soon after our reply stays quiet).
+            if surface == "comment" and understood.get("kind") in ("unclear", "gibberish") \
+                    and is_greeting_comment(raw):
+                understood["kind"] = "greeting_only"
             print(f"[agent] conv {conv_id} understood as {understood.get('kind')} "
                   f"({understood.get('language')})")
             recent = _replied_recently(all_messages, replied_before)
@@ -7251,6 +7306,18 @@ async def _handle_locked(conv, conv_id, channel, surface,
     if surface == "comment" and finish and is_inflammatory_redirect(
             latest_message, finish.get("reply")):
         finish = {**finish, "action": "ignore", "reply": ""}
+
+    if surface == "comment" and finish:
+        greeted = greeting_comment_line(latest_message, finish.get("reply"))
+        if greeted:
+            # A bare greeting always gets the DM invite — also when the model
+            # chose to ignore it or wrote a reply that invites no DM.
+            trace.append({"type": "policy", "source": "system", "visibility": "internal",
+                          "label": "Greeting answered with DM invite",
+                          "detail": f'"{(latest_message or "").strip()[:40]}" is a greeting; '
+                                    f"the draft invited no DM: "
+                                    f"{(finish.get('reply') or '(no reply)')[:200]}"})
+            finish = {**finish, "action": "send", "reply": greeted}
 
     if finish and finish.get("action") == "ignore":
         # conv 10460: pure abuse got "a teammate will review this" + agent-needed.

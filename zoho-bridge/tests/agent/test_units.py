@@ -2467,6 +2467,15 @@ def test_partnership_run_idempotent_disabled_and_bad_category(monkeypatch):
     assert asyncio.run(pf.run(1, {"custom_attributes": {"partnership_forwarded": "x"}},
                               "collaboration_request", "instagram"))["reason"] == "already_forwarded"
     assert not fake.emails
+    # forwarded moments ago by another turn of the same chat: the copy this
+    # turn holds has no flag yet, the live conversation does (ISS-983)
+    async def live(conv_id):
+        return {"custom_attributes": {"partnership_forwarded": "marketing_advertising"}}
+    monkeypatch.setattr(fake, "get_conversation", live, raising=False)
+    assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "marketing_advertising",
+                              "whatsapp"))["reason"] == "already_forwarded"
+    assert not fake.emails
+    monkeypatch.delattr(fake, "get_conversation")
     # not a partnership category
     assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "legal_complaint",
                               "instagram"))["reason"] == "category_not_forwardable"
@@ -3460,9 +3469,37 @@ def test_blessing_only_detection():
         assert not sa.is_blessing_only(t), t
     # plain greetings count only for public comments
     for t in ("hi", "Hello!", "good morning 🙏", "namaste ji", "नमस्ते", "hi durian"):
-        assert sa.is_blessing_only(t, plain=True) and sa.is_low_value_comment(t), t
+        assert sa.is_blessing_only(t, plain=True), t
+    for t in ("good morning 🙏", "namaste ji", "नमस्ते"):
+        assert sa.is_low_value_comment(t), t
     assert not sa.is_blessing_only("hello is this available", plain=True)
     assert sa.is_low_value_comment("जय श्री कृष्ण 🙏")
+
+
+def test_hi_comment_is_not_silenced_and_gets_the_dm_invite():
+    # Durian, 22 Dec 2026: "Hi" under a post is someone trying to start a chat —
+    # it gets a greeting and a DM invite, not silence.
+    for t in ("hi", "Hi", "Hii", "hiii 👋", "Hello!", "hey", "Hlo", "hi sir", "Hello Durian",
+              "hi hello"):
+        assert sa.is_greeting_comment(t), t
+        assert not sa.is_low_value_comment(t) and not sa.is_meaningless_comment(t), t
+    for t in ("hi price?", "hello is this available", "good morning", "namaste", "ok",
+              "🙏", "hi i want a sofa for my home", "", "sir"):
+        assert not sa.is_greeting_comment(t), t
+    for t in ("good morning", "namaste", "ok", "🙏", "gm"):
+        assert sa.is_low_value_comment(t), t                    # still no reply
+    # the model ignored it, or replied without a DM invite → the fixed line
+    assert sa.greeting_comment_line("Hi", "") == sa._COMMENT_GREETING_LINE
+    assert sa.greeting_comment_line("Hi", "Hello! How can we help?") == sa._COMMENT_GREETING_LINE
+    assert sa._DM_INVITE_RE.search(sa._COMMENT_GREETING_LINE)
+    # a reply that already invites a DM is kept; other comments are untouched
+    assert sa.greeting_comment_line("Hi", "Hello! Please DM us and we'll help.") == ""
+    assert sa.greeting_comment_line("sofa price?", "") == ""
+    # a greeting the model could not read is still a greeting, never gibberish
+    assert sa._could_be_real("hii")
+    from datetime import datetime
+    assert "ONLY A GREETING" in sa._comment_prompt("durianfurniture_official", "furniture",
+                                                   datetime(2026, 12, 22), "P", "T")
 
 
 def test_comment_blessing_gets_no_reply(monkeypatch):
@@ -7262,6 +7299,79 @@ def test_maybe_handle_reruns_with_the_newest_message(monkeypatch):
     assert calls == [("Ravi", 7, True), ("Pune 411001", 9, True)]
 
 
+def _waiting_turn(monkeypatch, msgs, seen_upto=None):
+    """Run maybe_handle for chat 91 while another turn holds its lock."""
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((conv.get("fresh"), latest_message, latest_msg_id))
+        return {"handled": "agent_sent"}
+
+    class _CW:
+        async def get_conversation(self, conv_id):
+            return {"id": conv_id, "fresh": True}
+
+        async def get_conversation_messages_raw(self, conv_id):
+            return msgs
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "chatwoot", _CW())
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    sa._locks.pop(91, None)
+    sa._seen_upto.pop(91, None)
+    if seen_upto is not None:
+        sa._seen_upto[91] = seen_upto
+
+    async def run():
+        lock = sa._locks.setdefault(91, asyncio.Lock())
+        await lock.acquire()                       # the turn already running
+        waiting = asyncio.create_task(sa.maybe_handle({"id": 91}, "whatsapp", "", "", 3))
+        await asyncio.sleep(0)
+        lock.release()
+        return await waiting
+    res = asyncio.run(run())
+    sa._locks.pop(91, None)
+    sa._seen_upto.pop(91, None)
+    return res, calls
+
+
+def test_turn_that_waited_stops_when_the_chat_was_answered_meanwhile(monkeypatch):
+    # ISS-983: a burst of photos started several turns; the first one forwarded
+    # the pitch and replied, then every waiting turn did the same again.
+    msgs = [{"id": 1, "message_type": 0, "content": "I am from an ad agency"},
+            {"id": 3, "message_type": 0, "content": ""},
+            {"id": 5, "message_type": 1, "content": "Thank you, shared with our team.",
+             "sender": {"name": "DurianAI"}}]
+    res, calls = _waiting_turn(monkeypatch, msgs, seen_upto=3)
+    assert res == {"ignored": True, "reason": "answered_while_waiting"} and calls == []
+
+
+def test_turn_that_waited_answers_what_came_after_the_last_reply(monkeypatch):
+    msgs = [{"id": 1, "message_type": 0, "content": "Hi"},
+            {"id": 5, "message_type": 1, "content": "Hello!", "sender": {"name": "DurianAI"}},
+            {"id": 6, "message_type": 0, "content": "Sofa price?"}]
+    res, calls = _waiting_turn(monkeypatch, msgs)
+    assert res == {"handled": "agent_sent"}
+    assert calls == [(True, "Sofa price?", 6)]     # fresh chat, newest message
+
+
+def test_turn_that_did_not_wait_runs_as_before(monkeypatch):
+    import asyncio
+    calls = []
+
+    async def fake_locked(conv, conv_id, channel, surface, latest_message, latest_msg_id,
+                          rerun_ok=True):
+        calls.append((latest_message, latest_msg_id))
+        return {"handled": "agent_sent"}
+    monkeypatch.setattr(sa, "_handle_locked", fake_locked)
+    monkeypatch.setattr(sa, "eligible", lambda conv, channel: True)
+    sa._locks.pop(92, None)
+    asyncio.run(sa.maybe_handle({"id": 92}, "whatsapp", "", "Hi", 4))
+    assert calls == [("Hi", 4)]
+    sa._locks.pop(92, None)
+
+
 def test_ready_made_rule_on_every_channel_and_account():
     from datetime import datetime
     now = datetime(2026, 12, 3)
@@ -7576,7 +7686,7 @@ def test_praise_comment_is_not_low_value():
         assert not sa.is_low_value_comment(praise), praise
         assert not main._is_low_value_comment(praise), praise
         assert sa.is_praise_comment(praise), praise
-    for filler in ("ok", "Okay", "hi", "gm", "🙏", "👍"):
+    for filler in ("ok", "Okay", "gm", "🙏", "👍"):
         assert sa.is_low_value_comment(filler), filler
 
 

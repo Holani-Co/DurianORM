@@ -226,6 +226,12 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
     if category not in FORWARD_CATEGORIES:
         return {"forwarded": False, "reason": "category_not_forwardable"}
     ca = conv.get("custom_attributes") or {}
+    try:
+        # The copy we were handed can be older than a forward made moments ago
+        # by another turn of the same chat (ISS-983) — check the live one.
+        ca = ((await chatwoot.get_conversation(conv_id)) or {}).get("custom_attributes") or ca
+    except Exception:  # noqa: BLE001 — fall back to the copy we have
+        pass
     done = ca.get("partnership_forwarded")
     # A pitch forwards once per conversation; a job seeker's own forward only
     # once per job enquiry (an earlier pitch in the chat doesn't block it). A
