@@ -2823,7 +2823,7 @@ async def _sk_visualize_in_room(ctx, family: str = "", variant: str = "",
                     "refine it further"}
 
 
-async def _gemini_generate(model: str, parts: list, timeout: float = 60):
+async def _gemini_generate(model: str, parts: list, timeout: float = 60, attempts: int = 4):
     """One generateContent call; returns the parsed body. Retries per-minute
     429s and 5xx briefly; raises on hard failure — callers decide the
     fail-safe. (A free-tier 'limit: 0' quota error is hard: retrying a
@@ -2832,7 +2832,7 @@ async def _gemini_generate(model: str, parts: list, timeout: float = 60):
            f"{model}:generateContent")
     import httpx
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for attempt in range(4):
+        for attempt in range(attempts):
             try:
                 r = await client.post(url, headers={"x-goog-api-key":
                                                     config.GEMINI_API_KEY},
@@ -2840,13 +2840,13 @@ async def _gemini_generate(model: str, parts: list, timeout: float = 60):
             except httpx.TimeoutException:
                 # A slow Gemini answer used to fail the whole photo check at
                 # once (conv 12610) — retry like a 5xx.
-                if attempt < 2:
+                if attempt < min(2, attempts - 1):
                     await asyncio.sleep(2 ** (attempt + 1))
                     continue
                 raise
             retryable = (r.status_code == 429 and "limit: 0" not in r.text) \
                 or r.status_code >= 500
-            if retryable and attempt < 3:
+            if retryable and attempt < attempts - 1:
                 await asyncio.sleep(2 ** (attempt + 1))
                 continue
             r.raise_for_status()
@@ -3160,6 +3160,31 @@ async def _catalog_match(url: str, verdict: dict) -> dict | None:
     return hit
 
 
+async def _photo_answer(part: dict, prompt: str) -> str:
+    """One look at a photo → the model's raw JSON text. Gemini first; when it is
+    busy or slow, the model that reads invoices looks at the photo instead
+    (ISS-1003: Gemini fails some photos most days, and those customers got no
+    reply)."""
+    try:
+        return _gemini_text(await _gemini_generate(
+            config.GEMINI_ANALYSIS_MODEL, [part, {"text": prompt}], timeout=30, attempts=2))
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] photo check: Gemini failed ({type(e).__name__}) — using the second model")
+    photo = part["inline_data"]
+    mime = chat_invoice.photo_mime(base64.b64decode(photo["data"]))
+    if not mime:
+        raise ValueError("not a photo the second model can open")
+    r = await chat_invoice.document_extractor.client.chat.completions.create(
+        model=config.DOC_EXTRACTION_IMAGE_MODEL, temperature=0, max_tokens=600,
+        response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {
+                "url": f"data:{mime};base64,{photo['data']}"}}]}],
+        name="photo-check")
+    return r.choices[0].message.content or ""
+
+
 async def _vision_verdict(url: str) -> dict | None:
     """One vision look at a customer photo → the parsed JSON verdict
     ({is_product, category, description, visible_brand_text, suggested_query}),
@@ -3184,7 +3209,8 @@ async def _vision_verdict(url: str) -> dict | None:
             '(furnished or empty), false if it is a product picture, a screenshot '
             'or a close-up of one item>, '
             '"is_bill": <true ONLY if it is a photo / screenshot of an invoice, '
-            'bill, receipt, order confirmation or payment>, '
+            'bill, receipt, order confirmation or payment, or of a letter such as a '
+            'legal notice or a written complaint>, '
             '"category": "<one of: sofa, bed, mattress, dining, chair, '
             'table, wardrobe, recliner, tv unit, decor — or \\"\\" if unsure>", '
             '"description": "<short: material, colour, style you can actually '
@@ -3192,9 +3218,7 @@ async def _vision_verdict(url: str) -> dict | None:
             'name legibly printed IN the image, else empty>", "suggested_query": '
             '"<the product nouns to search our catalogue, e.g. \\"l-shaped '
             'fabric sofa\\"; empty if not a product>"}')
-        body = await _gemini_generate(config.GEMINI_ANALYSIS_MODEL,
-                                      [part, {"text": prompt}], timeout=30)
-        text = re.sub(r"^```(?:json)?|```$", "", _gemini_text(body).strip(),
+        text = re.sub(r"^```(?:json)?|```$", "", (await _photo_answer(part, prompt)).strip(),
                       flags=re.M).strip()
         out = json.loads(text)
     except Exception as e:
@@ -3957,7 +3981,7 @@ async def _maybe_auto_deal(ctx) -> bool:
     return await _create_deal_or_defer(ctx, "furniture")
 
 
-_AFTER_SALES_CATEGORIES = ("complaint", "order_status")
+_AFTER_SALES_CATEGORIES = ("complaint", "order_status", "legal")
 
 
 async def _mark_after_sales(conv_id, conv: dict, category: str, ticket_no: str = "") -> None:
@@ -5643,7 +5667,8 @@ async def _resolve_spam_photos(conv: dict, conv_id: int, owner: str = "") -> boo
 
 _UNDERSTAND_KINDS = ("durian_enquiry", "order_or_complaint", "job", "partnership",
                      "vendor_offer", "greeting_only", "spam_or_scam", "abuse",
-                     "political_or_religious", "unrelated", "gibberish", "unclear")
+                     "political_or_religious", "unrelated", "gibberish", "unclear",
+                     "payment_info")
 
 # Kinds left unanswered, with the phrase used in the private note.
 _OUT_OF_SCOPE = {
@@ -5653,6 +5678,8 @@ _OUT_OF_SCOPE = {
     "political_or_religious": "a political or religious remark unrelated to Durian",
     "unrelated": "a message unrelated to Durian's business",
     "gibberish": "random letters / accidental typing with no real words",
+    # Durian, 24 Dec 2026: a payment confirmation needs no action.
+    "payment_info": "a payment confirmation with nothing asked",
 }
 _GREETING_MID_CHAT = "a greeting or acknowledgement in an ongoing chat"
 # A chat message we can't make sense of gets ONE "what do you need?" from the
@@ -5699,6 +5726,11 @@ provider OFFERING their own work or goods ("POP ceiling ka kaam ho to bolo", \
 "pickup bhara ke liye"). Careful: "X karwana hai" / "mujhe X chahiye" is a \
 customer WANTING X (durian_enquiry); "X ka kaam ho to bolo/batao" is a vendor \
 OFFERING X.
+- payment_info: ONLY tells or shows that a payment was made ("I paid Rs 800 to \
+Durian using Paytm", "payment done", "amount transferred, UTR 1234") — no \
+question, no request, no problem, nothing they are waiting for. A failed or \
+double payment, a refund, "please confirm", or a payment mentioned together with \
+an order or delivery they are asking about is order_or_complaint.
 - greeting_only: only a greeting, blessing, thanks or acknowledgement with no \
 request ("Jai Shri Ram", "namaste", "hello", "ji bhaiya", "ok", "thank you").
 - spam_or_scam: forwarded money / prize / government-cash messages, suspicious \
@@ -5936,6 +5968,23 @@ async def _leave_unanswered(conv: dict, conv_id: int, understood: dict, why: str
         await chatwoot.toggle_status(conv_id, "resolved")
     except Exception as e:  # noqa: BLE001
         print(f"[agent] out-of-scope resolve failed for conv {conv_id}: {e}")
+
+
+async def _leave_dangerous_file(conv: dict, conv_id: int, name: str) -> None:
+    """Warn the team, send nothing, resolve."""
+    try:
+        await chatwoot.post_private_note(
+            conv_id, f"⚠️ **Do not open this file** ({name}). It looks like a scam or a virus: "
+                     "a file type that can harm a computer, or a \"forward this to your finance "
+                     "manager\" message. No reply was sent.")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] dangerous-file note failed for conv {conv_id}: {e}")
+    if waiting_on_a_person(conv):
+        return
+    try:
+        await chatwoot.toggle_status(conv_id, "resolved")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] dangerous-file resolve failed for conv {conv_id}: {e}")
 
 
 # Added to the transcript when the understand step reads the new message(s) as
@@ -6455,6 +6504,8 @@ async def _invoice_step(conv, conv_id, channel, all_messages, ca) -> tuple[dict 
             added = await complaint_files_hook(ticket, conv_id, docs, files)
         except Exception as e:  # noqa: BLE001
             print(f"[agent] complaint file add failed for conv {conv_id}: {e}")
+    if chat_invoice.letter(docs)[0] == "legal":
+        return None, read       # on the ticket AND on to the escalation team
     new_texts, earlier, _ = _gate_split(all_messages)
     lang = reply_language({"language": _reply_language(new_texts, earlier)})
     number = str(ticket.get("number") or "")
@@ -6565,6 +6616,17 @@ async def _handle_locked(conv, conv_id, channel, surface,
                 return {"handled": "spam_photo_resolved", "owner": "human"}
         return {"ignored": True, "reason": "assigned_to_human"}
 
+    # ── A file nobody should open (ISS-1003) ────────────────────────────────
+    if surface != "comment":
+        risky = chat_invoice.dangerous_file(all_messages)
+        if risky:
+            if latest_msg_id is not None:
+                _last_handled_msgid[conv_id] = latest_msg_id
+            if seen_in:
+                _seen_upto[conv_id] = seen_in
+            await _leave_dangerous_file(conv, conv_id, risky)
+            return {"handled": "dangerous_file_silent"}
+
     # ── Invoices / bills / documents: read in code first (ISS-858) ──────────
     invoice_read: dict = {}
     if surface != "comment":
@@ -6641,6 +6703,22 @@ async def _handle_locked(conv, conv_id, channel, surface,
                     pass
                 return {"handled": "non_product_photo_silent"}
 
+    # ── What the files are decides what happens, on every channel (ISS-1003) ──
+    # A legal notice or a complaint letter is handed over in code, exactly like
+    # the same email; proof of a payment with nothing asked needs no action.
+    read_now = [d for ds in invoice_read.values() for d in ds]
+    letter_kind, letter_doc = chat_invoice.letter(read_now)
+    closing = closing or bool(letter_kind)
+    if (surface != "comment" and not closing and not chat_invoice.complaint_context(ca)
+            and chat_invoice.only_payment_proof(all_messages, read_now)
+            and chat_invoice.just_paid(all_messages)):
+        if latest_msg_id is not None:
+            _last_handled_msgid[conv_id] = latest_msg_id
+        if seen_in:
+            _seen_upto[conv_id] = seen_in
+        await _leave_unanswered(conv, conv_id, {"meaning": ""}, _OUT_OF_SCOPE["payment_info"])
+        return {"handled": "payment_proof_silent"}
+
     # Religious / festival greetings and blessings ("जय श्री कृष्ण", "Radhe
     # Radhe", "Happy Diwali to all") get no reply — client rule, DMs as well as
     # comments. A plain "Hi" opening a chat is NOT one of these (it gets a reply).
@@ -6684,6 +6762,12 @@ async def _handle_locked(conv, conv_id, channel, surface,
             # "unclear" path so a customer is never silenced by a misread.
             if understood.get("kind") == "gibberish" and (new_media or _could_be_real(raw)):
                 understood["kind"] = "unclear"
+            # "Payment done" is left alone only when that is all there is: not in
+            # an open complaint, nor with a photo that isn't the payment proof.
+            if understood.get("kind") == "payment_info" and (
+                    chat_invoice.complaint_context(ca)
+                    or (new_media and not chat_invoice.only_payment_proof(all_messages, read_now))):
+                understood["kind"] = "order_or_complaint"
             # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776); a
             # praise comment ("Nice", "Beautiful") gets its thank-you (ISS-974).
             if understood.get("kind") in ("unclear", "gibberish") and (
@@ -6929,17 +7013,28 @@ async def _handle_locked(conv, conv_id, channel, surface,
     input_items = [{"role": "system", "content": system},
                    {"role": "user", "content": user}]
     if closing:
-        details = chat_invoice.complaint_details(
-            all_messages, [d for ds in invoice_read.values() for d in ds])
-        ctx["escalate"] = {"category": "complaint", "details": details,
-                           "reason": "complaint — the customer sent the details we asked for"}
+        if letter_kind:
+            ctx["escalate"] = {
+                "category": letter_kind, "details": chat_invoice.letter_details(letter_doc),
+                "reason": ("legal notice" if letter_kind == "legal" else "complaint letter")
+                + " sent as a file"}
+        else:
+            ctx["escalate"] = {
+                "category": "complaint",
+                "details": chat_invoice.complaint_details(all_messages, read_now),
+                "reason": "complaint — the customer sent the details we asked for"}
         if not understood:      # a photo has no language: use the chat's
             new_texts, earlier, _ = _gate_split(all_messages)
             understood = {"language": _reply_language(new_texts, earlier)}
         trace.append({"type": "decision", "source": "rule", "visibility": "internal",
-                      "label": "Complaint details received",
-                      "detail": "File / photo sent after we asked for the details — "
-                                "handed over in code (ISS-930)"})
+                      "label": ("Legal notice received" if letter_kind == "legal"
+                                else "Complaint letter received" if letter_kind
+                                else "Complaint details received"),
+                      "detail": ("The file itself is the " + ctx["escalate"]["reason"].split(
+                                     " sent")[0] + " — handed over in code (ISS-1003)"
+                                 if letter_kind else
+                                 "File / photo sent after we asked for the details — "
+                                 "handed over in code (ISS-930)")})
     for _step in range(0 if closing else config.SOCIAL_AGENT_MAX_STEPS):
         # 4000 not 2000: thinking models (DeepSeek default mode) spend their
         # reasoning from this same budget — too tight and the turn ends with
@@ -7143,19 +7238,25 @@ async def _handle_locked(conv, conv_id, channel, surface,
         # the same way (ISS-391, conv 11680: "please arrange repair" sat on an
         # ORM team nobody in support watches).
         fwd = {}
+        # A legal notice / threat goes to the escalation team, as on email
+        # (ISS-1003, conv 12957).
         fwd_cat = {"job": partnership_forward.JOB_CATEGORY,
-                   "complaint": partnership_forward.COMPLAINT_CATEGORY}.get(category)
+                   "complaint": partnership_forward.COMPLAINT_CATEGORY,
+                   "legal": partnership_forward.LEGAL_CATEGORY}.get(category)
         if fwd_cat and surface != "comment":
             try:
                 fwd = await partnership_forward.run(
                     conv_id, conv, fwd_cat, channel,
                     details=" · ".join(x for x in (esc.get("details"),
-                                                   _known_phone(ctx, esc.get("phone"))) if x))
+                                                   _known_phone(ctx, esc.get("phone"))) if x),
+                    attachments=(chat_invoice.ticket_files(all_messages)[0]
+                                 if category in ("complaint", "legal") else None))
             except Exception as e:  # noqa: BLE001
                 print(f"[agent] {category} forward failed for conv {conv_id}: {e}")
             if fwd.get("forwarded"):
                 trace.append({"type": "decision", "source": "rule", "visibility": "internal",
                               "label": ("Forwarded to HR" if category == "job"
+                                        else "Emailed the escalation team" if category == "legal"
                                         else "Emailed customer support"),
                               "detail": f"{category} emailed to {fwd.get('recipient')}"})
         hr = fwd if category == "job" else {}
@@ -7236,6 +7337,11 @@ async def _handle_locked(conv, conv_id, channel, surface,
                                         esc.get("customer_message") or ""), lang)
         if line and tk.get("number"):
             line = f"{line}{_complaint_ref(tk['number'], lang)}"
+        if category == "legal" and surface != "comment":
+            try:        # the same label a legal email gets
+                await chatwoot.add_label(conv_id, "legal-complaint")
+            except Exception as e:  # noqa: BLE001
+                print(f"[agent] legal label failed for conv {conv_id}: {e}")
         if category == "complaint" and surface != "comment":
             await _label_complaint(conv_id)
             if line and not _known_phone(ctx, esc.get("phone")):
@@ -7256,8 +7362,10 @@ async def _handle_locked(conv, conv_id, channel, surface,
         # An earlier hand-over (a complaint, say) is still open, but this ask was
         # just sent to the store: that is news, so the customer is told once
         # (ISS-1020: "When will they call?" got silence).
-        new_followup = bool(followup.get("forwarded")) and not followup.get("already")
-        if surface != "comment" and _handoff_pending(conv) and not new_followup:
+        # The same goes for a legal notice just sent to the escalation team.
+        news = (bool(followup.get("forwarded")) and not followup.get("already")) \
+            or (category == "legal" and bool(fwd.get("forwarded")))
+        if surface != "comment" and _handoff_pending(conv) and not news:
             if care_ask and config.SOCIAL_AUTO_SEND_ENABLED and not over_budget:
                 await _send(conv_id, channel, care_line(reply_language(understood)), 100, trace,
                             note="customer care number (hand-over already pending)")

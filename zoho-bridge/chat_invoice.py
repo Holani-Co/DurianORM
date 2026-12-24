@@ -18,6 +18,8 @@
 #   * no reply may say we cannot read / open / check a file (drop_cant_read).
 
 import re
+import unicodedata
+from urllib.parse import unquote
 
 import document_extractor
 
@@ -41,6 +43,11 @@ def is_document(att: dict) -> bool:
         return True
     name = str(att.get("file_name") or att.get("data_url") or "").lower().split("?")[0]
     return name.endswith(_DOC_EXT)
+
+
+def photo_mime(data: bytes) -> str | None:
+    """The real type of these photo bytes, or None when OpenAI can't open it."""
+    return document_extractor.sniff_image_mime(data)
 
 
 def is_image(att: dict) -> bool:
@@ -77,13 +84,20 @@ def complaint_context(ca: dict) -> bool:
                 or ca.get("partnership_forwarded") == "complaint")
 
 
+# Words that say the photo is a payment proof or a letter / notice, not a product.
+_ABOUT_A_PAPER_RE = re.compile(
+    r"\b(paid|payment|g\s*pay|google\s*pay|phone\s*pe|paytm|upi|neft|rtgs|imps|"
+    r"legal|notice|advocate|lawyer|consumer\s+(?:court|forum)|complaint)\b", re.I)
+
+
 def to_read(messages: list, ca: dict) -> list:
     """[(message, attachment)] worth reading: every document; a photo only in a
     complaint or when their words are about a bill (a product photo stays with
     the photo check)."""
     new = new_customer_messages(messages)
     said = " ".join(str(m.get("content") or "") for m in new)
-    photos_too = complaint_context(ca) or document_extractor.text_looks_billish(said)
+    photos_too = complaint_context(ca) or document_extractor.text_looks_billish(said) \
+        or bool(_ABOUT_A_PAPER_RE.search(said))
     return [(m, a) for m in new for a in (m.get("attachments") or [])
             if a.get("data_url") and (is_document(a) or (photos_too and is_image(a)))]
 
@@ -153,6 +167,81 @@ def _epoch(m: dict) -> float:
         return 0
 
 
+# ── What the file is, and what it calls for (ISS-1003) ─────────────────────
+# The same outcome as email: a legal notice goes to the escalation team, a
+# complaint letter to customer support; proof of a payment needs no action.
+_LETTERS = {"legal_notice": "legal", "complaint_letter": "complaint"}
+
+
+def letter(docs: list) -> tuple[str, dict]:
+    """(hand-over category, the document) when they sent a legal notice or a
+    complaint letter — a legal notice wins — else ("", {})."""
+    for kind, category in _LETTERS.items():
+        for d in docs or []:
+            if d.get("document_type") == kind:
+                return category, d
+    return "", {}
+
+
+def letter_details(doc: dict) -> str:
+    """The letter in one line, for the email to the team."""
+    ticket = next((str(x.get("value")) for x in doc.get("other_details") or []
+                   if isinstance(x, dict) and "ticket" in str(x.get("label")).lower()), "")
+    bits = [doc.get("summary") or doc.get("issue_hint") or "",
+            f"invoice no {doc['invoice_number']}" if doc.get("invoice_number") else "",
+            f"order no {doc['order_id']}" if doc.get("order_id") else "",
+            f"earlier ticket {ticket}" if ticket else ""]
+    return " \u00b7 ".join(b for b in bits if b) or "See the attached file."
+
+
+def only_payment_proof(messages: list, docs: list) -> bool:
+    """Every file they just sent is proof of a payment that went through."""
+    files = [a for m in new_customer_messages(messages) for a in (m.get("attachments") or [])]
+    return bool(files) and len(docs or []) >= len(files) and all(
+        d.get("document_type") == "payment_screenshot"
+        and d.get("payment_status") not in ("failed", "pending") for d in docs)
+
+
+# Anything beyond "I have paid": a request, a problem, something they wait for.
+_PAYMENT_ASK_RE = re.compile(
+    r"\?|\b(when|where|what|why|how|not|no|fail\w*|pending|deduct\w*|twice|double|refund\w*|"
+    r"cancel\w*|confirm\w*|check|status|update|send|share|need|want|help|deliver\w*|"
+    r"dispatch\w*|receipt|invoice|bill|problem|issue|kab|kya|kaha\w*|nahi|nhi|chahiye)\b", re.I)
+
+
+def just_paid(messages: list) -> bool:
+    """At most a few words with the payment proof, and nothing asked."""
+    said = " ".join(str(m.get("content") or "") for m in new_customer_messages(messages))
+    return len(re.findall(r"[^\W\d_]+", said)) <= 12 and not _PAYMENT_ASK_RE.search(said)
+
+
+# "Please forward this statement to your finance manager, open it on a computer"
+# with a .zip / .img: a known way to get a virus into a company. The text hides
+# invisible characters between letters to get past filters.
+_PROGRAM_EXT = r"img|iso|exe|scr|bat|cmd|js|jse|vbs|msi|apk|lnk|hta|jar|ps1|dll"
+_ARCHIVE_EXT = r"zip|rar|7z|gz|tar|cab"
+_FILE_EXT_RE = re.compile(rf"\.(?:({_PROGRAM_EXT})|({_ARCHIVE_EXT}))(?=$|[;?&%]|-filename)", re.I)
+_SCAM_WORDS_RE = re.compile(
+    r"financ\w*\s*(?:manager|head|director|controller|team|department|in-?charge)|"
+    r"accounts?\s*(?:manager|head|department|team)|statement\s+of\s+account|\bsoa\b|"
+    r"remittance|reconcil\w*|open\s+it\s+on\s+a\s+computer|review\s+it\s+on\s+a\s+computer", re.I)
+
+
+def dangerous_file(messages: list) -> str:
+    """The name of a file nobody should open, or ""."""
+    new = new_customer_messages(messages)
+    said = "".join(c for c in " ".join(str(m.get("content") or "") for m in new)
+                   if unicodedata.category(c) != "Cf")
+    for m in new:
+        for a in m.get("attachments") or []:
+            name = unquote(str(a.get("file_name") or a.get("data_url") or "")).split("/")[-1]
+            found = _FILE_EXT_RE.search(name)
+            if found and (found.group(1) or _SCAM_WORDS_RE.search(
+                    f"{said} {re.sub(r'[_.-]+', ' ', name)}")):
+                return name.split(";")[0]
+    return ""
+
+
 def facts(doc: dict) -> str:
     """One line of what was read: 'invoice no X, dated Y, ₹Z, items'."""
     kind = (doc.get("document_type") or "document").replace("_", " ")
@@ -168,6 +257,10 @@ def facts(doc: dict) -> str:
         bits.append(f"from {doc['merchant']}")
     if doc.get("items"):
         bits.append(f"items: {str(doc['items'])[:200]}")
+    if doc.get("payment_status"):
+        bits.append(f"payment {doc['payment_status']}")
+    if doc.get("summary"):
+        bits.append(str(doc["summary"])[:400])
     if doc.get("customer_phone"):
         bits.append(f"customer's phone on it {doc['customer_phone']}")
     extra = [f"{d.get('label')}: {d.get('value')}" for d in (doc.get("other_details") or [])[:3]

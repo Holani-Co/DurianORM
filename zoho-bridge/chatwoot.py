@@ -702,13 +702,16 @@ async def send_email_with_attachment(conversation_id: int, content: str,
 async def send_email_with_attachments(conversation_id: int, content: str,
                                       to_emails: str,
                                       files: list[tuple[str, bytes, str]],
-                                      cc_emails: Optional[str] = None) -> dict:
+                                      cc_emails: Optional[str] = None,
+                                      bcc_emails: Optional[str] = None) -> dict:
     """send_email_with_attachment for several files — each (filename, bytes,
     content_type), all on the one email."""
     form: dict = {"content": content, "message_type": "outgoing",
                   "private": "false", "to_emails": to_emails}
     if cc_emails:
         form["cc_emails"] = cc_emails
+    if bcc_emails:
+        form["bcc_emails"] = bcc_emails
     async with httpx.AsyncClient(timeout=60) as client:
         r = await client.post(
             _conv_url(conversation_id, "/messages"),

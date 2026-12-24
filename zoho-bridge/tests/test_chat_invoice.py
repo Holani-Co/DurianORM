@@ -123,3 +123,59 @@ def test_no_ticket_or_a_question_goes_to_the_agent_with_what_was_read(monkeypatc
     old = {"zoho_tickets": [{"id": "1", "number": "9", "created_at": "2025-01-01T00:00:00+00:00"}]}
     (done, _), sent, _ = _run_step(monkeypatch, _CHAT, old, [doc])
     assert done is None and sent == []
+
+
+# ── ISS-1003: scam files, payment proof, letters ─────────────────────────────
+
+def _f(name, text=""):
+    return [_in(1, text, [{"id": 1, "file_type": "file",
+                           "data_url": f"https://orm.example.com/rails/x/{name}"}])]
+
+
+def test_dangerous_files():
+    for name, text in (("SOA_3.zip", ""), ("T.No.1_2.zip", "forward this invoice to your "
+                       "finance manager"), ("57-PR.img", ""), ("a.zip%3Bfilename*=", "Statement "
+                       "of Account, apni company ke Finance Head ko"), ("Reconciliation_Report.zip", ""),
+                       ("setup.exe", "sofa photos"),
+                       ("2026_1_9.zip-filename*=", "Please open it on a computer and review it")):
+        assert chat_invoice.dangerous_file(_f(name, text)), (name, text)
+    for name, text in (("floor-plan.zip", "drawings of my flat"), ("photos.zip", ""),
+                       ("invoice.pdf", "forward to your finance manager"), ("bill.jpg", "")):
+        assert chat_invoice.dangerous_file(_f(name, text)) == "", (name, text)
+
+
+def test_just_paid():
+    for t in ("", "Payment done", "Hey, I paid \u20b9800.00 to Durian Industries Limited using paytm."):
+        assert chat_invoice.just_paid(_f("p.pdf", t)), t
+    for t in ("payment done please confirm", "paid but not delivered", "amount deducted twice",
+              "paid, delivery kab hogi", "Is this ok?"):
+        assert not chat_invoice.just_paid(_f("p.pdf", t)), t
+
+
+def test_only_payment_proof():
+    paid = {"document_type": "payment_screenshot", "payment_status": "paid"}
+    msgs = _f("p.pdf")
+    assert chat_invoice.only_payment_proof(msgs, [paid])
+    assert chat_invoice.only_payment_proof(msgs, [{"document_type": "payment_screenshot"}])
+    assert not chat_invoice.only_payment_proof(msgs, [])
+    assert not chat_invoice.only_payment_proof(msgs, [{**paid, "payment_status": "failed"}])
+    assert not chat_invoice.only_payment_proof(msgs, [{"document_type": "invoice"}])
+    two = [_in(1, "", [_PDF]), _in(2, "", [_JPG])]           # and a photo that isn't one
+    assert not chat_invoice.only_payment_proof(two, [paid])
+
+
+def test_letter_wins_over_a_bill_and_photos_of_letters_are_read():
+    legal = {"document_type": "legal_notice", "summary": "S"}
+    assert chat_invoice.letter([{"document_type": "complaint_letter"}, legal])[0] == "legal"
+    assert chat_invoice.letter([{"document_type": "invoice"}]) == ("", {})
+    for t in ("legal notice from my advocate", "payment done", "gpay"):
+        assert chat_invoice.to_read([_in(1, t, [_JPG])], {}), t
+    assert not chat_invoice.to_read([_in(1, "price of this sofa", [_JPG])], {})
+
+
+def test_reader_schema_lists_every_field():
+    import document_extractor as de
+    schema = de.DOCUMENT_RESPONSE_SCHEMA["schema"]
+    assert set(schema["required"]) == set(schema["properties"])
+    assert {"legal_notice", "complaint_letter"} <= set(
+        schema["properties"]["document_type"]["enum"])
