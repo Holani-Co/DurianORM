@@ -555,6 +555,7 @@
     "SUBJECT": "Subject",
     "EXPAND": "Expand email",
     "OPEN_FULLSCREEN": "Open email in fullscreen",
+    "OPEN_IN_GMAIL": "Open the original in Gmail (needs access to this mailbox)",
     "CLOSE_FULLSCREEN": "Close fullscreen view"
   },
   "CONVERSATION_PARTICIPANTS": {

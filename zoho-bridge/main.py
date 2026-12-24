@@ -58,6 +58,7 @@ import zoho
 import zoho_crm
 import google_reviews as gr
 import forwarded_email
+import email_html
 import info_routing
 import deal_stage_sync
 import idle_followup
@@ -3998,6 +3999,29 @@ def _is_team_forward(m: dict, customer_email: str) -> bool:
     return (customer_email or "").strip().lower() not in {t.strip().lower() for t in to}
 
 
+def _trail_items(messages: list, customer_name: str, customer_email: str):
+    """Each email of the trail: (message, incoming, is the first customer email,
+    "who — when", text, attachment links). Shared by the text and HTML trails."""
+    first_incoming = True
+    for m in messages or []:
+        mtype = m.get("message_type")
+        if m.get("private") or mtype not in (0, 1, "incoming", "outgoing") \
+                or _is_team_forward(m, customer_email):
+            continue
+        incoming = mtype in (0, "incoming")
+        first = first_incoming and incoming
+        body = _email_body(m, full=first) if incoming else (m.get("content") or "").strip()
+        if incoming:
+            body = _place_inline_images(body, _inline_images(m), keep_rest=first)
+        first_incoming = first_incoming and not incoming
+        links = [a.get("data_url") for a in (m.get("attachments") or []) if a.get("data_url")]
+        if not body and not links:
+            continue
+        who = (customer_name or customer_email or "Customer") if incoming else "Team Durian"
+        when = datetime.fromtimestamp(int(m.get("created_at") or 0), _IST).strftime("%d %b %Y, %I:%M %p")
+        yield m, incoming, first, f"{who} — {when}", body, links
+
+
 def _email_thread(messages: list, customer_name: str, customer_email: str,
                   max_chars: int = 50000) -> str:
     """The whole email trail for a team forward, oldest first: every customer
@@ -4007,23 +4031,10 @@ def _email_thread(messages: list, customer_name: str, customer_email: str,
     email keeps its full text, quoted history included (it may carry an older
     thread); later ones show only what's new, since each reply already quotes
     the previous one. Private notes / activity rows never appear."""
-    blocks, first_incoming = [], True
-    for m in messages or []:
-        mtype = m.get("message_type")
-        if m.get("private") or mtype not in (0, 1, "incoming", "outgoing") \
-                or _is_team_forward(m, customer_email):
-            continue
-        incoming = mtype in (0, "incoming")
-        body = _email_body(m, full=first_incoming) if incoming else (m.get("content") or "").strip()
-        if incoming:
-            body = _place_inline_images(body, _inline_images(m), keep_rest=first_incoming)
-        first_incoming = first_incoming and not incoming
-        links = [a.get("data_url") for a in (m.get("attachments") or []) if a.get("data_url")]
-        if not body and not links:
-            continue
-        who = (customer_name or customer_email or "Customer") if incoming else "Team Durian"
-        when = datetime.fromtimestamp(int(m.get("created_at") or 0), _IST).strftime("%d %b %Y, %I:%M %p")
-        block = f"{who} — {when}:\n{body}"
+    blocks = []
+    for _m, _incoming, _first, heading, body, links in _trail_items(
+            messages, customer_name, customer_email):
+        block = f"{heading}:\n{body}"
         if links:
             block += "\nAttachments:\n" + "\n".join(links)
         blocks.append(block)
@@ -4031,6 +4042,26 @@ def _email_thread(messages: list, customer_name: str, customer_email: str,
     if len(thread) > max_chars:
         thread = thread[:max_chars] + "\n\n[…trail shortened — see the full conversation in ORM]"
     return thread
+
+
+def _forward_html(body: str, trail: str, messages: list, customer_name: str,
+                  customer_email: str) -> str:
+    """The forward `body` (which contains `trail`) with every email looking as
+    the customer sent it: tables, buttons, colours (ISS-988: a consumer-helpline
+    grievance reached escalation@ without its table and its button). "" when no
+    email in it has HTML, or on any problem — the text version is sent then."""
+    try:
+        blocks, found = [], False
+        for m, incoming, first, heading, text, links in _trail_items(
+                messages, customer_name, customer_email):
+            markup = (((msg_attrs(m).get("email") or {}).get("html_content")) or {}).get("full") or ""
+            shown = email_html.fragment(markup, new_only=not first, expected=text) if incoming else ""
+            found = found or bool(shown)
+            blocks.append(email_html.block(heading, shown or email_html.text(text), links))
+        return email_html.wrap(body, trail, "".join(blocks)) if found else ""
+    except Exception as e:  # noqa: BLE001 — never lose a forward over its looks
+        print(f"[forward] original format skipped ({type(e).__name__}: {e}) — sending text")
+        return ""
 
 
 async def _handle_complaint_details_reply(conv_id: int, data: dict,
@@ -4239,8 +4270,9 @@ async def _phase2_execute_actions(conv_id: int,
             # professional internal forward of the customer's message.
             # The complete email trail, not just the message that triggered the
             # forward — later customer emails and our replies included.
-            forward_trail = _email_thread(await chatwoot.get_conversation_messages(conv_id),
-                                          sender_name, sender_email) or original_content.strip()
+            trail_messages = await chatwoot.get_conversation_messages(conv_id)
+            forward_trail = _email_thread(trail_messages, sender_name, sender_email) \
+                or original_content.strip()
             if cat_key == "complaint":
                 fwd_lines = [f"Forwarding this complaint from {sender_name or sender_email} "
                              "for your review and necessary action.", ""]
@@ -4291,6 +4323,8 @@ async def _phase2_execute_actions(conv_id: int,
                         to_emails  = forward_to,
                         cc_emails  = ", ".join(cc_list)  if cc_list  else None,
                         bcc_emails = ", ".join(bcc_list) if bcc_list else None,
+                        email_html = _forward_html(forward_body, forward_trail, trail_messages,
+                                                   sender_name, sender_email) or None,
                     )
                     forwarded_ok = True
                     audit.append(f"📨 Forwarded to {forward_to}.")
@@ -4836,10 +4870,11 @@ def _info_trail_messages(messages: list) -> list:
     return keep
 
 
-async def _info_send(conv_id: int, body: str, to: list, cc: list, bcc: Optional[list] = None) -> None:
+async def _info_send(conv_id: int, body: str, to: list, cc: list, bcc: Optional[list] = None,
+                     email_html: str = "") -> None:
     await chatwoot.send_outgoing_message(
         conv_id, body, to_emails=", ".join(to), cc_emails=", ".join(cc) if cc else None,
-        bcc_emails=", ".join(bcc) if bcc else None)
+        bcc_emails=", ".join(bcc) if bcc else None, email_html=email_html or None)
 
 
 def _info_dest(to: list, cc: list, bcc: list) -> str:
@@ -4899,11 +4934,11 @@ async def _handle_info_inbox(data: dict) -> dict:
             lines.append(f"🧪 Trial run — would forward to {dest}. Nothing was sent.")
         else:
             try:
-                messages = await chatwoot.get_conversation_messages(conv_id)
-                trail = _email_thread(_info_trail_messages(messages), sender_name,
-                                      sender_email) or content.strip()
-                await _info_send(conv_id, info_routing.forward_body(
-                    sender_name, sender_email, subject, trail), to, cc, bcc)
+                messages = _info_trail_messages(await chatwoot.get_conversation_messages(conv_id))
+                trail = _email_thread(messages, sender_name, sender_email) or content.strip()
+                fwd = info_routing.forward_body(sender_name, sender_email, subject, trail)
+                await _info_send(conv_id, fwd, to, cc, bcc, email_html=_forward_html(
+                    fwd, trail, messages, sender_name, sender_email))
                 forwarded = True
                 lines.append(f"📨 Forwarded to {dest}.")
             except Exception as e:
@@ -5025,11 +5060,12 @@ async def _info_followup(conv_id: int, full: dict, state: dict, data: dict) -> d
     subject = (full.get("additional_attributes") or {}).get("mail_subject") or ""
     who = (data.get("sender") or {}).get("name") or contact_name
     try:
-        messages = await chatwoot.get_conversation_messages(conv_id)
-        trail = _email_thread(_info_trail_messages(messages), contact_name, contact_email) \
+        messages = _info_trail_messages(await chatwoot.get_conversation_messages(conv_id))
+        trail = _email_thread(messages, contact_name, contact_email) \
             or (data.get("content") or "").strip()
-        await _info_send(conv_id, info_routing.forward_body(
-            who, frm, subject, trail, followup=True), to, cc, bcc)
+        fwd = info_routing.forward_body(who, frm, subject, trail, followup=True)
+        await _info_send(conv_id, fwd, to, cc, bcc, email_html=_forward_html(
+            fwd, trail, messages, contact_name, contact_email))
     except Exception as e:
         print(f"[info] conv {conv_id}: follow-up forward failed: {e}")
         try:
@@ -9839,7 +9875,8 @@ async def chatwoot_forward_email(request: Request):
     try:
         await chatwoot.send_outgoing_message(
             int(conv_id), forward_body,
-            to_emails=to_emails, cc_emails=(cc_emails or None))
+            to_emails=to_emails, cc_emails=(cc_emails or None),
+            email_html=_forward_html(forward_body, trail, messages, name, email) or None)
     except Exception as e:
         raise HTTPException(502, f"forward send failed: {e}")
 
