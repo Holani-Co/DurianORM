@@ -389,9 +389,14 @@ COMPLAINT_REFORWARD_DAYS = int(os.environ.get("COMPLAINT_REFORWARD_DAYS", "7") o
 # store visit) while their Zoho deal is still Qualified — the store hasn't
 # contacted them — is NOT a complaint (ISS-958, conv 22518): no Desk ticket, no
 # customer-support email. The query is emailed to the deal owner's store team,
-# cc SHOWROOM_FOLLOWUP_CC, at most once a day per chat. Kill switch.
+# at most once a day per chat. Kill switch. SHOWROOM_FOLLOWUP_CC: optional extra
+# recipient, nobody by default (Durian, 23 Dec 2026 — ISS-1020: Sujitha removed).
 SHOWROOM_FOLLOWUP_ENABLED = _bool("SHOWROOM_FOLLOWUP_ENABLED", "true")
-SHOWROOM_FOLLOWUP_CC = os.environ.get("SHOWROOM_FOLLOWUP_CC", "sujitha.acharya@durian.in").strip()
+SHOWROOM_FOLLOWUP_CC = os.environ.get("SHOWROOM_FOLLOWUP_CC", "").strip()
+# Put on the customer's own chat when they are waiting for a call (ISS-1020), so
+# the ORM team can call them. A person removes it after the call; until then the
+# chat is never auto-resolved.
+FOLLOWUP_CALL_LABEL = "follow-up-call"
 # The email-channel inbox used to SEND the forward (a social inbox can't email).
 # Defaults to the review-escalation inbox (both are hello@durian.in).
 PARTNERSHIP_FORWARD_INBOX_ID = int(os.environ.get("PARTNERSHIP_FORWARD_INBOX_ID", "0") or 0) \
@@ -991,6 +996,10 @@ except Exception as _e:
 # matched as a prefix; override via env JSON array when a campaign uses another.
 WHATSAPP_CAMPAIGN_TRACKING_ENABLED = _bool("WHATSAPP_CAMPAIGN_TRACKING_ENABLED", "true")
 WHATSAPP_CAMPAIGN_LABEL = os.environ.get("WHATSAPP_CAMPAIGN_LABEL", "whatsapp-campaign")
+# On a WhatsApp chat the CUSTOMER started (their text is the first message), so
+# the team can tell real customer messages from the chats our CRM automations
+# and campaigns opened (those carry auto-* labels). Durian, 24 Dec 2026.
+CUSTOMER_MESSAGE_LABEL = "customer-message"
 try:
     _wcp = _json.loads(os.environ.get("WHATSAPP_CAMPAIGN_PREFILLS", "") or "[]")
     WHATSAPP_CAMPAIGN_PREFILLS = [str(s).strip().lower() for s in _wcp

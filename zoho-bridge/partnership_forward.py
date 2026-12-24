@@ -12,10 +12,12 @@ conversation → send). Dark-launched behind PARTNERSHIP_FORWARD_ENABLED.
 """
 import os
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote
 
 import chatwoot
 import classifier
 import config
+import document_extractor
 
 # The routing categories this flow handles — advertising/marketing/PR/media and
 # brand/influencer/sponsorship collaborations. Others still use plain handoff.
@@ -27,9 +29,14 @@ JOB_CATEGORY = "career_job_enquiry"
 # `complaint` category's forward_to (customer support) — before, it only landed
 # on an ORM team and nobody in support saw it (ISS-391, conv 11680).
 COMPLAINT_CATEGORY = "complaint"
+# A legal notice or legal threat in a chat goes to the same people as on email:
+# To escalation@, Cc customer support, Bcc per the rule (ISS-1003 — before, it
+# only landed on an ORM team).
+LEGAL_CATEGORY = "legal_complaint"
+_CASES = (COMPLAINT_CATEGORY, LEGAL_CATEGORY)
 # Marks an email thread ORM created to forward a chat to a team (internal).
 FORWARD_THREAD_ATTR = "orm_forward_thread"
-FORWARD_CATEGORIES = PARTNERSHIP_CATEGORIES + (JOB_CATEGORY, COMPLAINT_CATEGORY)
+FORWARD_CATEGORIES = PARTNERSHIP_CATEGORIES + (JOB_CATEGORY,) + _CASES
 
 
 def _lat(s) -> str:
@@ -96,6 +103,13 @@ _COMPLAINT_STEPS = (
     "Note the outcome in the ORM conversation (link above) so the team knows it "
     "has been handled.",
 )
+_LEGAL_STEPS = (
+    "Review the legal notice / complaint and the attached conversation today.",
+    "Decide the response with the concerned team and reply before the deadline "
+    "in the notice, if it gives one.",
+    "Note the outcome in the ORM conversation (link above) so the team knows it "
+    "has been handled.",
+)
 _JOB_STEPS = (
     "Review the candidate's details and the attached conversation.",
     "If the profile is suitable, contact the candidate within 3 working days.",
@@ -128,12 +142,14 @@ def _customer_text(messages: list) -> tuple[str, str]:
 
 
 def build_email(category: str, display: str, channel: str, account: str, name: str,
-                received: str, message: str, details: str, link: str) -> tuple[str, str]:
+                received: str, message: str, details: str, link: str,
+                files: int = 0) -> tuple[str, str]:
     """(subject, body) in the client-approved action-brief format of the Google
     review store forward: greeting, a bulleted details block, numbered action
     steps, sign-off. Empty fields are left out rather than shown blank."""
     is_job = category == JOB_CATEGORY
     is_complaint = category == COMPLAINT_CATEGORY
+    is_legal = category == LEGAL_CATEGORY
     channel_label = _CHANNEL_LABELS.get(channel, channel.title() if channel else "social media")
     who = name or "a customer"
     subject = f"Action Required: {display} from {channel_label} — {name or 'Durian customer'}"
@@ -143,6 +159,9 @@ def build_email(category: str, display: str, channel: str, account: str, name: s
              f"We have received the following complaint / service request on "
              f"{channel_label}. Please look into it and contact the customer."
              if is_complaint else
+             f"We have received the following legal notice / legal complaint on "
+             f"{channel_label}. Please treat it as urgent."
+             if is_legal else
              f"We have received the following {display.lower()} on {channel_label}. "
              "Please look into it and respond to the sender.")
     rows = [
@@ -154,8 +173,10 @@ def build_email(category: str, display: str, channel: str, account: str, name: s
         ("Message", f'"{message}"' if message else ""),
         ("Conversation in ORM", link),
         ("Full conversation", "attached as a PDF"),
+        ("Files from the customer", f"{files} attached" if files else ""),
     ]
-    steps = _JOB_STEPS if is_job else _COMPLAINT_STEPS if is_complaint else _PITCH_STEPS
+    steps = _JOB_STEPS if is_job else _COMPLAINT_STEPS if is_complaint \
+        else _LEGAL_STEPS if is_legal else _PITCH_STEPS
     body = "\n".join([
         "Dear HR Team," if is_job else "Dear Customer Support Team," if is_complaint
         else "Dear Team,", "",
@@ -211,15 +232,35 @@ def build_pdf(conv: dict, channel: str, category_display: str, messages: list) -
     return bytes(pdf.output())
 
 
+_MAX_FILE_BYTES = 10 * 1024 * 1024      # all the customer's files on one email
+
+
+async def _customer_files(attachments: list) -> list:
+    """The customer's own files as (name, bytes, type) for the email. One that
+    can't be downloaded, or no longer fits, is left out: it stays in ORM, which
+    the email links to."""
+    out, total = [], 0
+    for i, a in enumerate(attachments or [], 1):
+        data, mime = await document_extractor._download(a.get("data_url") or "")
+        if not data or total + len(data) > _MAX_FILE_BYTES:
+            continue
+        total += len(data)
+        name = unquote(str(a.get("file_name") or a.get("data_url") or "")).split("?")[0]
+        name = name.split("/")[-1].split(";")[0] or f"file-{i}"
+        out.append((name, data, mime or "application/octet-stream"))
+    return out
+
+
 async def run(conv_id: int, conv: dict, category: str, channel: str,
-              details: str = "") -> dict:
+              details: str = "", attachments: list | None = None) -> dict:
     """Do the forward. Idempotent per category (skips once
     `partnership_forwarded` holds it). `details` (a job seeker's role /
-    experience / city / number) heads the email. Returns {forwarded: True, team,
+    experience / city / number) heads the email; `attachments` are the
+    customer's own files to send along. Returns {forwarded: True, team,
     recipient, display} on success, else {forwarded: False, reason}."""
     enabled = (config.JOB_HR_FORWARD_ENABLED if category == JOB_CATEGORY
                else config.COMPLAINT_SUPPORT_FORWARD_ENABLED
-               if category == COMPLAINT_CATEGORY
+               if category in _CASES
                else config.PARTNERSHIP_FORWARD_ENABLED)
     if not enabled:
         return {"forwarded": False, "reason": "disabled"}
@@ -237,7 +278,7 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
     # once per job enquiry (an earlier pitch in the chat doesn't block it). A
     # complaint re-forwards once the last one is COMPLAINT_REFORWARD_DAYS old —
     # WhatsApp chats live for months and a later issue is a new complaint.
-    if category == COMPLAINT_CATEGORY:
+    if category in _CASES:
         if done == category and _recent(ca.get("partnership_forwarded_at"),
                                         config.COMPLAINT_REFORWARD_DAYS):
             return {"forwarded": False, "reason": "already_forwarded"}
@@ -250,10 +291,11 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
         return {"forwarded": False, "reason": "not_configured"}
     display = rule.get("display_name") or category
     cc = ", ".join(rule.get("cc") or [])
+    bcc = ", ".join(rule.get("bcc") or [])
     # LOCAL TEST: redirect to one inbox so a local run never emails a real team.
     override = os.environ.get("LOCAL_FORWARD_OVERRIDE", "").strip()
     if override:
-        forward_to, cc = override, ""
+        forward_to, cc, bcc = override, "", ""
 
     name = _sender_name(conv)
     link = _conv_link(conv_id)
@@ -273,11 +315,15 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
         except Exception:
             account = ""
     message, received = _customer_text(messages)
+    files = await _customer_files(attachments)
     subject, body = build_email(category, display, channel, account, name,
-                                received, message, details, link)
+                                received, message, details, link, files=len(files))
 
-    await _send(conv_id, category, f"pitchfwd_{conv_id}", forward_to, cc, display,
-                subject, body, pdf)
+    # Its own thread: an earlier complaint email from this chat sits with
+    # customer support, not with the escalation team.
+    prefix = "legalfwd" if category == LEGAL_CATEGORY else "pitchfwd"
+    await _send(conv_id, category, f"{prefix}_{conv_id}", forward_to, cc, display,
+                subject, body, pdf, bcc=bcc, files=files)
 
     # Assign the ORIGINAL social conversation to the category's Chatwoot team.
     assigned_team = None
@@ -301,7 +347,8 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
     except Exception as e:
         print(f"[partnership-forward] flag merge failed for conv {conv_id}: {e}")
     try:
-        cc_bit = f" (cc {cc})" if cc else ""
+        extra = [f"{k} {v}" for k, v in (("cc", cc), ("bcc", bcc)) if v]
+        cc_bit = f" ({', '.join(extra)})" if extra else ""
         await chatwoot.post_private_note(
             conv_id,
             f"📨 {display} forwarded to {assigned_team or 'the team'} at "
@@ -315,7 +362,8 @@ async def run(conv_id: int, conv: dict, category: str, channel: str,
 
 
 async def _send(conv_id: int, category: str, source_id: str, forward_to: str, cc: str,
-                contact_name: str, subject: str, body: str, pdf: bytes) -> None:
+                contact_name: str, subject: str, body: str, pdf: bytes,
+                bcc: str = "", files: list | None = None) -> None:
     """Email the forward through the email inbox (a social inbox can't email) —
     same pattern as the low-star review escalation. The thread's contact is the
     team it goes to (customersupport@, hrcoordinator@ …), so a reply in the
@@ -331,9 +379,15 @@ async def _send(conv_id: int, category: str, source_id: str, forward_to: str, cc
         inbox_id=config.PARTNERSHIP_FORWARD_INBOX_ID, contact_id=contact_id,
         additional_attributes={"mail_subject": subject},
         custom_attributes={FORWARD_THREAD_ATTR: category})
+    name = f"durian-conversation-{conv_id}.pdf"
+    if bcc or files:
+        await chatwoot.send_email_with_attachments(
+            fwd_conv, body, to_emails=forward_to,
+            files=[(name, pdf, "application/pdf"), *(files or [])],
+            cc_emails=cc or None, bcc_emails=bcc or None)
+        return
     await chatwoot.send_email_with_attachment(
-        fwd_conv, body, to_emails=forward_to,
-        filename=f"durian-conversation-{conv_id}.pdf", data=pdf,
+        fwd_conv, body, to_emails=forward_to, filename=name, data=pdf,
         ctype="application/pdf", cc_emails=cc or None)
 
 
@@ -342,7 +396,7 @@ SHOWROOM_FOLLOWUP = "showroom_followup"
 _FOLLOWUP_ATTR = "showroom_followup_forwarded_at"
 _FOLLOWUP_DISPLAY = "Showroom follow-up request"
 _FOLLOWUP_STEPS = (
-    "Call the customer today on the number above and give them the update they "
+    "Call the customer today{number} and give them the update they "
     "asked for (product, stock, price or store visit).",
     "Update the Zoho deal with the outcome.",
     "Note the outcome in the ORM conversation (link above) so the team knows it "
@@ -352,14 +406,16 @@ _FOLLOWUP_STEPS = (
 
 def build_followup_email(display_store: str, channel: str, account: str, name: str,
                          received: str, message: str, details: str, deals: str,
-                         link: str) -> tuple[str, str]:
+                         link: str, phone: str = "") -> tuple[str, str]:
     """(subject, body) — the same action-brief shape as the other forwards."""
+    number = " on the number above" if phone else ""
     channel_label = _CHANNEL_LABELS.get(channel, channel.title() if channel else "social media")
     subject = (f"Action Required: {_FOLLOWUP_DISPLAY} from {channel_label} — "
                f"{name or 'Durian customer'}")
     rows = [
         ("Channel", f"{channel_label} — {account}" if account else channel_label),
         ("From", name or "a customer"),
+        ("Phone", phone),
         ("Date", received),
         ("Showroom", display_store),
         ("CRM deal", deals),
@@ -376,7 +432,7 @@ def build_followup_email(display_store: str, channel: str, account: str, name: s
         "Enquiry Details:",
         *[f"• {k}: {v}" for k, v in rows if v], "",
         "Action required:",
-        *[f"{i}. {step}" for i, step in enumerate(_FOLLOWUP_STEPS, 1)], "",
+        *[f"{i}. {step.format(number=number)}" for i, step in enumerate(_FOLLOWUP_STEPS, 1)], "",
         "Regards,", "Customer Support Team",
     ])
     return subject, body
@@ -385,7 +441,7 @@ def build_followup_email(display_store: str, channel: str, account: str, name: s
 async def forward_followup(conv_id: int, conv: dict, channel: str, deals: list,
                            details: str = "") -> dict:
     """Email the customer's follow-up request to the store team(s) owning their
-    Qualified deal(s), cc SHOWROOM_FOLLOWUP_CC. `deals`: [{deal_id, deal_no,
+    Qualified deal(s) (cc SHOWROOM_FOLLOWUP_CC when set). `deals`: [{deal_id, deal_no,
     store, owner_email}]. At most once a day per chat — a repeat in the same day
     is already with the store. Returns {forwarded, recipient, already?} or
     {forwarded: False, reason}."""
@@ -419,7 +475,9 @@ async def forward_followup(conv_id: int, conv: dict, channel: str, deals: list,
     subject, body = build_followup_email(
         ", ".join(dict.fromkeys(d["store"] for d in deals if d.get("store"))),
         channel, account, _sender_name(conv), received, message, details,
-        ", ".join(d.get("deal_no") or d["deal_id"] for d in deals), _conv_link(conv_id))
+        ", ".join(d.get("deal_no") or d["deal_id"] for d in deals), _conv_link(conv_id),
+        str(ca.get("retail_customer_phone")
+            or ((conv.get("meta") or {}).get("sender") or {}).get("phone_number") or ""))
     pdf = build_pdf(conv, channel, _FOLLOWUP_DISPLAY, messages)
     await _send(conv_id, SHOWROOM_FOLLOWUP, f"followupfwd_{conv_id}", forward_to, cc,
                 "Showroom team", subject, body, pdf)

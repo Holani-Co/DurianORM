@@ -71,7 +71,7 @@ DOCUMENT_RESPONSE_SCHEMA = {
             "is_financial_document", "document_type", "order_id",
             "invoice_number", "transaction_id", "amount", "currency",
             "document_date", "merchant", "customer_phone", "items",
-            "issue_hint", "other_details",
+            "issue_hint", "payment_status", "summary", "other_details",
         ],
         "properties": {
             "is_financial_document": {"type": "boolean"},
@@ -80,7 +80,7 @@ DOCUMENT_RESPONSE_SCHEMA = {
                 "enum": [
                     "invoice", "receipt", "payment_screenshot",
                     "order_screenshot", "shipping_label", "bank_statement",
-                    "refund_proof", "other",
+                    "refund_proof", "legal_notice", "complaint_letter", "other",
                 ],
             },
             "order_id":        {"type": "string"},
@@ -93,6 +93,8 @@ DOCUMENT_RESPONSE_SCHEMA = {
             "customer_phone":  {"type": "string"},
             "items":           {"type": "string"},
             "issue_hint":      {"type": "string"},
+            "payment_status":  {"type": "string", "enum": ["", "paid", "failed", "pending"]},
+            "summary":         {"type": "string"},
             "other_details": {
                 "type": "array",
                 "items": {
@@ -118,8 +120,21 @@ Rules:
 - Only report values VISIBLY PRESENT in the input. Never guess or invent.
   Use "" for any field not present.
 - is_financial_document: true only if the input actually contains billing /
-  order / payment information. A meme, selfie, product photo or casual
-  message is false (set every other field to "" / empty).
+  order / payment information, OR is a legal notice or a complaint letter. A
+  meme, selfie, product photo or casual message is false (set every other
+  field to "" / empty).
+- document_type: judge by what the document IS, not by the numbers it quotes.
+  legal_notice = a notice from a lawyer, court, consumer forum / commission or
+  consumer helpline, even when it lists an invoice or order number.
+  complaint_letter = a letter or form complaining about a product, delivery or
+  service. payment_screenshot = proof of a payment (UPI, Google Pay, PhonePe,
+  Paytm, card slip, bank transfer), not a bill for goods.
+- payment_status: for a payment only. "paid" when it says successful,
+  completed, paid, processed or accepted; "failed" when failed, declined or
+  reversed; "pending" when pending or processing; else "".
+- summary: for a legal notice or a complaint letter, one or two plain English
+  sentences: who is complaining, about which product, and what they want by
+  when. "" for anything else.
 - amount: the main total as written (you may keep separators); currency:
   the currency symbol or code as written (₹, Rs, INR, $, USD...).
 - document_date: as written; prefer ISO YYYY-MM-DD when unambiguous. Never

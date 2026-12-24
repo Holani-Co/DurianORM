@@ -137,6 +137,30 @@ def _campaign_prefill_city(text: str) -> str:
     return m.group(1).strip().title() if m else ""
 
 
+# Chats already checked since the bridge started (labelled or not).
+_CUSTOMER_START_CHECKED: set = set()
+
+
+async def _maybe_label_customer_message(conv_id: int) -> None:
+    """Label a WhatsApp chat whose first message is the customer's own. A chat
+    one of our automations or campaigns opened is left alone, also when the
+    customer replies in it. Looked up once per chat. Best-effort."""
+    if conv_id in _CUSTOMER_START_CHECKED:
+        return
+    _CUSTOMER_START_CHECKED.add(conv_id)       # before the first await: a burst labels once
+    try:
+        messages = await chatwoot.get_conversation_messages(conv_id)
+        if not messages:                       # could not be read: look again next time
+            _CUSTOMER_START_CHECKED.discard(conv_id)
+            return
+        if messages[0].get("message_type") in (0, "incoming"):
+            await chatwoot.ensure_label(config.CUSTOMER_MESSAGE_LABEL, color="#16a34a")
+            await chatwoot.add_label(conv_id, config.CUSTOMER_MESSAGE_LABEL)
+    except Exception as e:  # noqa: BLE001
+        _CUSTOMER_START_CHECKED.discard(conv_id)
+        print(f"[whatsapp] conv {conv_id}: customer-message label failed: {e}")
+
+
 async def _maybe_tag_whatsapp_campaign(conv: dict, conv_id: int, text: str,
                                        content_attributes=None) -> bool:
     """Tag a WhatsApp conversation whose opening message is a Meta click-to-
@@ -5103,6 +5127,7 @@ async def handle_message_created(data: dict) -> dict:
     # matter which flow then handles the message. Best-effort, idempotent.
     if (social_channel == "whatsapp" and conv_id
             and data.get("message_type") in (0, "incoming")):
+        await _maybe_label_customer_message(conv_id)
         campaign_deal = None
         if await _maybe_tag_whatsapp_campaign(conv, conv_id, data.get("content") or "",
                                               data.get("content_attributes")):

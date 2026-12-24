@@ -1170,7 +1170,7 @@ def test_vision_verdict_cached_one_call(monkeypatch):
     async def fake_fetch(url):
         return {"inline": url}
 
-    async def fake_gen(model, parts, timeout=60):
+    async def fake_gen(model, parts, timeout=60, attempts=4):
         calls.append(parts)
         return {}
     monkeypatch.setattr(sa, "_fetch_image_part", fake_fetch)
@@ -2460,6 +2460,39 @@ def test_partnership_run_marketing_cc_and_team(monkeypatch):
     assert fake.teams == [3]
 
 
+def test_legal_forward_uses_the_email_rule_with_bcc_and_files(monkeypatch):
+    import asyncio
+    pf, fake = _pf_setup(monkeypatch)
+    rules = {"categories": {**_PF_RULES["categories"], "legal_complaint": {
+        "display_name": "Legal Complaint", "forward_to": "escalation@example.com",
+        "cc": ["support@example.com"], "bcc": ["head@example.com"]}}}
+    monkeypatch.setattr(pf.classifier, "get_routing_rules", lambda force=False: rules)
+    got = {}
+
+    async def send(conv_id, content, to_emails, files, cc_emails=None, bcc_emails=None):
+        got.update(to=to_emails, cc=cc_emails, bcc=bcc_emails, body=content,
+                   names=[f[0] for f in files])
+
+    async def download(url):
+        return b"%PDF-1.4", "application/pdf"
+    monkeypatch.setattr(fake, "send_email_with_attachments", send, raising=False)
+    monkeypatch.setattr(pf.document_extractor, "_download", download)
+    # an earlier complaint from this chat doesn't hold the legal notice back
+    conv = {"custom_attributes": {"partnership_forwarded": "complaint",
+                                  "partnership_forwarded_at": pf._now_iso()},
+            "meta": {"sender": {"name": "Ravi Kumar"}}}
+    res = asyncio.run(pf.run(5, conv, pf.LEGAL_CATEGORY, "whatsapp", details="repair in 15 days",
+                             attachments=[{"data_url": "https://x.example/r/Legal%20Notice.pdf"}]))
+    assert res["forwarded"] and (got["to"], got["cc"], got["bcc"]) == (
+        "escalation@example.com", "support@example.com", "head@example.com")
+    assert got["names"] == ["durian-conversation-5.pdf", "Legal Notice.pdf"]
+    assert "treat it as urgent" in got["body"] and "1 attached" in got["body"]
+    assert fake.convs[0][1] == "legalfwd_5" and "bcc head@example.com" in fake.notes[0]
+    conv["custom_attributes"]["partnership_forwarded"] = pf.LEGAL_CATEGORY
+    assert asyncio.run(pf.run(5, conv, pf.LEGAL_CATEGORY, "whatsapp"))["reason"] == \
+        "already_forwarded"
+
+
 def test_partnership_run_idempotent_disabled_and_bad_category(monkeypatch):
     import asyncio
     pf, fake = _pf_setup(monkeypatch)
@@ -2477,7 +2510,7 @@ def test_partnership_run_idempotent_disabled_and_bad_category(monkeypatch):
     assert not fake.emails
     monkeypatch.delattr(fake, "get_conversation")
     # not a partnership category
-    assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "legal_complaint",
+    assert asyncio.run(pf.run(1, {"custom_attributes": {}}, "product_enquiry",
                               "instagram"))["reason"] == "category_not_forwardable"
     # disabled flag
     pf2, fake2 = _pf_setup(monkeypatch, enabled=False)
@@ -3144,7 +3177,7 @@ def test_turn_whatsapp_repair_request_emails_customer_support(monkeypatch):
     # ISS-391 / conv 11680: "Door not closing properly… please arrange repair"
     sent = []
 
-    async def fake_run(conv_id, conv, category, channel, details=""):
+    async def fake_run(conv_id, conv, category, channel, details="", attachments=None):
         sent.append((category, channel, details))
         return {"forwarded": True, "recipient": "customersupport@durian.in"}
     monkeypatch.setattr(sa.partnership_forward, "run", fake_run)
@@ -3303,6 +3336,178 @@ def test_care_number_sent_even_when_handoff_pending(monkeypatch):
         surface="", latest="Please provide customer care number", channel="whatsapp",
         inbox_name="Whatsapp Furniture", teams=_TEAMS, conv_extra=pending)
     assert [m["content"] for m in cw.public] == [sa.care_line()]
+
+
+def _file_turn(monkeypatch, doc, *, text="", extra=None, name="notice.pdf", fwd=None):
+    """The customer sends one file that the reader understood as `doc`."""
+    sent, notes_status = [], []
+
+    async def run(conv_id, conv, category, channel, details="", attachments=None):
+        sent.append((category, details, len(attachments or [])))
+        return fwd or {"forwarded": True, "recipient": "team@example.com"}
+
+    async def read(conv_id, mid, content, atts):
+        return [doc] if doc else []
+
+    async def toggle(self, conv_id, status):
+        notes_status.append(status)
+    monkeypatch.setattr(sa.partnership_forward, "run", run)
+    monkeypatch.setattr(sa, "document_reader_hook", read)
+    monkeypatch.setattr(_TurnChatwoot, "toggle_status", toggle, raising=False)
+    original = _TurnChatwoot.__init__
+
+    def init(self, messages, **kw):
+        messages[0]["attachments"] = [
+            {"id": 1, "file_type": "file", "data_url": f"https://orm.example.com/rails/x/{name}"}]
+        original(self, messages, **kw)
+    monkeypatch.setattr(_TurnChatwoot, "__init__", init)
+    res, cw = _scripted_turn(monkeypatch, [_send_call("How can we help?")], surface="",
+                             latest=text, channel="whatsapp", inbox_name="Whatsapp Furniture",
+                             teams=_TEAMS, conv_extra=extra)
+    return res, cw, sent, notes_status
+
+
+_NOTICE = {"document_type": "legal_notice", "invoice_number": "INV-1001",
+           "summary": "A lawyer demands a free sofa repair within 15 days.",
+           "other_details": [{"label": "Ticket No", "value": "12345"}]}
+
+
+def test_legal_notice_file_goes_to_the_escalation_team(monkeypatch):
+    # ISS-1003, chat 12957: answered "Thank you for sharing the purchase details"
+    res, cw, sent, _ = _file_turn(monkeypatch, _NOTICE)
+    category, details, files = sent[0]
+    assert category == "legal_complaint" and files == 1
+    assert "free sofa repair" in details and "INV-1001" in details and "12345" in details
+    assert cw.llm_calls == []                                  # decided in code
+    assert [m["content"] for m in cw.public] == [sa._DM_HANDOFF_LINES["legal"][1]]
+    assert "legal-complaint" in cw.labels and "agent-needed" not in cw.labels
+
+
+def test_legal_notice_is_forwarded_and_answered_inside_an_open_complaint(monkeypatch):
+    pending = {"labels": ["complaint"], "custom_attributes": {
+        sa._HANDOFF_SENT_ATTR: "x", sa._HANDOFF_ROUTED_ATTR: True,
+        "partnership_forwarded": "complaint",
+        "zoho_tickets": [{"id": "9", "number": "12345", "created_at": "bad"}]}}
+    added = []
+
+    async def add(ticket, conv_id, docs, files):
+        added.append(ticket["number"])
+        return True
+    monkeypatch.setattr(sa, "complaint_files_hook", add)
+    res, cw, sent, _ = _file_turn(monkeypatch, _NOTICE, extra=pending)
+    assert added == ["12345"] and sent[0][0] == "legal_complaint"
+    assert len(cw.public) == 1
+
+
+def test_complaint_letter_file_becomes_a_complaint(monkeypatch):
+    doc = {"document_type": "complaint_letter", "summary": "The recliner motor stopped working."}
+    res, cw, sent, _ = _file_turn(monkeypatch, doc)
+    assert sent[0][0] == "complaint" and "recliner motor" in sent[0][1] and cw.llm_calls == []
+
+
+def test_payment_proof_gets_no_reply_and_is_resolved(monkeypatch):
+    paid = {"document_type": "payment_screenshot", "payment_status": "paid", "amount": "800"}
+    for text in ("", "Hey, I paid 800.00 to Durian using paytm.", "Payment done"):
+        res, cw, sent, status = _file_turn(monkeypatch, paid, text=text, name="pay.pdf")
+        assert res == {"handled": "payment_proof_silent"}, text
+        assert cw.public == [] and sent == [] and status == ["resolved"]
+        assert "payment confirmation" in cw.private[-1]["content"]
+    # a request, a failed payment or a real bill still reaches the agent
+    for doc, text in ((paid, "Payment done, when will you deliver?"),
+                      ({**paid, "payment_status": "failed"}, ""),
+                      ({"document_type": "invoice", "invoice_number": "INV-1001"}, "")):
+        res, cw, sent, status = _file_turn(monkeypatch, doc, text=text, name="pay.pdf")
+        assert cw.public and status == [], (doc, text)
+
+
+def test_text_only_payment_message_is_left_alone(monkeypatch):
+    u = {"kind": "payment_info", "language": "english", "meaning": "They paid 800 rupees."}
+
+    async def toggle(self, conv_id, status):
+        self.status = status
+    monkeypatch.setattr(_TurnChatwoot, "toggle_status", toggle, raising=False)
+    res, cw = _scripted_turn(monkeypatch, [_send_call("Thanks!")], surface="",
+                             latest="I have transferred the amount today", channel="whatsapp",
+                             inbox_name="Whatsapp Furniture", understood=dict(u))
+    assert res["kind"] == "payment_info" and cw.public == [] and cw.status == "resolved"
+    # inside an open complaint it is part of the complaint
+    res, cw = _scripted_turn(monkeypatch, [_send_call("Thanks!")], surface="",
+                             latest="I have transferred the amount today", channel="whatsapp",
+                             inbox_name="Whatsapp Furniture", understood=dict(u),
+                             conv_extra={"custom_attributes": {"after_sales": {"category": "x"}}})
+    assert cw.public
+    assert "payment_info" in sa._UNDERSTAND_KINDS and "- payment_info:" in sa._UNDERSTAND_PROMPT
+
+
+def test_scam_file_is_never_answered(monkeypatch):
+    res, cw, sent, status = _file_turn(
+        monkeypatch, None, name="SOA_3.zip",
+        text="Please forward this to your fina\u200cnce manager. Open it on a comput\u2060er.")
+    assert res == {"handled": "dangerous_file_silent"} and status == ["resolved"]
+    assert cw.public == [] and "Do not open" in cw.private[-1]["content"]
+
+
+def test_photo_check_uses_the_second_model_when_gemini_is_down(monkeypatch):
+    import asyncio
+    import base64
+    from types import SimpleNamespace as NS
+    asked = []
+
+    async def fetch(url):
+        return {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(
+            b"\xff\xd8\xff photo" if url == "u-ok" else b"heic").decode()}}
+
+    async def down(*a, **k):
+        raise RuntimeError("429")
+
+    async def create(**kw):
+        asked.append(kw["model"])
+        return NS(choices=[NS(message=NS(content='{"is_product": true}'))])
+    monkeypatch.setattr(sa, "_fetch_image_part", fetch)
+    monkeypatch.setattr(sa, "_gemini_generate", down)
+    monkeypatch.setattr(sa.chat_invoice.document_extractor, "client",
+                        NS(chat=NS(completions=NS(create=create))))
+    sa._VISION_CACHE.clear()
+    assert asyncio.run(sa._vision_verdict("u-ok")) == {"is_product": True}
+    assert asked == [sa.config.DOC_EXTRACTION_IMAGE_MODEL]
+    assert asyncio.run(sa._vision_verdict("u-heic")) is None and len(asked) == 1
+    sa._VISION_CACHE.clear()
+
+
+def _followup_turn(monkeypatch, forward):
+    """"When will they call?" on a Qualified deal while an earlier complaint
+    hand-over is still open (ISS-1020)."""
+    async def fields(did, names):
+        return {"Stage": "Qualified Deal", "Owner": {"email": "pune.store@example.com"}}
+
+    async def fwd(*a, **k):
+        return forward
+
+    async def noop(*a, **k):
+        return None
+    monkeypatch.setattr(sa.zoho_crm, "get_deal_fields", fields)
+    monkeypatch.setattr(sa.zoho_crm, "create_note", noop)
+    monkeypatch.setattr(sa.partnership_forward, "forward_followup", fwd)
+    monkeypatch.setattr(_TurnChatwoot, "ensure_label", noop, raising=False)
+    pending = {"labels": ["complaint"], "custom_attributes": {
+        sa._HANDOFF_SENT_ATTR: "x", sa._HANDOFF_ROUTED_ATTR: True,
+        "crm_deals": {"furniture": "555"}, "crm_deal_id": "555"}}
+    return _scripted_turn(
+        monkeypatch, [_esc_call("other", details="waiting for a call")],
+        surface="", latest="When will they call?", channel="whatsapp",
+        inbox_name="Whatsapp Furniture", teams=_TEAMS, conv_extra=pending)
+
+
+def test_followup_ask_is_answered_even_when_an_old_handoff_is_pending(monkeypatch):
+    res, cw = _followup_turn(monkeypatch, {"forwarded": True, "cc": "",
+                                           "recipient": "pune.store@example.com"})
+    assert [m["content"] for m in cw.public] == [sa._FOLLOWUP_LINE]
+    assert "follow-up-call" in cw.labels and "agent-needed" not in cw.labels
+
+
+def test_followup_ask_repeated_the_same_day_is_not_answered_again(monkeypatch):
+    res, cw = _followup_turn(monkeypatch, {"forwarded": True, "already": True, "recipient": ""})
+    assert cw.public == [] and "follow-up-call" in cw.labels
 
 
 def test_care_number_added_to_a_reply_that_left_it_out(monkeypatch):
@@ -4776,6 +4981,9 @@ def test_idle_followup_then_resolve_timeline(monkeypatch):
     human = {"custom_attributes": {}, "meta": {"assignee": {"name": "Neha Singh"}}}
     assert idle.decide(human, msgs, t_in + 20 * H) == ""
     assert idle.decide({"custom_attributes": {}, "meta": {}, "labels": ["agent-needed"]},
+                       msgs, t_in + 5 * 24 * H) == ""
+    # ISS-1020: waiting for a call from our team — never nudged or resolved
+    assert idle.decide({"custom_attributes": {}, "meta": {}, "labels": ["follow-up-call"]},
                        msgs, t_in + 5 * 24 * H) == ""
     assert idle.decide({"custom_attributes": {"agent_mode_standdown": True}, "meta": {}},
                        msgs, t_in + 20 * H) == ""

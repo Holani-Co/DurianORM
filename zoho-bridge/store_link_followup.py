@@ -164,7 +164,7 @@ def still_due(conv: dict, messages: list, for_msg_id: str) -> str:
     assignee = (conv.get("meta") or {}).get("assignee") or {}
     if ca.get("agent_mode_standdown") or (assignee and not sa.is_bot_agent(assignee)):
         return "a person owns the chat"
-    if any(str(lbl).startswith("agent-needed") for lbl in conv.get("labels") or []):
+    if sa.waiting_on_a_person(conv):
         return "waiting on a team"
     public = [m for m in messages or [] if not m.get("private")
               and m.get("message_type") in (0, 1, 3, "incoming", "outgoing", "template")]
