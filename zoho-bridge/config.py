@@ -996,6 +996,10 @@ except Exception as _e:
 # matched as a prefix; override via env JSON array when a campaign uses another.
 WHATSAPP_CAMPAIGN_TRACKING_ENABLED = _bool("WHATSAPP_CAMPAIGN_TRACKING_ENABLED", "true")
 WHATSAPP_CAMPAIGN_LABEL = os.environ.get("WHATSAPP_CAMPAIGN_LABEL", "whatsapp-campaign")
+# On a WhatsApp chat the CUSTOMER started (their text is the first message), so
+# the team can tell real customer messages from the chats our CRM automations
+# and campaigns opened (those carry auto-* labels). Durian, 24 Dec 2026.
+CUSTOMER_MESSAGE_LABEL = "customer-message"
 try:
     _wcp = _json.loads(os.environ.get("WHATSAPP_CAMPAIGN_PREFILLS", "") or "[]")
     WHATSAPP_CAMPAIGN_PREFILLS = [str(s).strip().lower() for s in _wcp
