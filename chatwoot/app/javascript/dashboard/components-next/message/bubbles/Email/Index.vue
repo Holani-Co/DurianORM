@@ -6,6 +6,10 @@ import { allowedCssProperties } from 'lettersanitizer';
 
 import Icon from 'next/icon/Icon.vue';
 import { EmailQuoteExtractor } from 'dashboard/helper/emailQuoteExtractor.js';
+import {
+  gmailMessageUrl,
+  prepareEmailHtml,
+} from 'dashboard/helper/emailDisplayHelper.js';
 import FormattedContent from 'next/message/bubbles/Text/FormattedContent.vue';
 import BaseBubble from 'next/message/bubbles/Base.vue';
 import AttachmentChips from 'next/message/chips/AttachmentChips.vue';
@@ -15,10 +19,18 @@ import TranslationToggle from 'dashboard/components-next/message/TranslationTogg
 
 import { useMessageContext } from '../../provider.js';
 import { MESSAGE_TYPES } from 'next/message/constants.js';
+import { useInbox } from 'dashboard/composables/useInbox';
 import { useTranslations } from 'dashboard/composables/useTranslations';
 
-const { content, contentAttributes, attachments, messageType, sender } =
-  useMessageContext();
+const {
+  content,
+  contentAttributes,
+  attachments,
+  messageType,
+  sender,
+  inboxId,
+} = useMessageContext();
+const { inbox } = useInbox(inboxId.value);
 
 const isExpandable = ref(false);
 const isExpanded = ref(false);
@@ -80,7 +92,7 @@ const fullHTML = computed(() => {
     return translationContent.value;
   }
   // Otherwise show original HTML
-  return originalEmailHtml.value;
+  return prepareEmailHtml(originalEmailHtml.value);
 });
 
 const unquotedHTML = computed(() =>
@@ -106,6 +118,11 @@ const handleSeeOriginal = () => {
 // Mirror EmailMeta's address resolution here so the fullscreen modal can be
 // fed the same fields without duplicating it through props from the parent.
 const emailMeta = computed(() => contentAttributes?.value?.email || {});
+const gmailUrl = computed(() =>
+  isIncoming.value
+    ? gmailMessageUrl(inbox.value, emailMeta.value.messageId)
+    : ''
+);
 const subjectForModal = computed(() => emailMeta.value.subject || '');
 const fromEmailForModal = computed(() => (emailMeta.value.from || [])[0] || '');
 const fromNameForModal = computed(() => {
@@ -151,6 +168,17 @@ const bccEmailsForModal = computed(
     >
       <Icon icon="i-lucide-maximize-2" class="text-base" />
     </button>
+    <a
+      v-if="gmailUrl"
+      :href="gmailUrl"
+      target="_blank"
+      rel="noopener noreferrer"
+      class="absolute top-2 right-10 z-10 p-1.5 rounded-md text-n-slate-11 hover:text-n-slate-12 hover:bg-n-alpha-2 transition-colors"
+      :aria-label="$t('EMAIL_HEADER.OPEN_IN_GMAIL')"
+      :title="$t('EMAIL_HEADER.OPEN_IN_GMAIL')"
+    >
+      <Icon icon="i-lucide-mail-open" class="text-base" />
+    </a>
     <EmailMeta
       class="p-3"
       :class="{
@@ -330,6 +358,26 @@ const bccEmailsForModal = computed(
   img {
     max-width: 100%;
     height: auto;
+  }
+
+  // Tables the sender drew with lines (border="1") keep them: the typography
+  // styles remove every cell border, which ran a grievance form together.
+  table[border]:not([border='0']) > * > tr > :is(td, th) {
+    border: 1px solid #6b7280;
+    padding: 7px;
+  }
+
+  table {
+    font-size: inherit;
+  }
+
+  th:not([align]),
+  :is(td, th)[align='center'] {
+    text-align: center;
+  }
+
+  :is(td, th)[align='right'] {
+    text-align: right;
   }
 
   // Force minimum contrast on body text. Senders routinely author

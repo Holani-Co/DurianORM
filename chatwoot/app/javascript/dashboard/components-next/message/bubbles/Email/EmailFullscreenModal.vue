@@ -14,6 +14,7 @@ import { Letter } from 'vue-letter';
 import { allowedCssProperties } from 'lettersanitizer';
 
 import Icon from 'next/icon/Icon.vue';
+import EmailAddresses from './EmailAddresses.vue';
 import TeleportWithDirection from 'dashboard/components-next/TeleportWithDirection.vue';
 
 const props = defineProps({
@@ -82,29 +83,29 @@ watch(() => props.show, value => applyBodyLock(value), { immediate: true });
                 <div v-if="fromEmail" class="text-n-slate-12">
                   <template v-if="fromName">
                     <span class="font-medium">{{ fromName }}</span>
-                    &lt;{{ fromEmail }}&gt;
+                    &lt;<EmailAddresses :addresses="[fromEmail]" />&gt;
                   </template>
                   <template v-else>
-                    {{ fromEmail }}
+                    <EmailAddresses :addresses="[fromEmail]" />
                   </template>
                 </div>
                 <div v-if="toEmails.length">
                   <span class="text-n-slate-10">
                     {{ $t('EMAIL_HEADER.TO') }}:
                   </span>
-                  {{ toEmails.join(', ') }}
+                  <EmailAddresses :addresses="toEmails" />
                 </div>
                 <div v-if="ccEmails.length">
                   <span class="text-n-slate-10">
                     {{ $t('EMAIL_HEADER.CC') }}:
                   </span>
-                  {{ ccEmails.join(', ') }}
+                  <EmailAddresses :addresses="ccEmails" />
                 </div>
                 <div v-if="bccEmails.length">
                   <span class="text-n-slate-10">
                     {{ $t('EMAIL_HEADER.BCC') }}:
                   </span>
-                  {{ bccEmails.join(', ') }}
+                  <EmailAddresses :addresses="bccEmails" />
                 </div>
               </div>
             </div>

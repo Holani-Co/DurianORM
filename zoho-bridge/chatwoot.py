@@ -644,7 +644,8 @@ async def send_outgoing_message(conversation_id: int,
                                 to_emails:  Optional[str] = None,
                                 cc_emails:  Optional[str] = None,
                                 bcc_emails: Optional[str] = None,
-                                content_attributes: Optional[dict] = None) -> dict:
+                                content_attributes: Optional[dict] = None,
+                                email_html: Optional[str] = None) -> dict:
     """Send a real customer-facing outgoing message on the conversation.
     Uses Chatwoot's existing outbound email channel — no new SMTP creds
     needed.
@@ -668,6 +669,9 @@ async def send_outgoing_message(conversation_id: int,
     if to_emails:  payload["to_emails"]  = to_emails
     if cc_emails:  payload["cc_emails"]  = cc_emails
     if bcc_emails: payload["bcc_emails"] = bcc_emails
+    # The email's HTML body; `content` stays its text version (and what ORM's
+    # reports read). Without it Chatwoot renders `content` itself.
+    if email_html: payload["email_html_content"] = email_html
     if content_attributes:
         payload["content_attributes"] = content_attributes
 

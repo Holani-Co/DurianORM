@@ -184,3 +184,70 @@ def test_manual_forward_sends_the_whole_trail(monkeypatch):
 def test_complaint_forward_also_sends_the_whole_trail(monkeypatch):
     sent = _run_forward(monkeypatch, "complaint")
     assert len(sent) == 1 and "Order is 1234." in sent[0]["content"]
+
+
+# ── ISS-988: the forward looks like the email the customer sent ──────────────
+
+GRIEVANCE = """<html><head><title>Grievance</title><style>p{color:red}</style></head>
+<body bgcolor="#eee"><script>alert(1)</script>
+<table border="1" cellpadding="7"><tr><th>Name</th><td onclick="x()">Ravi Kumar<td>Pune</tr></table>
+<a href="
+https://portal.example/remark.php?g=1&amp;k=2"><img src="
+https://portal.example/click.gif" width="250" alt="Click here"></a>
+<img src="cid:none"><a href="javascript:alert(1)">bad</a> Fish &amp; chips"""
+
+
+def _html_msg(mid, markup, text, offset=0, quoted=None):
+    return _msg(mid, 0, text, offset, attrs={"email": {
+        "html_content": {"full": markup}, "text_content": {"full": text, "quoted": quoted or text}}})
+
+
+def _fwd(messages):
+    trail = main._email_thread(messages, CUSTOMER, EMAIL)
+    body = f"Please review.\n\nFrom: {CUSTOMER} <{EMAIL}>\n\n{'-' * 40}\n\n{trail}\n\n{'-' * 40}\nRegards,\nTeam Durian"
+    return body, main._forward_html(body, trail, messages, CUSTOMER, EMAIL)
+
+
+def test_forward_keeps_the_original_table_button_and_links():
+    reply = _msg(2, 1, "Dear Riya,\nNoted. See https://durian.example/a_b.", 60)
+    body, out = _fwd([_html_msg(1, GRIEVANCE, "Name Ravi Kumar"), reply])
+    assert '<table border="1" cellpadding="7">' in out and "<th>Name</th>" in out
+    assert '<a href="https://portal.example/remark.php?g=1&amp;k=2">' in out
+    assert '<img src="https://portal.example/click.gif" width="250" alt="Click here">' in out
+    for gone in ("<script", "alert(", "onclick", "<style", "<title", "cid:", "javascript:", "<html", "<body"):
+        assert gone not in out, gone
+    assert "Fish &amp; chips" in out
+    assert out.count("<div") == out.count("</div>") and out.count("<td") == out.count("</td>")
+    # the words around it: intro, a clickable sender, our reply, the sign-off
+    assert out.index("Please review.") < out.index("<table") < out.index("Dear Riya,<br>")
+    assert f'<a href="mailto:{EMAIL}">{EMAIL}</a>' in out and "Team Durian" in out
+    assert '<a href="https://durian.example/a_b">https://durian.example/a_b</a>.' in out
+    assert "-----" not in out and "&lt;" in out
+    assert "https://portal.example" not in body.split("Regards")[-1]    # text version unchanged
+
+
+def test_forward_later_email_shows_only_what_is_new():
+    old = "<p>" + "older words here " * 40 + "</p>"
+    gmail = f'<div>My <b>new</b> note</div><div class="gmail_quote">On Mon wrote:{old}</div>'
+    outlook = f'<p>My <b>new</b> note</p><div id="divRplyFwdMsg">From: x</div>{old}'
+    unmarked = f"<p>My <b>new</b> note</p>{old}"
+    for markup, is_html in ((gmail, True), (outlook, True), (unmarked, False)):
+        _, out = _fwd([_html_msg(1, GRIEVANCE, "Name"), _html_msg(2, markup, "x", 60, "My new note")])
+        assert "older words" not in out
+        assert ("My <b>new</b> note" in out) is is_html and "note" in out
+
+
+def test_forward_without_html_or_with_a_problem_stays_text(monkeypatch):
+    assert _fwd([_msg(1, 0, "Plain text only")])[1] == ""
+    assert _fwd([_html_msg(1, "<p>" + "x " * 300_000 + "</p>", "x")])[1] == ""      # too big
+    monkeypatch.setattr(main.email_html, "fragment", lambda *a, **k: 1 / 0)
+    assert _fwd([_html_msg(1, GRIEVANCE, "Name")])[1] == ""
+
+
+def test_html_text_keeps_photos_links_and_escapes():
+    t = main.email_html.text("a < b\n![p.png](<https://orm.example/p.png>)\nhttps://orm.example/p.png\n"
+                             "[Open it](https://x.example/1) or ask ravi@example.com.")
+    assert "a &lt; b<br>" in t and '<img src="https://orm.example/p.png"' in t
+    assert t.count("https://orm.example/p.png") == 1
+    assert '<a href="https://x.example/1">Open it</a>' in t
+    assert '<a href="mailto:ravi@example.com">ravi@example.com</a>.' in t

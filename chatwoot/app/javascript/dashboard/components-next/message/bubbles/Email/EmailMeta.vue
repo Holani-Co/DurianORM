@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { MESSAGE_STATUS } from '../../constants';
 import { useMessageContext } from '../../provider.js';
+import EmailAddresses from './EmailAddresses.vue';
 
 const { contentAttributes, status, sender } = useMessageContext();
 
@@ -67,7 +68,7 @@ const showMeta = computed(() => {
 <template>
   <section
     v-show="showMeta"
-    class="space-y-1 rtl:pl-9 ltr:pr-9 text-sm break-words"
+    class="space-y-1 rtl:pl-16 ltr:pr-16 text-sm break-words"
     :class="hasError ? 'text-n-ruby-11' : 'text-n-slate-11'"
   >
     <template v-if="showMeta">
@@ -79,22 +80,22 @@ const showMeta = computed(() => {
           <span>
             {{ senderName }}
           </span>
-          &lt;{{ fromEmail[0] }}&gt;
+          &lt;<EmailAddresses :addresses="[fromEmail[0]]" />&gt;
         </template>
         <template v-else>
-          {{ fromEmail[0] }}
+          <EmailAddresses :addresses="[fromEmail[0]]" />
         </template>
       </div>
       <div v-if="toEmail.length">
-        {{ $t('EMAIL_HEADER.TO') }}: {{ toEmail.join(', ') }}
+        {{ $t('EMAIL_HEADER.TO') }}: <EmailAddresses :addresses="toEmail" />
       </div>
       <div v-if="ccEmail.length">
         {{ $t('EMAIL_HEADER.CC') }}:
-        {{ ccEmail.join(', ') }}
+        <EmailAddresses :addresses="ccEmail" />
       </div>
       <div v-if="bccEmail.length">
         {{ $t('EMAIL_HEADER.BCC') }}:
-        {{ bccEmail.join(', ') }}
+        <EmailAddresses :addresses="bccEmail" />
       </div>
       <div v-if="subject">
         {{ $t('EMAIL_HEADER.SUBJECT') }}:
