@@ -5617,8 +5617,7 @@ async def _spam_photos(all_messages) -> bool:
 async def _resolve_spam_photos(conv: dict, conv_id: int, owner: str = "") -> bool:
     """Private note + resolve for forwarded greeting photos. A chat waiting on
     a person (agent-needed*) stays open. True when it was resolved."""
-    labels = conv.get("labels") or []
-    if any(str(lb).startswith("agent-needed") for lb in labels):
+    if waiting_on_a_person(conv):
         return False
     note = ("📷 Customer forwarded a greeting / festival / religious image with no "
             "message — nothing about Durian, so no reply and the conversation is "
@@ -5931,8 +5930,7 @@ async def _leave_unanswered(conv: dict, conv_id: int, understood: dict, why: str
         await chatwoot.post_private_note(conv_id, note)
     except Exception as e:  # noqa: BLE001
         print(f"[agent] out-of-scope note failed for conv {conv_id}: {e}")
-    labels = conv.get("labels") or []
-    if any(str(lb).startswith("agent-needed") for lb in labels):
+    if waiting_on_a_person(conv):
         return
     try:
         await chatwoot.toggle_status(conv_id, "resolved")
@@ -7255,7 +7253,11 @@ async def _handle_locked(conv, conv_id, channel, surface,
         if msg:
             msg = with_care_hours(msg)
         sent = False
-        if surface != "comment" and _handoff_pending(conv):
+        # An earlier hand-over (a complaint, say) is still open, but this ask was
+        # just sent to the store: that is news, so the customer is told once
+        # (ISS-1020: "When will they call?" got silence).
+        new_followup = bool(followup.get("forwarded")) and not followup.get("already")
+        if surface != "comment" and _handoff_pending(conv) and not new_followup:
             if care_ask and config.SOCIAL_AUTO_SEND_ENABLED and not over_budget:
                 await _send(conv_id, channel, care_line(reply_language(understood)), 100, trace,
                             note="customer care number (hand-over already pending)")
@@ -7708,6 +7710,30 @@ def _handoff_team_name(category: str, vertical: str) -> str:
     return teams.get(f"{category}@{vertical}") or teams.get(category) or ""
 
 
+def waiting_on_a_person(conv: dict) -> bool:
+    """A teammate still has to act on this chat (agent-needed*, or a call the
+    customer is waiting for) — it must not be resolved automatically."""
+    return any(str(lb).startswith("agent-needed") or lb == config.FOLLOWUP_CALL_LABEL
+               for lb in (conv or {}).get("labels") or [])
+
+
+async def _label_followup_call(conv_id) -> bool:
+    """ISS-1020: the customer is waiting for a call — label their chat so the
+    ORM team can find it and call them. Added again when they ask again."""
+    try:
+        await chatwoot.ensure_label(config.FOLLOWUP_CALL_LABEL)
+        await chatwoot.add_label(conv_id, config.FOLLOWUP_CALL_LABEL)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] follow-up-call label failed for conv {conv_id}: {e}")
+        return False
+
+
+def _followup_call_hint(labelled: bool) -> str:
+    return (f" Label `{config.FOLLOWUP_CALL_LABEL}` added — please call the customer and "
+            "remove the label after the call." if labelled else "")
+
+
 async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
     """The customer is waiting for the call their registered enquiry promised:
     a reminder note on each open Zoho deal of this chat (its owner sees it),
@@ -7715,6 +7741,7 @@ async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
     ca = (conv or {}).get("custom_attributes") or {}
     store = str((ca.get("retail_deal_owner") or {}).get("location") or "")
     deals = _deal_lines(ca)
+    labelled = await _label_followup_call(conv_id)
     body = (f"The customer wrote on {channel or 'chat'}: \u201c{(text or '').strip()[:300]}\u201d\n"
             f"Their enquiry was registered{' with ' + store if store else ''} and they "
             "are still waiting for a call. Please call them.")
@@ -7732,7 +7759,8 @@ async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
             + (f"Reminder note added to the Zoho deal{'s' if len(noted) > 1 else ''} "
                f"({', '.join(noted)}){' — ' + store if store else ''}. "
                if noted else "Could not add a note to the Zoho deal. ")
-            + "Please make sure the showroom calls them.")
+            + "Please make sure the showroom calls them."
+            + _followup_call_hint(labelled))
     except Exception:
         pass
     return {"noted": bool(noted), "store": store}
@@ -7741,9 +7769,10 @@ async def _chase_up_note(conv_id, conv: dict, channel: str, text: str) -> dict:
 async def _showroom_followup(conv_id, conv: dict, channel: str, text: str, deals: list,
                              details: str = "") -> dict:
     """ISS-958: the customer wants a follow-up / an update and their deal is
-    still Qualified — email the store team (cc SHOWROOM_FOLLOWUP_CC), note it
-    on the Zoho deal, and tell the ORM team. Not a complaint: no Desk ticket,
+    still Qualified — email the store team, note it on the Zoho deal, and label
+    the chat so the ORM team can call them too. Not a complaint: no Desk ticket,
     no customer-support email."""
+    labelled = await _label_followup_call(conv_id)
     try:
         res = await partnership_forward.forward_followup(conv_id, conv, channel, deals, details)
     except Exception as e:  # noqa: BLE001
@@ -7770,7 +7799,8 @@ async def _showroom_followup(conv_id, conv: dict, channel: str, text: str, deals
                + " with the ORM link + transcript PDF" if res.get("forwarded")
                else "The email to the store could not be sent — please forward it")
             + (f"; store: {stores}" if stores else "") + "."
-            + (" Reminder note added to the Zoho deal." if noted else ""))
+            + (" Reminder note added to the Zoho deal." if noted else "")
+            + _followup_call_hint(labelled))
     except Exception:
         pass
     return res

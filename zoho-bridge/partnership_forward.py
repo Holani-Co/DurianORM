@@ -342,7 +342,7 @@ SHOWROOM_FOLLOWUP = "showroom_followup"
 _FOLLOWUP_ATTR = "showroom_followup_forwarded_at"
 _FOLLOWUP_DISPLAY = "Showroom follow-up request"
 _FOLLOWUP_STEPS = (
-    "Call the customer today on the number above and give them the update they "
+    "Call the customer today{number} and give them the update they "
     "asked for (product, stock, price or store visit).",
     "Update the Zoho deal with the outcome.",
     "Note the outcome in the ORM conversation (link above) so the team knows it "
@@ -352,14 +352,16 @@ _FOLLOWUP_STEPS = (
 
 def build_followup_email(display_store: str, channel: str, account: str, name: str,
                          received: str, message: str, details: str, deals: str,
-                         link: str) -> tuple[str, str]:
+                         link: str, phone: str = "") -> tuple[str, str]:
     """(subject, body) — the same action-brief shape as the other forwards."""
+    number = " on the number above" if phone else ""
     channel_label = _CHANNEL_LABELS.get(channel, channel.title() if channel else "social media")
     subject = (f"Action Required: {_FOLLOWUP_DISPLAY} from {channel_label} — "
                f"{name or 'Durian customer'}")
     rows = [
         ("Channel", f"{channel_label} — {account}" if account else channel_label),
         ("From", name or "a customer"),
+        ("Phone", phone),
         ("Date", received),
         ("Showroom", display_store),
         ("CRM deal", deals),
@@ -376,7 +378,7 @@ def build_followup_email(display_store: str, channel: str, account: str, name: s
         "Enquiry Details:",
         *[f"• {k}: {v}" for k, v in rows if v], "",
         "Action required:",
-        *[f"{i}. {step}" for i, step in enumerate(_FOLLOWUP_STEPS, 1)], "",
+        *[f"{i}. {step.format(number=number)}" for i, step in enumerate(_FOLLOWUP_STEPS, 1)], "",
         "Regards,", "Customer Support Team",
     ])
     return subject, body
@@ -385,7 +387,7 @@ def build_followup_email(display_store: str, channel: str, account: str, name: s
 async def forward_followup(conv_id: int, conv: dict, channel: str, deals: list,
                            details: str = "") -> dict:
     """Email the customer's follow-up request to the store team(s) owning their
-    Qualified deal(s), cc SHOWROOM_FOLLOWUP_CC. `deals`: [{deal_id, deal_no,
+    Qualified deal(s) (cc SHOWROOM_FOLLOWUP_CC when set). `deals`: [{deal_id, deal_no,
     store, owner_email}]. At most once a day per chat — a repeat in the same day
     is already with the store. Returns {forwarded, recipient, already?} or
     {forwarded: False, reason}."""
@@ -419,7 +421,9 @@ async def forward_followup(conv_id: int, conv: dict, channel: str, deals: list,
     subject, body = build_followup_email(
         ", ".join(dict.fromkeys(d["store"] for d in deals if d.get("store"))),
         channel, account, _sender_name(conv), received, message, details,
-        ", ".join(d.get("deal_no") or d["deal_id"] for d in deals), _conv_link(conv_id))
+        ", ".join(d.get("deal_no") or d["deal_id"] for d in deals), _conv_link(conv_id),
+        str(ca.get("retail_customer_phone")
+            or ((conv.get("meta") or {}).get("sender") or {}).get("phone_number") or ""))
     pdf = build_pdf(conv, channel, _FOLLOWUP_DISPLAY, messages)
     await _send(conv_id, SHOWROOM_FOLLOWUP, f"followupfwd_{conv_id}", forward_to, cc,
                 "Showroom team", subject, body, pdf)

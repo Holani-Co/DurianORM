@@ -120,3 +120,82 @@ def test_no_store_email_goes_to_followup_owner(monkeypatch):
 
 def test_followup_line_translated():
     assert sa._FOLLOWUP_LINE in sa._LINE_TRANSLATIONS
+
+
+# ── ISS-1020: nobody in Cc by default, the customer's number in the email, the
+#    chat labelled for a call, and the customer told even when an earlier
+#    hand-over is still open ──────────────────────────────────────────────────
+
+def test_store_email_has_the_phone_and_no_cc_by_default(monkeypatch):
+    import config
+    assert config.SHOWROOM_FOLLOWUP_CC == "" and config.FOLLOWUP_CALL_LABEL == "follow-up-call"
+    sent = []
+    monkeypatch.setattr(pf.config, "PARTNERSHIP_FORWARD_INBOX_ID", 7)
+    monkeypatch.delenv("LOCAL_FORWARD_OVERRIDE", raising=False)
+
+    async def send(conv_id, category, source_id, to, cc, name, subject, body, pdf):
+        sent.append((to, cc, body))
+
+    async def noop(*a, **k):
+        return []
+    monkeypatch.setattr(pf, "_send", send)
+    monkeypatch.setattr(pf.chatwoot, "get_conversation_messages", noop)
+    monkeypatch.setattr(pf.chatwoot, "merge_custom_attributes", noop)
+    deals = [{"deal_id": "555", "owner_email": "pune.store@example.com"}]
+    conv = {"custom_attributes": {}, "meta": {"sender": {"phone_number": "+919876543210"}}}
+    asyncio.run(pf.forward_followup(1, conv, "whatsapp", deals))
+    to, cc, body = sent[0]
+    assert to == "pune.store@example.com" and cc == ""
+    assert "Phone: +919876543210" in body and "today on the number above" in body
+    # no number known → the email doesn't point at one
+    asyncio.run(pf.forward_followup(2, {"custom_attributes": {}}, "instagram", deals))
+    assert "Phone:" not in sent[1][2] and "number above" not in sent[1][2]
+    # no store email and nobody in Cc → not sent, a person is flagged
+    res = asyncio.run(pf.forward_followup(3, {"custom_attributes": {}}, "whatsapp",
+                                          [{"deal_id": "555", "owner_email": ""}]))
+    assert res == {"forwarded": False, "reason": "no_recipient"} and len(sent) == 2
+
+
+def _label_env(monkeypatch, forward):
+    labels, notes = [], []
+
+    async def add_label(cid, lb):
+        labels.append((cid, lb))
+
+    async def note(cid, text):
+        notes.append(text)
+
+    async def noop(*a, **k):
+        return None
+
+    async def fwd(*a, **k):
+        return forward
+    monkeypatch.setattr(sa.chatwoot, "ensure_label", noop)
+    monkeypatch.setattr(sa.chatwoot, "add_label", add_label)
+    monkeypatch.setattr(sa.chatwoot, "post_private_note", note)
+    monkeypatch.setattr(sa.zoho_crm, "create_note", noop)
+    monkeypatch.setattr(sa.partnership_forward, "forward_followup", fwd)
+    return labels, notes
+
+
+def test_waiting_customer_is_labelled_for_a_call(monkeypatch):
+    deals = [{"deal_id": "555", "store": "Furniture - Pune - Baner"}]
+    labels, notes = _label_env(monkeypatch, {"forwarded": True,
+                                             "recipient": "pune.store@example.com", "cc": ""})
+    asyncio.run(sa._showroom_followup(1, {}, "whatsapp", "When will they call?", deals))
+    assert labels == [(1, "follow-up-call")]
+    assert "`follow-up-call` added" in notes[0] and "(cc" not in notes[0]
+    # deal past Qualified (chase-up) → same label
+    asyncio.run(sa._chase_up_note(2, {"custom_attributes": _deal_ca()}, "whatsapp", "No call yet"))
+    assert labels[-1] == (2, "follow-up-call") and "`follow-up-call` added" in notes[1]
+    # asked again the same day: no second email or note, but labelled again
+    labels, notes = _label_env(monkeypatch, {"forwarded": True, "already": True})
+    asyncio.run(sa._showroom_followup(1, {}, "whatsapp", "Still no call", deals))
+    assert labels == [(1, "follow-up-call")] and notes == []
+
+
+def test_followup_call_chat_is_not_auto_resolved():
+    assert sa.waiting_on_a_person({"labels": ["follow-up-call"]})
+    assert sa.waiting_on_a_person({"labels": ["agent-needed-whatsapp"]})
+    assert not sa.waiting_on_a_person({"labels": ["follow-up", "deal-created"]})
+    assert not sa.waiting_on_a_person({})

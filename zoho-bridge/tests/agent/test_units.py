@@ -3305,6 +3305,42 @@ def test_care_number_sent_even_when_handoff_pending(monkeypatch):
     assert [m["content"] for m in cw.public] == [sa.care_line()]
 
 
+def _followup_turn(monkeypatch, forward):
+    """"When will they call?" on a Qualified deal while an earlier complaint
+    hand-over is still open (ISS-1020)."""
+    async def fields(did, names):
+        return {"Stage": "Qualified Deal", "Owner": {"email": "pune.store@example.com"}}
+
+    async def fwd(*a, **k):
+        return forward
+
+    async def noop(*a, **k):
+        return None
+    monkeypatch.setattr(sa.zoho_crm, "get_deal_fields", fields)
+    monkeypatch.setattr(sa.zoho_crm, "create_note", noop)
+    monkeypatch.setattr(sa.partnership_forward, "forward_followup", fwd)
+    monkeypatch.setattr(_TurnChatwoot, "ensure_label", noop, raising=False)
+    pending = {"labels": ["complaint"], "custom_attributes": {
+        sa._HANDOFF_SENT_ATTR: "x", sa._HANDOFF_ROUTED_ATTR: True,
+        "crm_deals": {"furniture": "555"}, "crm_deal_id": "555"}}
+    return _scripted_turn(
+        monkeypatch, [_esc_call("other", details="waiting for a call")],
+        surface="", latest="When will they call?", channel="whatsapp",
+        inbox_name="Whatsapp Furniture", teams=_TEAMS, conv_extra=pending)
+
+
+def test_followup_ask_is_answered_even_when_an_old_handoff_is_pending(monkeypatch):
+    res, cw = _followup_turn(monkeypatch, {"forwarded": True, "cc": "",
+                                           "recipient": "pune.store@example.com"})
+    assert [m["content"] for m in cw.public] == [sa._FOLLOWUP_LINE]
+    assert "follow-up-call" in cw.labels and "agent-needed" not in cw.labels
+
+
+def test_followup_ask_repeated_the_same_day_is_not_answered_again(monkeypatch):
+    res, cw = _followup_turn(monkeypatch, {"forwarded": True, "already": True, "recipient": ""})
+    assert cw.public == [] and "follow-up-call" in cw.labels
+
+
 def test_care_number_added_to_a_reply_that_left_it_out(monkeypatch):
     res, cw = _scripted_turn(monkeypatch, [_send_call("Happy to help with your recliner.")],
                              surface="", latest="customer care number please",
@@ -4776,6 +4812,9 @@ def test_idle_followup_then_resolve_timeline(monkeypatch):
     human = {"custom_attributes": {}, "meta": {"assignee": {"name": "Neha Singh"}}}
     assert idle.decide(human, msgs, t_in + 20 * H) == ""
     assert idle.decide({"custom_attributes": {}, "meta": {}, "labels": ["agent-needed"]},
+                       msgs, t_in + 5 * 24 * H) == ""
+    # ISS-1020: waiting for a call from our team — never nudged or resolved
+    assert idle.decide({"custom_attributes": {}, "meta": {}, "labels": ["follow-up-call"]},
                        msgs, t_in + 5 * 24 * H) == ""
     assert idle.decide({"custom_attributes": {"agent_mode_standdown": True}, "meta": {}},
                        msgs, t_in + 20 * H) == ""

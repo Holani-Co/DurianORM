@@ -75,7 +75,7 @@ def decide(conv: dict, messages: list, now: float) -> str:
     ca = conv.get("custom_attributes") or {}
     assignee = (conv.get("meta") or {}).get("assignee") or {}
     if ca.get("agent_mode_standdown") or (assignee and not sa.is_bot_agent(assignee)) \
-            or "agent-needed" in (conv.get("labels") or []):
+            or sa.waiting_on_a_person(conv):
         return ""
     public = [m for m in messages or [] if not m.get("private")
               and m.get("message_type") in (0, 1, 3, "incoming", "outgoing", "template")]
