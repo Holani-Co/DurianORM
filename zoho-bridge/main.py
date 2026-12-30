@@ -4855,6 +4855,41 @@ def _message_from(m: dict) -> str:
     return (str(frm or "") or ((m.get("sender") or {}).get("email") or "")).strip().lower()
 
 
+# Routing-rule fields that name the people we send enquiries to.
+_OUR_CONTACT_FIELDS = {"forward_to", "cc", "bcc", "owner_email"}
+
+
+def _our_contacts(rules) -> set:
+    """Every address in the routing rules' recipient fields, lowercased: the
+    departments, the store owners and outside contacts such as the laminate team."""
+    found = set()
+    if isinstance(rules, dict):
+        for key, value in rules.items():
+            if key in _OUR_CONTACT_FIELDS:
+                found |= info_routing.email_addresses(value)
+            else:
+                found |= _our_contacts(value)
+    elif isinstance(rules, list):
+        for item in rules:
+            found |= _our_contacts(item)
+    return found
+
+
+async def _is_our_contact_replying(conv_id, data: dict, sender_email: str) -> bool:
+    """One of our own people or forwarding contacts answering an email our team
+    started (ISS-1085, conv 27888: the laminate contact wrote "Acknowledged" and
+    got a customer acknowledgment plus their own email forwarded back; conv 7036
+    even became a CRM deal). That is a reply to the team, not an enquiry."""
+    frm = _message_from(data) or (sender_email or "").strip().lower()
+    if not conv_id or not frm:
+        return False
+    if not info_routing.is_internal(frm, config.INTERNAL_EMAIL_DOMAINS) \
+            and frm not in _our_contacts(classifier._effective_rules()):
+        return False
+    messages = await chatwoot.get_conversation_messages(conv_id)
+    return bool(messages) and messages[0].get("message_type") in (1, "outgoing")
+
+
 def _info_trail_messages(messages: list) -> list:
     """The thread minus incoming mail from our own people and machines (an
     owner replying to a forward, a bounce) — the forward is about the outside
@@ -5326,6 +5361,13 @@ async def handle_message_created(data: dict) -> dict:
             full_conv, social_channel,
             latest_message=data.get("content") or "",
             latest_msg_id=data.get("id"))
+
+    # Our own contact answering an email the team started: no acknowledgment,
+    # forward, ticket or deal — it stays open for the team.
+    if inbox_type == "Channel::Email" and await _is_our_contact_replying(
+            conv_id, data, ((conv.get("meta") or {}).get("sender") or {}).get("email") or ""):
+        print(f"[msg] ignoring — our own contact replied to an email the team started (conv {conv_id})")
+        return {"ignored": True, "reason": "our_contact_replied"}
 
     # Document extraction (bills / receipts / order screenshots). MUST be
     # scheduled BEFORE the early returns below: the spam/team pipeline only
