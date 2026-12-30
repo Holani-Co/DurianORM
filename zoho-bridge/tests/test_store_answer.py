@@ -111,3 +111,41 @@ def test_store_answers_never_ask_for_details():
                                "", "", 1, "", "", channel="whatsapp")
     assert "STORE QUESTIONS ARE ANSWERED, NOTHING ASKED" in prompt
     assert "USE WHAT WE HOLD BEFORE ASKING" in prompt
+
+
+# --- ISS-1079 (chats 26361, 25849): the words "Durian Doors" were read as the
+#     Gurgaon store's locality, so every city got the Gurgaon card
+
+@pytest.mark.parametrize("place,store", [
+    ("Indore", "Doors - Indore"),
+    ("Lucknow", "Doors - Lucknow - Vibhuti Khand"),
+    ("Hyderabad", "Doors - Hyderabad - Kukatpally"),
+    ("Coimbatore", "Doors - Coimbatore-RS Puram"),
+    ("Goregaon", "Doors - Mumbai - Goregaon"),
+    ("Gurgaon", "Doors - Gurgaon - MG Road"),
+    ("MG Road", "Doors - Gurgaon - MG Road"),
+    ("JP Nagar", "Doors - Bengaluru - JP Nagar"),
+    ("MG Road, Bengaluru", "Doors - Bengaluru - JP Nagar"),
+])
+def test_doors_store_is_the_place_the_customer_named(place, store):
+    for text in (place, f"{place} The customer wants the address of the Durian Doors store in {place}."):
+        found = asyncio.run(store_answer.find("doors", text, ["Your address"]))
+        assert _cards(found) == [store], text
+
+
+@pytest.mark.parametrize("place", ["Jaipur", "Barmer", "Pune"])
+def test_doors_city_without_a_store_names_none(place):
+    assert store_locator.named_store("doors", f"Durian Doors store in {place}") is None
+
+
+def test_no_store_locality_holds_a_brand_word():
+    for s in store_locator._stores():
+        assert not any(b in w for w in store_locator._locality_words(s)
+                       for b in ("durian", "door", "furniture", "showroom")), s["name"]
+
+
+def test_locality_followed_by_another_city_is_not_that_store():
+    named = store_locator.named_store
+    assert named("furniture", "Vijay Nagar, Bangalore store address") is None
+    assert named("furniture", "I am from Surat, share the Worli store address")["card_name"] == \
+        "Furniture - Mumbai - Worli"
