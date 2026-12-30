@@ -84,9 +84,17 @@ def _place_words(text) -> set:
     return words
 
 
+# The brand and the line, never part of a place's name.
+_BRAND_WORDS = {"durian", "door", "doors", "furniture", "fhc", "store", "stores",
+                "showroom", "showrooms", "studio", "outlet"}
+
+
 def _joined(words: list) -> set:
-    """Adjacent pairs written as one word: "kirti nagar" → "kirtinagar"."""
-    return {a + b for a, b in zip(words, words[1:])}
+    """Adjacent pairs written as one word: "kirti nagar" → "kirtinagar". Never
+    a pair with a brand word: "Durian Doors store in Indore" became the place
+    "duriandoors" and got the Gurgaon card (ISS-1079)."""
+    return {a + b for a, b in zip(words, words[1:])
+            if a not in _BRAND_WORDS and b not in _BRAND_WORDS}
 
 
 def _store_words(s: dict) -> set:
@@ -221,6 +229,33 @@ def _locality_words(s: dict) -> set:
             if w not in _GENERIC_PLACE and not w.isdigit() and len(w) >= 2}
 
 
+# Words between a locality and its city: "MG Road area in Bengaluru".
+_PLACE_FILLERS = {"in", "at", "near", "area", "side", "road", "rd", "nagar", "main"}
+SAME_AREA_KM = 60       # Gurugram / Delhi, Thane / Mumbai
+
+
+def _in_another_city(s: dict, toks: list) -> bool:
+    """The customer's locality has a different city right after it: "MG Road,
+    Bengaluru" is not the MG Road store in Gurugram. Only the city that follows
+    the locality counts — "I'm from Surat, where is the Worli store" is Worli."""
+    here = _locality_words(s)
+    keys = _city_keys()
+    for i in range(len(toks)):
+        if toks[i] not in here and "".join(toks[i:i + 2]) not in here:
+            continue
+        rest = toks[i + 1:]
+        while rest and (rest[0] in _PLACE_FILLERS or rest[0] in here):
+            rest = rest[1:]
+        said = next((k for k in keys if k and tuple(rest[:len(k)]) == k), None)
+        if not said or set(said) & _place_words(s.get("city")):
+            continue
+        near = [x for x in _stores() if set(said) <= _place_words(x.get("city"))
+                and x.get("lat") and s.get("lat")]
+        return not any(pincode_resolver._haversine(s["lat"], s["lon"], x["lat"], x["lon"])
+                       <= SAME_AREA_KM for x in near)
+    return False
+
+
 def named_store(vertical: str, text: str) -> dict | None:
     """The one store of `vertical` a free-text message names by its locality —
     "I want to visit the J P Nagar showroom", "kirtinagar store address",
@@ -234,7 +269,7 @@ def named_store(vertical: str, text: str) -> dict | None:
     def names(s) -> bool:
         return any(w in words or any(len(x) >= 6 and _close(w, x) for x in words)
                    for w in _locality_words(s))
-    hits = [s for s in candidates if names(s)]
+    hits = [s for s in candidates if names(s) and not _in_another_city(s, toks)]
     if len(hits) > 1:
         city = _place_words(find_city(text))
         same_city = [s for s in hits if city and city <= _place_words(s.get("city"))]
