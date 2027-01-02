@@ -3374,6 +3374,76 @@ def is_chase_up(text: str) -> bool:
     return bool(_CHASE_UP_RE.search(t)) and not _CHASE_NOT_RE.search(t)
 
 
+# Trouble using durian.in ("why doesn't your website work", "unable to see the
+# furniture options") is someone trying to buy, not a complaint (ISS-1116, conv
+# 28296: a visitor with no contact details got a Zoho ticket, an email to support
+# and a chat closed to deals). Money, an order or a product they own stays one.
+_WEBSITE_RE = re.compile(
+    r"\b(?:web\s*site|web\s*page|site|app|link|page|online|durian\.in)\b", re.I)
+_WEBSITE_TROUBLE_RE = re.compile(
+    r"(?:n['\u2019]?t|\bnot|\bnever|\bnahi|\bnhi|\bnahin|\bunable\s+to|\bcannot|\bfail\w*\s+to)"
+    r"\s+(?:\w+\s+){0,4}?(?:work|load|open|respond|show|see|find|view|access|brows|chal|khul|"
+    r"add|search|dikh)\w*"
+    r"|\b(?:is|are)\s+down\b|\bcrash\w*|\bhang\w*|\bstuck\b|\berror\b|\bvery\s+slow\b", re.I)
+_WEBSITE_NOT_RE = re.compile(
+    r"\b(?:paid|payments?|pay(?:ing)?|money|amount|deduct\w*|debit\w*|refund\w*|"
+    r"my\s+(?:\w+\s+)?orders?|order(?:ed)?\s*(?:id|no|number|status|placed|failed|twice)|"
+    r"(?:duplicate|double|failed|existing|previous|track\w*)\s+(?:\w+\s+)?orders?|"
+    r"ordered|bought|purchased|invoice|bill|deliver\w*|install\w*|repair\w*|warranty|"
+    r"replace\w*|broke\w*|damag\w*|defect\w*|complain\w*|legal|consumer\s+court)\b"
+    r"|\bDE?\s*#\s*\d", re.I)
+
+# "I can't place my order on your site" — nothing has been ordered yet.
+_PLACING_ORDER_RE = re.compile(
+    r"\b(?:plac\w*|mak\w*|giv\w*)\s+(?:my|the|an|a|any)\s+(?:\w+\s+)?orders?\b", re.I)
+
+
+def _beyond_website(text: str) -> bool:
+    """A payment, an order or a product they own is mentioned too."""
+    return bool(_WEBSITE_NOT_RE.search(_PLACING_ORDER_RE.sub(" ", text or "")))
+
+
+def is_website_trouble(text: str) -> bool:
+    """The text itself says the website doesn't work — the backup for when the
+    understand step is unavailable or calls it a complaint."""
+    t = text or ""
+    return bool(_WEBSITE_RE.search(t) and _WEBSITE_TROUBLE_RE.search(t)
+                and not _beyond_website(t))
+
+
+def website_trouble(understood: dict | None, raw: str, ca: dict) -> bool:
+    """The new message(s) are about trouble using the website and nothing more:
+    no payment, order or product problem, and no complaint open in this chat."""
+    if chat_invoice.complaint_context(ca) or _beyond_website(raw):
+        return False
+    kind = (understood or {}).get("kind") or ""
+    return kind == "website_issue" or (
+        kind in ("", "order_or_complaint", "durian_enquiry", "unclear")
+        and is_website_trouble(raw))
+
+
+def _website_trouble_only(ctx: dict) -> bool:
+    """A complaint hand-over the chat doesn't support: this turn is about the
+    website, or answers what we asked after that ("Ravi, Pune")."""
+    if ctx.get("website_issue"):
+        return True
+    ca = (ctx.get("conv") or {}).get("custom_attributes") or {}
+    return bool(ca.get("website_issue_at")) and ctx.get("understood_kind") == "durian_enquiry" \
+        and not chat_invoice.complaint_context(ca)
+
+
+async def _mark_website_issue(conv_id, ca: dict) -> None:
+    """The `website-issue` label, and a mark that later turns of the chat read."""
+    ca["website_issue_at"] = int(datetime.now(timezone.utc).timestamp())
+    try:
+        await chatwoot.merge_custom_attributes(
+            conv_id, {"website_issue_at": ca["website_issue_at"]})
+        await chatwoot.ensure_label(config.WEBSITE_ISSUE_LABEL, color="#f59e0b")
+        await chatwoot.add_label(conv_id, config.WEBSITE_ISSUE_LABEL)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent] website-issue label failed for conv {conv_id}: {e}")
+
+
 # Asking the showroom for a follow-up or an update (ISS-958, conv 22518: "When
 # they can able to share the update?" after the agent said the showroom would
 # confirm stock). On a deal still at Qualified this goes to the store team.
@@ -3612,7 +3682,8 @@ async def _label_complaint(conv_id) -> None:
     "delivery / service problem, and after-sales help for something they "
     "already own — assembly / installation, an assembly video, fitting a "
     "part, how to use it, a repair, a WARRANTY claim or warranty question about a "
-    "product they own), order_status (where is my order / delivery date), legal (legal threat, consumer court), job (a job seeker "
+    "product they own — NEVER trouble using our website: not opening, products "
+    "not showing; that is an enquiry you answer yourself), order_status (where is my order / delivery date), legal (legal threat, consumer court), job (a job seeker "
     "— carpenter, site supervisor, designer, 'kaam / naukri / job'), bulk "
     "(wholesale / project / bulk buyer) or dealer (franchise / dealership) — "
     "these two ONLY after register_enquiry has registered them — or other "
@@ -3665,6 +3736,10 @@ async def _sk_escalate(ctx, reason: str = "", category: str = "other",
     conv = ctx.get("conv") or {}
     ca = conv.setdefault("custom_attributes", {}) if isinstance(conv, dict) else {}
     latest = ctx.get("latest_message") or ""
+    if category in ("complaint", "other") and _website_trouble_only(ctx):
+        return {"escalated": False,
+                "note": _WEBSITE_ISSUE_COMMENT_NOTE if ctx.get("surface") == "comment"
+                else _WEBSITE_ISSUE_NOTE}
     if (config.SHOWROOM_FOLLOWUP_ENABLED and category in ("complaint", "other")
             and ctx.get("surface") != "comment" and _deal_lines(ca)
             and is_showroom_followup(latest)):
@@ -5027,6 +5102,9 @@ for. Never ignore it. finish(action=send).
 "overpriced") -> one empathetic line that respects their view, and invite \
 them to DM us so we can suggest options that suit their budget. Never argue, \
 never say the team will "review" it. finish(action=send).
+- TROUBLE USING OUR WEBSITE ("your website is not working", "can't see the \
+products online") -> one line saying sorry and inviting them to DM us so our team \
+can help them there. Not a complaint, no hand-over. finish(action=send).
 - OFF-TOPIC, UNRELATED or MEANINGLESS (personal matters or claims that have \
 nothing to do with Durian, spam, random requests, random letters, a lone number) \
 -> NO reply: finish(action="ignore", reply=""). The client does not reply to \
@@ -5668,7 +5746,7 @@ async def _resolve_spam_photos(conv: dict, conv_id: int, owner: str = "") -> boo
 _UNDERSTAND_KINDS = ("durian_enquiry", "order_or_complaint", "job", "partnership",
                      "vendor_offer", "greeting_only", "spam_or_scam", "abuse",
                      "political_or_religious", "unrelated", "gibberish", "unclear",
-                     "payment_info")
+                     "payment_info", "website_issue")
 
 # Kinds left unanswered, with the phrase used in the private note.
 _OUT_OF_SCOPE = {
@@ -5716,6 +5794,13 @@ help or an assembly video, fitting or using a product they own, repair or \
 service, refund, warranty, or a complaint about Durian. A question about a \
 product BEFORE buying it ("does this need assembly?", "is assembly free?", \
 "what is the warranty?") is a durian_enquiry.
+- website_issue: ONLY says Durian's website, app or a link does not work for them \
+— not opening, slow, an error, products or options not showing ("why doesn't your \
+website work", "site nahi khul rahi") — or answers Durian's question about that \
+("I am unable to see furniture options"). Anything about a payment, money \
+deducted, a failed or duplicate order, tracking an order, or a product they own is \
+order_or_complaint. A message that only gives their name, number, city or the \
+product they want is a durian_enquiry, even in a chat that began with this.
 - job: someone asking for a job or work AT Durian (karigar, carpenter, sales, \
 "kaam chahiye", "naukri").
 - partnership: a marketing, advertising, PR, influencer or collaboration \
@@ -5996,6 +6081,20 @@ _AFTER_SALES_HINT = (
     "something they already have — handle it as a hand-over with "
     "escalate_to_human (complaint or order_status), not a sale: no product "
     "pitch, no offers, no enquiry registration]")
+
+# ISS-1116: what to do instead of handing website trouble over as a complaint.
+_WEBSITE_ISSUE_NOTE = (
+    "trouble using our website is an ENQUIRY from someone who wants to buy, not a "
+    "complaint — answer it yourself, no escalate_to_human, and never say it was "
+    "passed on, registered or ticketed. In ONE short message: say sorry, say we can "
+    "help them right here in this chat, and ask what they are looking for together "
+    "with whatever register_enquiry still needs (name, contact number, city or "
+    "pincode) — only what we do not already hold. If they have named what they want, "
+    "show it with search_products in the same reply. Do not ask for a screenshot, "
+    "explain the fault or promise when it will be fixed")
+_WEBSITE_ISSUE_COMMENT_NOTE = (
+    "trouble using our website is not a complaint: reply with one line saying sorry "
+    "and inviting them to DM us so our team can help them there; no hand-over")
 
 _ASK_FOR_SCREENSHOT = ("[customer shared a reel/video we cannot view — ASK them "
                        "to share a screenshot of the product so we can identify "
@@ -6746,7 +6845,7 @@ async def _handle_locked(conv, conv_id, channel, surface,
 
     # Understand-then-decide: read the new message(s) in any language, leave
     # out-of-scope ones unanswered, and hand the English meaning to the agent.
-    understood = None
+    understood, website_issue = None, False
     if config.SOCIAL_SCOPE_GATE_ENABLED:
         new_texts, earlier, replied_before = _gate_split(all_messages)
         if not new_texts and (latest_message or "").strip():
@@ -6767,6 +6866,13 @@ async def _handle_locked(conv, conv_id, channel, surface,
             if understood.get("kind") == "payment_info" and (
                     chat_invoice.complaint_context(ca)
                     or (new_media and not chat_invoice.only_payment_proof(all_messages, read_now))):
+                understood["kind"] = "order_or_complaint"
+            # Trouble using the website is an enquiry; with a payment, an order
+            # or an open complaint in the picture it is a complaint (ISS-1116).
+            website_issue = website_trouble(understood, raw, ca)
+            if website_issue:
+                understood["kind"] = "durian_enquiry"
+            elif understood.get("kind") == "website_issue":
                 understood["kind"] = "order_or_complaint"
             # "PP", "Address", "Mumbai" are asks, never "unclear" (ISS-776); a
             # praise comment ("Nice", "Beautiful") gets its thank-you (ISS-974).
@@ -6802,6 +6908,12 @@ async def _handle_locked(conv, conv_id, channel, surface,
                         ca["unclear_ask_at"] = stamp
                     except Exception as e:  # noqa: BLE001
                         print(f"[agent] unclear stamp failed for conv {conv_id}: {e}")
+
+    if not understood:
+        website_issue = website_trouble(
+            None, " ".join(_gate_split(all_messages)[0]) or latest_message or "", ca)
+    if website_issue and not closing:
+        await _mark_website_issue(conv_id, ca)
 
     # ── Store questions: answered in code, before the AI (ISS-784) ──────────
     if surface != "comment" and not closing and config.STORE_FAST_PATH_ENABLED \
@@ -6919,6 +7031,9 @@ async def _handle_locked(conv, conv_id, channel, surface,
         # conv 12162: "Recliner / Assembly / Video … how to fix mobile holder"
         # got a lounge-chair pitch and three registration asks.
         transcript += _AFTER_SALES_HINT
+    if transcript and website_issue and not closing:
+        transcript += ("\n[for you only: " + (_WEBSITE_ISSUE_COMMENT_NOTE if surface == "comment"
+                                             else _WEBSITE_ISSUE_NOTE) + "]")
     if transcript and surface != "comment":
         transcript += _not_sold_hint(_gate_split(all_messages)[0] or [latest or ""])
     catalogue = ""
@@ -7001,11 +7116,16 @@ async def _handle_locked(conv, conv_id, channel, surface,
            "vertical": vertical, "channel": channel, "surface": surface, "escalate": None,
            "all_messages": all_messages, "incoming_all": incoming_texts, "room": room,
            "latest_msg_id": latest_msg_id, "latest_message": latest_message,
+           "website_issue": website_issue, "understood_kind": (understood or {}).get("kind"),
            "bill_phone": chat_invoice.customer_phone(bills)}
     trace = [{"type": "policy", "source": "system", "visibility": "internal",
               "label": "Flow",
               "detail": f"Agent mode ({surface or 'dm'}) on {channel} — "
                         f"profile + skills, guardrailed send"}]
+    if website_issue:
+        trace.append({"type": "decision", "source": "rule", "visibility": "internal",
+                      "label": "Website trouble, not a complaint",
+                      "detail": "answered as an enquiry — no ticket, not emailed to support"})
 
     finish = None
     _repaired = False
