@@ -397,6 +397,9 @@ SHOWROOM_FOLLOWUP_CC = os.environ.get("SHOWROOM_FOLLOWUP_CC", "").strip()
 # the ORM team can call them. A person removes it after the call; until then the
 # chat is never auto-resolved.
 FOLLOWUP_CALL_LABEL = "follow-up-call"
+# Put on a chat where the customer could not use the website (ISS-1116). It is
+# answered as an enquiry; the label lets the team see when many report it.
+WEBSITE_ISSUE_LABEL = "website-issue"
 # The email-channel inbox used to SEND the forward (a social inbox can't email).
 # Defaults to the review-escalation inbox (both are hello@durian.in).
 PARTNERSHIP_FORWARD_INBOX_ID = int(os.environ.get("PARTNERSHIP_FORWARD_INBOX_ID", "0") or 0) \
